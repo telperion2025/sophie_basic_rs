@@ -36,8 +36,10 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         next_label: 0,
         fixups: Vec::new(),
         functions: HashMap::new(),
+        procedures: HashMap::new(),
         return_label: None,
         temp_base: 0,
+        temp_cursor: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -77,8 +79,10 @@ struct Compiler {
     next_label: usize,
     fixups: Vec<Fixup>,
     functions: HashMap<String, usize>,
+    procedures: HashMap<String, usize>,
     return_label: Option<usize>,
     temp_base: usize,
+    temp_cursor: usize,
 }
 
 impl Compiler {
@@ -123,8 +127,10 @@ impl Compiler {
                             "ARM compiler: call expression requires result register 0",
                         ));
                     }
-                    let left_slot = self.temp_base;
-                    let right_slot = self.temp_base + 1;
+                    let base = self.temp_cursor;
+                    let left_slot = self.temp_base + base;
+                    let right_slot = self.temp_base + base + 1;
+                    self.temp_cursor += 2;
                     self.emit_expr(left, 0)?;
                     self.emit_store(0, left_slot)?;
                     self.emit_expr(right, 1)?;
@@ -132,6 +138,7 @@ impl Compiler {
                     self.emit_load(0, left_slot)?;
                     self.emit_load(1, right_slot)?;
                     self.emit_binop(*op, 0, 1)?;
+                    self.temp_cursor = base;
                     return Ok(());
                 }
                 self.emit_expr(left, reg)?;
@@ -185,9 +192,7 @@ impl Compiler {
                 if args.len() > max {
                     return Err(BasicError::new("ARM compiler: too many call arguments"));
                 }
-                for (index, arg) in args.iter().enumerate() {
-                    self.emit_expr(arg, index as u32)?;
-                }
+                self.emit_call_args(args)?;
                 self.emit_call(label);
                 if reg != 0 {
                     self.emit_move(reg, 0)?;
@@ -328,6 +333,27 @@ impl Compiler {
                 return Err(BasicError::new(
                     "ARM compiler: unsupported binary operation in call context",
                 ))
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_call_args(&mut self, args: &[Expr]) -> Result<()> {
+        if args.iter().any(contains_call) {
+            let base = self.temp_cursor;
+            for arg in args {
+                self.emit_expr(arg, 0)?;
+                let slot = self.temp_base + self.temp_cursor;
+                self.temp_cursor += 1;
+                self.emit_store(0, slot)?;
+            }
+            for index in 0..args.len() {
+                self.emit_load(index as u32, self.temp_base + base + index)?;
+            }
+            self.temp_cursor = base;
+        } else {
+            for (index, arg) in args.iter().enumerate() {
+                self.emit_expr(arg, index as u32)?;
             }
         }
         Ok(())
@@ -618,9 +644,6 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         }
         scan = skip_to.unwrap_or(scan + 1);
     }
-    if slots.is_empty() {
-        return Err(BasicError::new("ARM compiler: no numeric assignments"));
-    }
     let slots_len = slots.len();
     let mut c = Compiler {
         mode,
@@ -631,10 +654,12 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         next_label: 0,
         fixups: Vec::new(),
         functions: HashMap::new(),
+        procedures: HashMap::new(),
         return_label: None,
         temp_base: slots_len,
+        temp_cursor: 0,
     };
-    let slot_count = c.slots.len() as u32 + 8;
+    let slot_count = c.slots.len() as u32 + 16;
     let frame = match mode {
         ArmMode::Arm64 => slot_count * 8,
         ArmMode::Arm32 => slot_count * 4,
@@ -661,13 +686,17 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
                 ..
             } = stmt
             {
-                if !is_fn || inline.is_some() {
+                if inline.is_some() {
                     continue;
                 }
                 let end = find_native_def_end(program, index);
                 let label = c.new_label();
-                c.functions.insert(name.to_ascii_uppercase(), label);
-                definitions.push((name.clone(), label, index, end, params.clone()));
+                if *is_fn {
+                    c.functions.insert(name.to_ascii_uppercase(), label);
+                } else {
+                    c.procedures.insert(name.to_ascii_uppercase(), label);
+                }
+                definitions.push((*is_fn, name.clone(), label, index, end, params.clone()));
             }
         }
     }
@@ -695,7 +724,7 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
             c.emit_word(0xE12F_FF1E, "bx lr");
         }
     }
-    for (_name, label, start, end, params) in definitions {
+    for (_is_fn, _name, label, start, end, params) in definitions {
         compile_native_function(&mut c, program, label, start, end, &params)?;
     }
     c.patch_labels()?;
@@ -894,6 +923,16 @@ fn compile_native_range(
                         return Err(BasicError::new("ARM compiler: return outside function"));
                     }
                 }
+                Stmt::ProcCall { name, args, .. } => {
+                    let key = name.to_ascii_uppercase().replace('.', "_");
+                    let Some(label) = c.procedures.get(&key).copied() else {
+                        return Err(BasicError::new(format!(
+                            "ARM compiler: unsupported PROC {name}"
+                        )));
+                    };
+                    c.emit_call_args(args)?;
+                    c.emit_call(label);
+                }
                 Stmt::Return => {
                     if let Some(label) = c.return_label {
                         c.emit_branch(label);
@@ -1047,10 +1086,11 @@ fn compile_native_function(
         }
     }
     c.temp_base = slots.len();
+    c.temp_cursor = 0;
     c.slots = slots;
     let frame = match c.mode {
-        ArmMode::Arm64 => (c.slots.len() as u32 + 8) * 8,
-        ArmMode::Arm32 => (c.slots.len() as u32 + 8) * 4,
+        ArmMode::Arm64 => (c.slots.len() as u32 + 16) * 8,
+        ArmMode::Arm32 => (c.slots.len() as u32 + 16) * 4,
     };
     c.place_label(label);
     match c.mode {

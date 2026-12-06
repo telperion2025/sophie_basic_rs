@@ -143,3 +143,25 @@ fn arm32_nested_native_calls_save_link_register() {
     assert!(asm.contains("pop {r11, pc}"));
     assert!(asm.matches("bl L").count() >= 2);
 }
+
+#[test]
+fn arm64_compiles_native_procedure_call() {
+    let source = "10 X=0\n20 PROCSET\n30 END\n100 DEF PROCSET\n110 X=2\n120 ENDPROC\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("stp x29, x30"));
+}
+
+#[test]
+fn arm64_compiles_multiple_call_arguments() {
+    let source = "10 X=FNADD(FNINC(1),FNINC(2))\n20 END\n100 DEF FNADD(A,B)\n110 =A+B\n200 DEF FNINC(N)\n210 =N+1\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    assert!(
+        code.asm
+            .iter()
+            .filter(|line| line.starts_with("bl"))
+            .count()
+            >= 3
+    );
+}
