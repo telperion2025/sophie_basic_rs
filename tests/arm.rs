@@ -183,3 +183,22 @@ fn arm32_compiles_native_array() {
     assert!(asm.contains("str r0, [r2]"));
     assert!(asm.contains("ldr r0, [r2]"));
 }
+
+#[test]
+fn arm64_compiles_2d_array() {
+    let source = "10 DIM A(1,2)\n20 A(0,1)=42\n30 X=A(0,1)\n40 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("mul"));
+    assert!(asm.contains("str x0, [x2]"));
+    assert!(asm.contains("ldr x0, [x2]"));
+}
+
+#[test]
+fn arm32_compiles_2d_array() {
+    let source = "10 DIM A(1,2)\n20 A(0,1)=42\n30 X=A(0,1)\n40 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("mul"));
+    assert!(asm.contains("str r0, [r2]"));
+}

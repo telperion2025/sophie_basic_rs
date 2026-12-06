@@ -67,6 +67,7 @@ enum FixupKind {
 #[derive(Debug, Clone, Copy)]
 struct ArraySlot {
     base: usize,
+    stride: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,14 +352,22 @@ impl Compiler {
     }
 
     fn emit_array_load(&mut self, name: &str, args: &[Expr], reg: u32) -> Result<()> {
-        if args.len() != 1 {
-            return Err(BasicError::new("ARM compiler: 1-D array index required"));
+        if args.is_empty() || args.len() > 2 {
+            return Err(BasicError::new(
+                "ARM compiler: 1-D/2-D array index required",
+            ));
         }
         let array = *self
             .arrays
             .get(&name.to_ascii_uppercase())
             .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
         self.emit_expr(&args[0], 0)?;
+        if args.len() == 2 {
+            self.emit_expr(&args[1], 1)?;
+            self.emit_imm(2, array.stride as i64)?;
+            self.emit_binop(BinOp::Mul, 0, 2)?;
+            self.emit_add_regs(0, 0, 1);
+        }
         for _ in 0..if self.mode == ArmMode::Arm64 { 3 } else { 2 } {
             self.emit_add_regs(0, 0, 0);
         }
@@ -369,13 +378,19 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_array_store(&mut self, name: &str, index: &Expr, value: &Expr) -> Result<()> {
+    fn emit_array_store(&mut self, name: &str, indices: &[Expr], value: &Expr) -> Result<()> {
         let array = *self
             .arrays
             .get(&name.to_ascii_uppercase())
             .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
         self.emit_expr(value, 0)?;
-        self.emit_expr(index, 1)?;
+        self.emit_expr(&indices[0], 1)?;
+        if indices.len() == 2 {
+            self.emit_expr(&indices[1], 2)?;
+            self.emit_imm(3, array.stride as i64)?;
+            self.emit_binop(BinOp::Mul, 1, 3)?;
+            self.emit_add_regs(1, 1, 2);
+        }
         for _ in 0..if self.mode == ArmMode::Arm64 { 3 } else { 2 } {
             self.emit_add_regs(1, 1, 1);
         }
@@ -867,8 +882,8 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             name,
             indices,
             value,
-        } if indices.len() == 1 => {
-            c.emit_array_store(name, &indices[0], value)?;
+        } if !indices.is_empty() && indices.len() <= 2 => {
+            c.emit_array_store(name, indices, value)?;
             Ok(())
         }
         Stmt::Dim(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
@@ -943,14 +958,25 @@ fn collect_native_slots(
         }
         Stmt::Dim(defs) => {
             for (name, dims) in defs {
-                if dims.len() != 1 {
-                    return Err(BasicError::new("ARM compiler: only 1-D arrays native"));
-                }
-                let size = match dims[0] {
-                    Expr::Number(n) if n >= 0.0 => n as usize + 1,
-                    _ => return Err(BasicError::new("ARM compiler: DIM must be constant")),
+                let sizes: Vec<usize> = dims
+                    .iter()
+                    .map(|dim| match dim {
+                        Expr::Number(n) if *n >= 0.0 => Ok(*n as usize + 1),
+                        _ => Err(BasicError::new("ARM compiler: DIM must be constant")),
+                    })
+                    .collect::<Result<_>>()?;
+                let (size, stride) = match sizes.as_slice() {
+                    [n] => (*n, 1),
+                    [rows, cols] => (rows * cols, *cols),
+                    _ => return Err(BasicError::new("ARM compiler: only 1-D/2-D arrays native")),
                 };
-                arrays.insert(name.to_ascii_uppercase(), ArraySlot { base: *next_slot });
+                arrays.insert(
+                    name.to_ascii_uppercase(),
+                    ArraySlot {
+                        base: *next_slot,
+                        stride,
+                    },
+                );
                 *next_slot += size;
             }
         }
