@@ -166,6 +166,7 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "STOP" => Ok(Stmt::Stop),
         "DIM" => parse_dim(&tokens[1..]),
         "INPUT" => parse_input(&tokens[1..]),
+        "CLOSE" => parse_close(&tokens[1..]),
         "DEF" => parse_def(&tokens[1..]),
         "ENDPROC" | "ENDFUNCTION" => Ok(Stmt::EndDef),
         "DATA" => parse_data(&tokens[1..]),
@@ -567,7 +568,23 @@ fn parse_local(tokens: &[Token], private: bool) -> Result<Stmt> {
 }
 
 fn parse_print(tokens: &[Token]) -> Result<Stmt> {
-    let mut parser = Parser::new(&tokens[1..]);
+    if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
+        let mut parser = Parser::new(&tokens[2..]);
+        let channel = parser.parse_expr()?;
+        parser.accept_sym(',');
+        let (items, newline) = parse_print_items(parser.tokens_at())?;
+        return Ok(Stmt::PrintHash {
+            channel,
+            items,
+            newline,
+        });
+    }
+    let (items, newline) = parse_print_items(&tokens[1..])?;
+    Ok(Stmt::Print { items, newline })
+}
+
+fn parse_print_items(tokens: &[Token]) -> Result<(Vec<PrintItem>, bool)> {
+    let mut parser = Parser::new(tokens);
     let mut items = Vec::new();
     let mut newline = true;
     while !parser.eof() {
@@ -588,7 +605,16 @@ fn parse_print(tokens: &[Token]) -> Result<Stmt> {
             break;
         }
     }
-    Ok(Stmt::Print { items, newline })
+    Ok((items, newline))
+}
+
+fn parse_close(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    parser.accept_sym('#');
+    let channel = parser
+        .parse_expr()
+        .map_err(|_| BasicError::new("Mistake"))?;
+    Ok(Stmt::CloseHash(channel))
 }
 
 fn parse_if(tokens: &[Token]) -> Result<Stmt> {
@@ -684,6 +710,14 @@ fn parse_dim(tokens: &[Token]) -> Result<Stmt> {
 
 fn parse_input(tokens: &[Token]) -> Result<Stmt> {
     let mut parser = Parser::new(tokens);
+    let hash = parser.accept_sym('#');
+    let channel = if hash {
+        let channel = parser.parse_expr()?;
+        parser.accept_sym(',');
+        Some(channel)
+    } else {
+        None
+    };
     let mut names = Vec::new();
     while !parser.eof() {
         if let Some(Token::Str(_)) = parser.peek() {
@@ -703,7 +737,11 @@ fn parse_input(tokens: &[Token]) -> Result<Stmt> {
     if names.is_empty() {
         return Err(BasicError::new("Mistake"));
     }
-    Ok(Stmt::Input(names))
+    if let Some(channel) = channel {
+        Ok(Stmt::InputHash { channel, names })
+    } else {
+        Ok(Stmt::Input(names))
+    }
 }
 
 fn parse_assignment(tokens: &[Token]) -> Result<Stmt> {
@@ -766,6 +804,10 @@ impl<'a> Parser<'a> {
 
     fn peek(&self) -> Option<&'a Token> {
         self.tokens.get(self.pos)
+    }
+
+    fn tokens_at(&self) -> &'a [Token] {
+        &self.tokens[self.pos..]
     }
 
     fn next_ident(&mut self) -> Option<&'a str> {

@@ -57,7 +57,7 @@ Not yet implemented:
 - `CALL`
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
-- events, graphics, sound, file I/O
+- events, graphics, sound
 - inline assembler / CPU cabinet integration
 - SOPHIE libraries
 - REPL
@@ -112,7 +112,7 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `CALL`.
+1. `CALL` and assembler/CPU integration.
 2. Shared Python/Rust conformance expansion.
 4. `no_std` core and serial/framebuffer backend.
 5. Baremetal bring-up.

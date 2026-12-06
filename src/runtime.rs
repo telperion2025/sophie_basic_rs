@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 
-use crate::ast::{BinOp, CaseTest, Expr, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::value::{compare, format_number, Value};
@@ -70,6 +72,11 @@ enum Flow {
     End,
 }
 
+enum FileChannel {
+    Read(BufReader<File>),
+    Write(File),
+}
+
 pub struct Runtime<'a> {
     program: &'a Program,
     vars: HashMap<String, Value>,
@@ -88,6 +95,8 @@ pub struct Runtime<'a> {
     err: i64,
     erl: u32,
     report: String,
+    files: HashMap<i64, FileChannel>,
+    next_channel: i64,
 }
 
 impl<'a> Runtime<'a> {
@@ -110,6 +119,8 @@ impl<'a> Runtime<'a> {
             err: 0,
             erl: 0,
             report: String::new(),
+            files: HashMap::new(),
+            next_channel: 1,
         };
         runtime.collect_defs_and_data();
         runtime
@@ -261,16 +272,27 @@ impl<'a> Runtime<'a> {
         match stmt {
             Stmt::Nop => Ok(Flow::Next),
             Stmt::Print { items, newline } => {
-                for item in items {
-                    let value = self.eval(&item.expr)?;
-                    self.write_value(&value);
-                    match item.sep {
-                        PrintSep::Semicolon | PrintSep::None => {}
-                        PrintSep::Comma => self.write_tab(),
+                let text = self.render_print(items, *newline)?;
+                self.output.push_str(&text);
+                Ok(Flow::Next)
+            }
+            Stmt::PrintHash {
+                channel,
+                items,
+                newline,
+            } => {
+                let channel = self.eval(channel)?.as_int()?;
+                let text = self.render_print(items, *newline)?;
+                let file = self
+                    .files
+                    .get_mut(&channel)
+                    .ok_or_else(|| BasicError::new("Bad channel"))?;
+                match file {
+                    FileChannel::Write(file) => {
+                        file.write_all(text.as_bytes())
+                            .map_err(|_| BasicError::new("Cannot write file"))?;
                     }
-                }
-                if *newline {
-                    self.output.push('\n');
+                    FileChannel::Read(_) => return Err(BasicError::new("Bad channel")),
                 }
                 Ok(Flow::Next)
             }
@@ -451,6 +473,47 @@ impl<'a> Runtime<'a> {
                         )
                     };
                     self.set_var(name, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::InputHash { channel, names } => {
+                let channel = self.eval(channel)?.as_int()?;
+                let line = {
+                    let file = self
+                        .files
+                        .get_mut(&channel)
+                        .ok_or_else(|| BasicError::new("Bad channel"))?;
+                    match file {
+                        FileChannel::Read(file) => {
+                            let mut line = String::new();
+                            file.read_line(&mut line)
+                                .map_err(|_| BasicError::new("Cannot read file"))?;
+                            line
+                        }
+                        FileChannel::Write(_) => return Err(BasicError::new("Bad channel")),
+                    }
+                };
+                let fields: Vec<&str> = line.trim_end_matches(['\n', '\r']).split(',').collect();
+                for (index, name) in names.iter().enumerate() {
+                    let raw = fields.get(index).copied().unwrap_or("").trim();
+                    let value = if name.ends_with('$') {
+                        Value::Str(raw.to_string())
+                    } else {
+                        Value::Num(
+                            raw.parse::<f64>()
+                                .map_err(|_| BasicError::new("Bad number"))?,
+                        )
+                    };
+                    self.set_var(name, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::CloseHash(channel) => {
+                let channel = self.eval(channel)?.as_int()?;
+                if channel == 0 {
+                    self.files.clear();
+                } else if self.files.remove(&channel).is_none() {
+                    return Err(BasicError::new("Bad channel"));
                 }
                 Ok(Flow::Next)
             }
@@ -999,6 +1062,28 @@ impl<'a> Runtime<'a> {
 
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
         let upper = name.to_ascii_uppercase();
+        if upper == "OPENOUT" || upper == "OPENIN" || upper == "OPENUP" {
+            if args.len() != 1 {
+                return Err(BasicError::new("Mistake"));
+            }
+            let path = self.eval(&args[0])?.as_str();
+            let channel = self.next_channel;
+            self.next_channel += 1;
+            let file = match upper.as_str() {
+                "OPENOUT" => File::create(path).map(FileChannel::Write),
+                "OPENIN" => File::open(path).map(|file| FileChannel::Read(BufReader::new(file))),
+                _ => OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)
+                    .map(FileChannel::Write),
+            }
+            .map_err(|_| BasicError::new("Cannot open file"))?;
+            self.files.insert(channel, file);
+            return Ok(Value::Num(channel as f64));
+        }
         if upper == "EVAL" && args.len() == 1 {
             let text = self.eval(&args[0])?.as_str();
             let expr = parse_expression(&text)?;
@@ -1254,20 +1339,20 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn write_value(&mut self, value: &Value) {
-        self.output.push_str(&value.as_str());
-    }
-
-    fn write_tab(&mut self) {
-        let column = self
-            .output
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .chars()
-            .count();
-        let pad = 8 - (column % 8);
-        self.output.push_str(&" ".repeat(pad));
+    fn render_print(&mut self, items: &[PrintItem], newline: bool) -> Result<String> {
+        let mut text = String::new();
+        for item in items {
+            let value = self.eval(&item.expr)?;
+            text.push_str(&value.as_str());
+            if item.sep == PrintSep::Comma {
+                let column = text.rsplit('\n').next().unwrap_or("").chars().count();
+                text.push_str(&" ".repeat(8 - (column % 8)));
+            }
+        }
+        if newline {
+            text.push('\n');
+        }
+        Ok(text)
     }
 }
 

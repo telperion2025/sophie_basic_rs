@@ -52,6 +52,11 @@ pub enum Stmt {
         items: Vec<PrintItem>,
         newline: bool,
     },
+    PrintHash {
+        channel: Expr,
+        items: Vec<PrintItem>,
+        newline: bool,
+    },
     Assign {
         name: String,
         indices: Vec<Expr>,
@@ -86,6 +91,11 @@ pub enum Stmt {
     Stop,
     Dim(Vec<(String, Vec<Expr>)>),
     Input(Vec<String>),
+    InputHash {
+        channel: Expr,
+        names: Vec<String>,
+    },
+    CloseHash(Expr),
     Def {
         name: String,
         params: Vec<String>,
