@@ -40,6 +40,8 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         return_label: None,
         temp_base: 0,
         temp_cursor: 0,
+        arrays: HashMap::new(),
+        next_slot: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -63,6 +65,11 @@ enum FixupKind {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct ArraySlot {
+    base: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Fixup {
     at: usize,
     label: usize,
@@ -83,6 +90,8 @@ struct Compiler {
     return_label: Option<usize>,
     temp_base: usize,
     temp_cursor: usize,
+    arrays: HashMap<String, ArraySlot>,
+    next_slot: usize,
 }
 
 impl Compiler {
@@ -178,6 +187,9 @@ impl Compiler {
                 }
             }
             Expr::Call(name, args) => {
+                if self.arrays.contains_key(&name.to_ascii_uppercase()) {
+                    return self.emit_array_load(name, args, reg);
+                }
                 let key = name
                     .to_ascii_uppercase()
                     .strip_prefix("FN")
@@ -334,6 +346,97 @@ impl Compiler {
                     "ARM compiler: unsupported binary operation in call context",
                 ))
             }
+        }
+        Ok(())
+    }
+
+    fn emit_array_load(&mut self, name: &str, args: &[Expr], reg: u32) -> Result<()> {
+        if args.len() != 1 {
+            return Err(BasicError::new("ARM compiler: 1-D array index required"));
+        }
+        let array = *self
+            .arrays
+            .get(&name.to_ascii_uppercase())
+            .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
+        self.emit_expr(&args[0], 0)?;
+        for _ in 0..if self.mode == ArmMode::Arm64 { 3 } else { 2 } {
+            self.emit_add_regs(0, 0, 0);
+        }
+        let base_offset = (array.base * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
+        self.emit_add_imm(2, 31, base_offset)?;
+        self.emit_add_regs(2, 2, 0);
+        self.emit_load_base(reg, 2)?;
+        Ok(())
+    }
+
+    fn emit_array_store(&mut self, name: &str, index: &Expr, value: &Expr) -> Result<()> {
+        let array = *self
+            .arrays
+            .get(&name.to_ascii_uppercase())
+            .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
+        self.emit_expr(value, 0)?;
+        self.emit_expr(index, 1)?;
+        for _ in 0..if self.mode == ArmMode::Arm64 { 3 } else { 2 } {
+            self.emit_add_regs(1, 1, 1);
+        }
+        let base_offset = (array.base * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
+        self.emit_add_imm(2, 31, base_offset)?;
+        self.emit_add_regs(2, 2, 1);
+        self.emit_store_base(0, 2)?;
+        Ok(())
+    }
+
+    fn emit_add_regs(&mut self, dst: u32, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x8B00_0000 | (rm << 16) | (rn << 5) | dst,
+                format!("add x{}, x{}, x{}", dst, rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE080_0000 | (rn << 16) | (dst << 12) | rm,
+                format!("add r{}, r{}, r{}", dst, rn, rm),
+            ),
+        }
+    }
+
+    fn emit_add_imm(&mut self, dst: u32, rn: u32, imm: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x9100_0000 | (imm << 10) | (rn << 5) | dst,
+                format!("add x{}, x{}, #{}", dst, rn, imm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE280_0000 | (rn << 16) | (dst << 12) | imm,
+                format!("add r{}, r{}, #{}", dst, rn, imm),
+            ),
+        }
+        Ok(())
+    }
+
+    fn emit_load_base(&mut self, dst: u32, base: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xF940_0000 | (base << 5) | dst,
+                format!("ldr x{}, [x{}]", dst, base),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE590_0000 | (base << 16) | (dst << 12),
+                format!("ldr r{}, [r{}]", dst, base),
+            ),
+        }
+        Ok(())
+    }
+
+    fn emit_store_base(&mut self, src: u32, base: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xF900_0000 | (base << 5) | src,
+                format!("str x{}, [x{}]", src, base),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE580_0000 | (base << 16) | (src << 12),
+                format!("str r{}, [r{}]", src, base),
+            ),
         }
         Ok(())
     }
@@ -630,6 +733,8 @@ pub fn compile_program(source: &str, mode: ArmMode) -> Result<Emitted> {
 
 pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitted> {
     let mut slots = HashMap::new();
+    let mut arrays = HashMap::new();
+    let mut next_slot = 0usize;
     let mut last_numeric = None;
     let mut scan = 0usize;
     while scan < program.lines.len() {
@@ -640,11 +745,17 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
                 skip_to = Some(find_native_def_end(program, scan) + 1);
                 break;
             }
-            collect_native_slots(stmt, &mut slots, &mut last_numeric)?;
+            collect_native_slots(
+                stmt,
+                &mut slots,
+                &mut arrays,
+                &mut next_slot,
+                &mut last_numeric,
+            )?;
         }
         scan = skip_to.unwrap_or(scan + 1);
     }
-    let slots_len = slots.len();
+    let slots_len = next_slot;
     let mut c = Compiler {
         mode,
         bytes: Vec::new(),
@@ -658,8 +769,10 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         return_label: None,
         temp_base: slots_len,
         temp_cursor: 0,
+        arrays,
+        next_slot: slots_len,
     };
-    let slot_count = c.slots.len() as u32 + 16;
+    let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
         ArmMode::Arm64 => slot_count * 8,
         ArmMode::Arm32 => slot_count * 4,
@@ -750,7 +863,15 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             c.emit_store(0, slot)?;
             Ok(())
         }
-        Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
+        Stmt::Assign {
+            name,
+            indices,
+            value,
+        } if indices.len() == 1 => {
+            c.emit_array_store(name, &indices[0], value)?;
+            Ok(())
+        }
+        Stmt::Dim(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
         Stmt::If {
             cond,
             then_body,
@@ -779,6 +900,8 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
 fn collect_native_slots(
     stmt: &Stmt,
     slots: &mut HashMap<String, usize>,
+    arrays: &mut HashMap<String, ArraySlot>,
+    next_slot: &mut usize,
     last_numeric: &mut Option<String>,
 ) -> Result<()> {
     match stmt {
@@ -787,8 +910,9 @@ fn collect_native_slots(
             indices,
             value,
         } if indices.is_empty() && !name.ends_with('$') => {
-            let next = slots.len();
+            let next = *next_slot;
             slots.entry(name.to_ascii_uppercase()).or_insert(next);
+            *next_slot += 1;
             *last_numeric = Some(name.to_ascii_uppercase());
             if !matches!(
                 value,
@@ -809,12 +933,26 @@ fn collect_native_slots(
             ..
         } => {
             for nested in then_body.iter().chain(else_body.iter()) {
-                collect_native_slots(nested, slots, last_numeric)?;
+                collect_native_slots(nested, slots, arrays, next_slot, last_numeric)?;
             }
         }
         Stmt::For { var, .. } => {
-            let next = slots.len();
+            let next = *next_slot;
             slots.entry(var.to_ascii_uppercase()).or_insert(next);
+            *next_slot += 1;
+        }
+        Stmt::Dim(defs) => {
+            for (name, dims) in defs {
+                if dims.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: only 1-D arrays native"));
+                }
+                let size = match dims[0] {
+                    Expr::Number(n) if n >= 0.0 => n as usize + 1,
+                    _ => return Err(BasicError::new("ARM compiler: DIM must be constant")),
+                };
+                arrays.insert(name.to_ascii_uppercase(), ArraySlot { base: *next_slot });
+                *next_slot += size;
+            }
         }
         _ => {}
     }
@@ -940,6 +1078,7 @@ fn compile_native_range(
                         return Err(BasicError::new("ARM compiler: return outside function"));
                     }
                 }
+                Stmt::Dim(_) => {}
                 Stmt::Nop
                 | Stmt::End
                 | Stmt::Stop
@@ -1070,9 +1209,11 @@ fn compile_native_function(
     let saved_slots = std::mem::take(&mut c.slots);
     let saved_return = c.return_label;
     let mut slots = HashMap::new();
+    let mut arrays = HashMap::new();
+    let mut next_slot = 0usize;
     for param in params {
-        let next = slots.len();
-        slots.insert(param.to_ascii_uppercase(), next);
+        slots.insert(param.to_ascii_uppercase(), next_slot);
+        next_slot += 1;
     }
     let mut last = None;
     for line in program
@@ -1082,15 +1223,17 @@ fn compile_native_function(
         .skip(start + 1)
     {
         for stmt in &line.statements {
-            collect_native_slots(stmt, &mut slots, &mut last)?;
+            collect_native_slots(stmt, &mut slots, &mut arrays, &mut next_slot, &mut last)?;
         }
     }
-    c.temp_base = slots.len();
+    c.temp_base = next_slot;
     c.temp_cursor = 0;
+    c.arrays = arrays;
+    c.next_slot = next_slot;
     c.slots = slots;
     let frame = match c.mode {
-        ArmMode::Arm64 => (c.slots.len() as u32 + 16) * 8,
-        ArmMode::Arm32 => (c.slots.len() as u32 + 16) * 4,
+        ArmMode::Arm64 => (c.next_slot as u32 + 16) * 8,
+        ArmMode::Arm32 => (c.next_slot as u32 + 16) * 4,
     };
     c.place_label(label);
     match c.mode {
