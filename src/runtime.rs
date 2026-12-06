@@ -1,0 +1,789 @@
+use std::collections::{HashMap, VecDeque};
+
+use crate::ast::{BinOp, Expr, PrintSep, Stmt, UnOp};
+use crate::error::{BasicError, Result};
+use crate::parser::{Line, Program};
+use crate::value::{compare, format_number, Value};
+
+#[derive(Debug, Clone)]
+struct Array {
+    sizes: Vec<usize>,
+    data: Vec<Value>,
+}
+
+impl Array {
+    fn new(dims: &[usize], string: bool) -> Self {
+        let sizes: Vec<usize> = dims.iter().map(|n| n + 1).collect();
+        let len = sizes.iter().product::<usize>().max(1);
+        let default = if string {
+            Value::Str(String::new())
+        } else {
+            Value::Num(0.0)
+        };
+        Self {
+            sizes,
+            data: vec![default; len],
+        }
+    }
+
+    fn offset(&self, indices: &[usize]) -> Result<usize> {
+        if indices.len() != self.sizes.len() {
+            return Err(BasicError::new("Bad subscript"));
+        }
+        let mut offset = 0usize;
+        for (index, size) in indices.iter().zip(self.sizes.iter()) {
+            if *index >= *size {
+                return Err(BasicError::new("Bad subscript"));
+            }
+            offset = offset * *size + *index;
+        }
+        Ok(offset)
+    }
+
+    fn get(&self, indices: &[usize]) -> Result<Value> {
+        Ok(self.data[self.offset(indices)?].clone())
+    }
+
+    fn set(&mut self, indices: &[usize], value: Value) -> Result<()> {
+        let offset = self.offset(indices)?;
+        self.data[offset] = value;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Next,
+    Goto(u32),
+    Return,
+    End,
+}
+
+pub struct Runtime<'a> {
+    program: &'a Program,
+    vars: HashMap<String, Value>,
+    arrays: HashMap<String, Array>,
+    input: VecDeque<String>,
+    output: String,
+    rng: u64,
+    steps: usize,
+}
+
+impl<'a> Runtime<'a> {
+    pub fn new(program: &'a Program, input: Vec<String>) -> Self {
+        Self {
+            program,
+            vars: HashMap::new(),
+            arrays: HashMap::new(),
+            input: input.into(),
+            output: String::new(),
+            rng: 0x5EED_1234_ABCD_0001,
+            steps: 0,
+        }
+    }
+
+    pub fn run(mut self) -> Result<String> {
+        if self.program.lines.is_empty() {
+            return Ok(self.output);
+        }
+        let flow = self.exec_lines(0, self.program.lines.len(), false)?;
+        match flow {
+            Flow::End | Flow::Next | Flow::Return => Ok(self.output),
+            Flow::Goto(line) => Err(BasicError::at(format!("No such line {}", line), line)),
+        }
+    }
+
+    fn exec_lines(&mut self, start: usize, end: usize, stop_on_return: bool) -> Result<Flow> {
+        let mut index = start;
+        'lines: while index < end && index < self.program.lines.len() {
+            let line = &self.program.lines[index];
+            let number = line.number;
+            let statements = line.statements.clone();
+            for stmt in &statements {
+                self.steps += 1;
+                if self.steps > 10_000_000 {
+                    return Err(BasicError::at("Program step limit", number));
+                }
+                let flow = self.exec_stmt(stmt, index).map_err(|e| {
+                    if e.line.is_some() {
+                        e
+                    } else {
+                        BasicError::at(e.message, number)
+                    }
+                })?;
+                match flow {
+                    Flow::Next => {}
+                    Flow::Goto(target) => {
+                        let target_index = self.program.index_of(target).ok_or_else(|| {
+                            BasicError::at(format!("No such line {}", target), number)
+                        })?;
+                        index = target_index;
+                        continue 'lines;
+                    }
+                    Flow::Return => {
+                        if stop_on_return {
+                            return Ok(Flow::Return);
+                        }
+                        return Err(BasicError::at("Not in a PROC/FN", number));
+                    }
+                    Flow::End => return Ok(Flow::End),
+                }
+            }
+            index += 1;
+        }
+        Ok(Flow::Next)
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt, line_index: usize) -> Result<Flow> {
+        match stmt {
+            Stmt::Nop => Ok(Flow::Next),
+            Stmt::Print { items, newline } => {
+                for item in items {
+                    let value = self.eval(&item.expr)?;
+                    self.write_value(&value);
+                    match item.sep {
+                        PrintSep::Semicolon | PrintSep::None => {}
+                        PrintSep::Comma => self.write_tab(),
+                    }
+                }
+                if *newline {
+                    self.output.push('\n');
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Assign {
+                name,
+                indices,
+                value,
+            } => {
+                let value = self.eval(value)?;
+                if indices.is_empty() {
+                    self.set_var(name, value)?;
+                } else {
+                    let idx = self.eval_indices(indices)?;
+                    let value = self.coerce_index_value(name, value);
+                    let array = self
+                        .arrays
+                        .get_mut(name)
+                        .ok_or_else(|| BasicError::new("Bad subscript"))?;
+                    array.set(&idx, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let branch = if self.eval(cond)?.truthy() {
+                    then_body
+                } else {
+                    else_body
+                };
+                for nested in branch {
+                    match self.exec_stmt(nested, line_index)? {
+                        Flow::Next => {}
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                step,
+            } => self.exec_for(var, start, end, step.as_ref(), line_index),
+            Stmt::Next(_) => Ok(Flow::Next),
+            Stmt::While(cond) => self.exec_while(cond, line_index),
+            Stmt::EndWhile => Ok(Flow::Next),
+            Stmt::Repeat => self.exec_repeat(line_index),
+            Stmt::Until(_) => Ok(Flow::Next),
+            Stmt::Goto(line) => Ok(Flow::Goto(*line)),
+            Stmt::Gosub(line) => {
+                let target = self
+                    .program
+                    .index_of(*line)
+                    .ok_or_else(|| BasicError::new(format!("No such line {}", line)))?;
+                match self.exec_lines(target, self.program.lines.len(), true)? {
+                    Flow::Return | Flow::Next => Ok(Flow::Next),
+                    other => Ok(other),
+                }
+            }
+            Stmt::Return => Ok(Flow::Return),
+            Stmt::End | Stmt::Stop => Ok(Flow::End),
+            Stmt::Dim(defs) => {
+                for (name, dims) in defs {
+                    let sizes = self.eval_indices(dims)?;
+                    self.arrays.insert(
+                        name.to_ascii_uppercase(),
+                        Array::new(&sizes, name.ends_with('$')),
+                    );
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Input(names) => {
+                for name in names {
+                    let raw = self
+                        .input
+                        .pop_front()
+                        .ok_or_else(|| BasicError::new("End of input"))?;
+                    let value = if name.ends_with('$') {
+                        Value::Str(raw)
+                    } else {
+                        Value::Num(
+                            raw.trim()
+                                .parse::<f64>()
+                                .map_err(|_| BasicError::new("Bad number"))?,
+                        )
+                    };
+                    self.set_var(name, value)?;
+                }
+                Ok(Flow::Next)
+            }
+        }
+    }
+
+    fn exec_for(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        step: Option<&Expr>,
+        line_index: usize,
+    ) -> Result<Flow> {
+        let next_index = self.find_matching(line_index, "NEXT")?;
+        let start_value = self.eval(start)?.as_num()?;
+        let end_value = self.eval(end)?.as_num()?;
+        let step_value = match step {
+            Some(expr) => self.eval(expr)?.as_num()?,
+            None => 1.0,
+        };
+        if step_value == 0.0 {
+            return Err(BasicError::new("Mistake"));
+        }
+        let mut value = start_value;
+        loop {
+            let keep_going = if step_value > 0.0 {
+                value <= end_value
+            } else {
+                value >= end_value
+            };
+            if !keep_going {
+                break;
+            }
+            self.set_var(var, Value::Num(value))?;
+            match self.exec_lines(line_index + 1, next_index, false)? {
+                Flow::Next => {}
+                other => return Ok(other),
+            }
+            value += step_value;
+        }
+        let after = self.program.line_number(next_index + 1);
+        match after {
+            Some(line) => Ok(Flow::Goto(line)),
+            None => Ok(Flow::End),
+        }
+    }
+
+    fn exec_while(&mut self, cond: &Expr, line_index: usize) -> Result<Flow> {
+        let end_index = self.find_matching(line_index, "ENDWHILE")?;
+        while self.eval(cond)?.truthy() {
+            match self.exec_lines(line_index + 1, end_index, false)? {
+                Flow::Next => {}
+                other => return Ok(other),
+            }
+        }
+        let after = self.program.line_number(end_index + 1);
+        match after {
+            Some(line) => Ok(Flow::Goto(line)),
+            None => Ok(Flow::End),
+        }
+    }
+
+    fn exec_repeat(&mut self, line_index: usize) -> Result<Flow> {
+        let until_index = self.find_matching(line_index, "UNTIL")?;
+        let until_cond = match self.program.lines[until_index].statements.first() {
+            Some(Stmt::Until(expr)) => expr.clone(),
+            _ => return Err(BasicError::new("Mistake")),
+        };
+        loop {
+            match self.exec_lines(line_index + 1, until_index, false)? {
+                Flow::Next => {}
+                other => return Ok(other),
+            }
+            if self.eval(&until_cond)?.truthy() {
+                break;
+            }
+        }
+        let after = self.program.line_number(until_index + 1);
+        match after {
+            Some(line) => Ok(Flow::Goto(line)),
+            None => Ok(Flow::End),
+        }
+    }
+
+    fn find_matching(&self, start: usize, closing: &str) -> Result<usize> {
+        let mut depth = 0i32;
+        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+            for stmt in &line.statements {
+                let (open, close) = match closing {
+                    "NEXT" => (is_for(stmt), is_next(stmt)),
+                    "ENDWHILE" => (is_while(stmt), is_endwhile(stmt)),
+                    "UNTIL" => (is_repeat(stmt), is_until(stmt)),
+                    _ => (false, false),
+                };
+                if open {
+                    depth += 1;
+                }
+                if close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(index);
+                    }
+                }
+            }
+        }
+        Err(BasicError::new("Mistake"))
+    }
+
+    fn eval_indices(&mut self, exprs: &[Expr]) -> Result<Vec<usize>> {
+        let mut out = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let n = self.eval(expr)?.as_num()?;
+            if n < 0.0 {
+                return Err(BasicError::new("Bad subscript"));
+            }
+            out.push(n as usize);
+        }
+        Ok(out)
+    }
+
+    fn eval(&mut self, expr: &Expr) -> Result<Value> {
+        match expr {
+            Expr::Number(n) => Ok(Value::Num(*n)),
+            Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Var(name) => self.get_var(name),
+            Expr::Call(name, args) => {
+                if self.arrays.contains_key(&name.to_ascii_uppercase()) {
+                    let indices = self.eval_indices(args)?;
+                    let array = self.arrays.get(&name.to_ascii_uppercase()).unwrap();
+                    return array.get(&indices);
+                }
+                self.eval_call(name, args)
+            }
+            Expr::Unary(UnOp::Neg, expr) => Ok(Value::Num(-self.eval(expr)?.as_num()?)),
+            Expr::Unary(UnOp::Not, expr) => Ok(Value::Num(if self.eval(expr)?.truthy() {
+                0.0
+            } else {
+                -1.0
+            })),
+            Expr::Binary(op, left, right) => {
+                if *op == BinOp::And {
+                    let left_value = self.eval(left)?;
+                    if !left_value.truthy() {
+                        return Ok(Value::Num(0.0));
+                    }
+                    return Ok(Value::Num(if self.eval(right)?.truthy() {
+                        -1.0
+                    } else {
+                        0.0
+                    }));
+                }
+                if *op == BinOp::Or {
+                    let left_value = self.eval(left)?;
+                    if left_value.truthy() {
+                        return Ok(Value::Num(-1.0));
+                    }
+                    return Ok(Value::Num(if self.eval(right)?.truthy() {
+                        -1.0
+                    } else {
+                        0.0
+                    }));
+                }
+                let left_value = self.eval(left)?;
+                let right_value = self.eval(right)?;
+                self.eval_binary(*op, left_value, right_value)
+            }
+        }
+    }
+
+    fn eval_binary(&self, op: BinOp, left: Value, right: Value) -> Result<Value> {
+        match op {
+            BinOp::Add => {
+                if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
+                    Ok(Value::Str(format!("{}{}", left.as_str(), right.as_str())))
+                } else {
+                    Ok(Value::Num(left.as_num()? + right.as_num()?))
+                }
+            }
+            BinOp::Sub => Ok(Value::Num(left.as_num()? - right.as_num()?)),
+            BinOp::Mul => Ok(Value::Num(left.as_num()? * right.as_num()?)),
+            BinOp::Div => {
+                let divisor = right.as_num()?;
+                if divisor == 0.0 {
+                    return Err(BasicError::new("Division by zero"));
+                }
+                Ok(Value::Num(left.as_num()? / divisor))
+            }
+            BinOp::Mod => {
+                let divisor = right.as_num()?;
+                if divisor == 0.0 {
+                    return Err(BasicError::new("Division by zero"));
+                }
+                Ok(Value::Num(left.as_num()? % divisor))
+            }
+            BinOp::IDiv => {
+                let divisor = right.as_num()?;
+                if divisor == 0.0 {
+                    return Err(BasicError::new("Division by zero"));
+                }
+                Ok(Value::Num((left.as_num()? / divisor).trunc()))
+            }
+            BinOp::Pow => Ok(Value::Num(left.as_num()?.powf(right.as_num()?))),
+            BinOp::Eq => Ok(bool_value(
+                compare(&left, &right)? == std::cmp::Ordering::Equal,
+            )),
+            BinOp::Ne => Ok(bool_value(
+                compare(&left, &right)? != std::cmp::Ordering::Equal,
+            )),
+            BinOp::Lt => Ok(bool_value(
+                compare(&left, &right)? == std::cmp::Ordering::Less,
+            )),
+            BinOp::Le => Ok(bool_value(
+                compare(&left, &right)? != std::cmp::Ordering::Greater,
+            )),
+            BinOp::Gt => Ok(bool_value(
+                compare(&left, &right)? == std::cmp::Ordering::Greater,
+            )),
+            BinOp::Ge => Ok(bool_value(
+                compare(&left, &right)? != std::cmp::Ordering::Less,
+            )),
+            BinOp::And | BinOp::Or => unreachable!(),
+        }
+    }
+
+    fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
+        let upper = name.to_ascii_uppercase();
+        if upper == "PI" && args.is_empty() {
+            return Ok(Value::Num(std::f64::consts::PI));
+        }
+        if upper == "TRUE" && args.is_empty() {
+            return Ok(Value::Num(-1.0));
+        }
+        if upper == "FALSE" && args.is_empty() {
+            return Ok(Value::Num(0.0));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval(arg)?);
+        }
+        match upper.as_str() {
+            "ABS" => one_num(&values, f64::abs),
+            "INT" => one_num(&values, f64::trunc),
+            "SGN" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()?;
+                Ok(Value::Num(if n < 0.0 {
+                    -1.0
+                } else if n > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }))
+            }
+            "SQR" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()?;
+                if n < 0.0 {
+                    Err(BasicError::new("Negative root"))
+                } else {
+                    Ok(Value::Num(n.sqrt()))
+                }
+            }
+            "SIN" => one_num(&values, f64::sin),
+            "COS" => one_num(&values, f64::cos),
+            "TAN" => one_num(&values, f64::tan),
+            "ATN" => one_num(&values, f64::atan),
+            "EXP" => one_num(&values, f64::exp),
+            "LN" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()?;
+                if n <= 0.0 {
+                    Err(BasicError::new("Log range"))
+                } else {
+                    Ok(Value::Num(n.ln()))
+                }
+            }
+            "LOG" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()?;
+                if n <= 0.0 {
+                    Err(BasicError::new("Log range"))
+                } else {
+                    Ok(Value::Num(n.log10()))
+                }
+            }
+            "ROUND" => {
+                if values.len() == 2 {
+                    let places = values[1].as_int()? as i32;
+                    let factor = 10f64.powi(places);
+                    Ok(Value::Num((values[0].as_num()? * factor).round() / factor))
+                } else {
+                    one_num(&values, f64::round)
+                }
+            }
+            "RND" => {
+                if values.is_empty() {
+                    Ok(Value::Num(self.next_random()))
+                } else {
+                    let max = values[0].as_num()?.abs() as u64;
+                    if max == 0 {
+                        Ok(Value::Num(self.next_random()))
+                    } else {
+                        Ok(Value::Num((self.next_random() * max as f64).floor()))
+                    }
+                }
+            }
+            "LEN" => {
+                let s = one_str(&values)?;
+                Ok(Value::Num(s.chars().count() as f64))
+            }
+            "LEFT$" => {
+                let s = one_str(&values)?;
+                let n = values
+                    .get(1)
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                Ok(Value::Str(s.chars().take(n.max(0) as usize).collect()))
+            }
+            "RIGHT$" => {
+                let s = one_str(&values)?;
+                let n = values
+                    .get(1)
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                let chars: Vec<char> = s.chars().collect();
+                let start = chars.len().saturating_sub(n.max(0) as usize);
+                Ok(Value::Str(chars[start..].iter().collect()))
+            }
+            "MID$" => {
+                let s = one_str(&values)?;
+                let start = values
+                    .get(1)
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                let len = values
+                    .get(2)
+                    .map(|v| v.as_int())
+                    .transpose()?
+                    .unwrap_or(i64::MAX);
+                let chars: Vec<char> = s.chars().collect();
+                let begin = (start.max(1) as usize - 1).min(chars.len());
+                let end = begin.saturating_add(len.max(0) as usize).min(chars.len());
+                Ok(Value::Str(chars[begin..end].iter().collect()))
+            }
+            "CHR$" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                let ch =
+                    char::from_u32(n.max(0) as u32).ok_or_else(|| BasicError::new("Bad number"))?;
+                Ok(Value::Str(ch.to_string()))
+            }
+            "ASC" => {
+                let s = one_str(&values)?;
+                Ok(Value::Num(
+                    s.chars().next().map(|c| c as u32).unwrap_or(0) as f64
+                ))
+            }
+            "STR$" => Ok(Value::Str(
+                values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_str(),
+            )),
+            "VAL" => {
+                let s = one_str(&values)?;
+                Ok(Value::Num(
+                    s.trim()
+                        .parse::<f64>()
+                        .map_err(|_| BasicError::new("Type mismatch"))?,
+                ))
+            }
+            "INSTR" => {
+                let haystack = one_str(&values)?;
+                let needle = values
+                    .get(1)
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_str();
+                let start = values
+                    .get(2)
+                    .map(|v| v.as_int())
+                    .transpose()?
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let hay_chars: Vec<char> = haystack.chars().collect();
+                let needle_chars: Vec<char> = needle.chars().collect();
+                let begin = start.saturating_sub(1);
+                let mut found = 0usize;
+                if !needle_chars.is_empty() && begin <= hay_chars.len() {
+                    for i in begin..=hay_chars.len().saturating_sub(needle_chars.len()) {
+                        if hay_chars[i..].starts_with(&needle_chars) {
+                            found = i + 1;
+                            break;
+                        }
+                    }
+                }
+                Ok(Value::Num(found as f64))
+            }
+            "STRING$" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                let ch = values
+                    .get(1)
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()? as u32;
+                let ch = char::from_u32(ch).ok_or_else(|| BasicError::new("Bad number"))?;
+                Ok(Value::Str(
+                    std::iter::repeat_n(ch, n.max(0) as usize).collect(),
+                ))
+            }
+            _ => Err(BasicError::new(format!("No such FN/PROC {}", name))),
+        }
+    }
+
+    fn next_random(&mut self) -> f64 {
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.rng >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn get_var(&self, name: &str) -> Result<Value> {
+        if name.eq_ignore_ascii_case("PI") {
+            return Ok(Value::Num(std::f64::consts::PI));
+        }
+        if name.eq_ignore_ascii_case("TRUE") {
+            return Ok(Value::Num(-1.0));
+        }
+        if name.eq_ignore_ascii_case("FALSE") {
+            return Ok(Value::Num(0.0));
+        }
+        self.vars
+            .get(&name.to_ascii_uppercase())
+            .cloned()
+            .ok_or_else(|| BasicError::new("No such variable"))
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
+        let value = coerce_for_name(name, value)?;
+        self.vars.insert(name.to_ascii_uppercase(), value);
+        Ok(())
+    }
+
+    fn coerce_index_value(&self, name: &str, value: Value) -> Value {
+        if name.ends_with('$') {
+            Value::Str(value.as_str())
+        } else {
+            Value::Num(value.as_num().unwrap_or(0.0))
+        }
+    }
+
+    fn write_value(&mut self, value: &Value) {
+        self.output.push_str(&value.as_str());
+    }
+
+    fn write_tab(&mut self) {
+        let column = self
+            .output
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .count();
+        let pad = 8 - (column % 8);
+        self.output.push_str(&" ".repeat(pad));
+    }
+}
+
+fn coerce_for_name(name: &str, value: Value) -> Result<Value> {
+    if name.ends_with('$') {
+        Ok(Value::Str(value.as_str()))
+    } else if name.ends_with('%') {
+        Ok(Value::Num(value.as_int()? as f64))
+    } else {
+        Ok(value)
+    }
+}
+
+fn bool_value(value: bool) -> Value {
+    Value::Num(if value { -1.0 } else { 0.0 })
+}
+
+fn one_num(values: &[Value], f: impl Fn(f64) -> f64) -> Result<Value> {
+    let value = values
+        .first()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .as_num()?;
+    Ok(Value::Num(f(value)))
+}
+
+fn one_str(values: &[Value]) -> Result<String> {
+    Ok(values
+        .first()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .as_str())
+}
+
+fn is_for(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::For { .. })
+}
+fn is_next(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Next(_))
+}
+fn is_while(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::While(_))
+}
+fn is_endwhile(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::EndWhile)
+}
+fn is_repeat(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Repeat)
+}
+fn is_until(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Until(_))
+}
+
+pub fn run_program(program: &Program, input: Vec<String>) -> Result<String> {
+    Runtime::new(program, input).run()
+}
+
+pub fn run_source(source: &str, input: Vec<String>) -> Result<String> {
+    let program = crate::parser::parse_program(source)?;
+    run_program(&program, input)
+}
+
+pub fn print_number(n: f64) -> String {
+    format_number(n)
+}
+
+pub fn _line_count(program: &Program) -> usize {
+    program.lines.len()
+}
+
+pub fn _first_line(program: &Program) -> Option<&Line> {
+    program.lines.first()
+}

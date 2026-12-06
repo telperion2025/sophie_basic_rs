@@ -1,0 +1,116 @@
+use sophie_basic::run_source;
+
+fn run(source: &str) -> String {
+    run_source(source, Vec::new()).unwrap()
+}
+
+#[test]
+fn prints_arithmetic_and_strings() {
+    assert_eq!(
+        run("10 PRINT 2+3*4\n20 PRINT \"SOPHIE\";\" BASIC\"\n"),
+        "14\nSOPHIE BASIC\n"
+    );
+}
+
+#[test]
+fn variables_and_suffixes() {
+    assert_eq!(
+        run("10 A=2:B=3\n20 S$=\"SOPHIE\"\n30 PRINT A+B;S$\n40 N%=3.9\n50 PRINT N%\n"),
+        "5SOPHIE\n3\n"
+    );
+}
+
+#[test]
+fn if_then_else() {
+    let source = r#"
+10 X=2
+20 IF X=1 THEN PRINT "one" ELSE PRINT "other"
+30 IF X=2 THEN PRINT "two"
+"#;
+    assert_eq!(run(source), "other\ntwo\n");
+}
+
+#[test]
+fn for_next() {
+    let source = r#"
+10 T=0
+20 FOR I=1 TO 5
+30 T=T+I
+40 NEXT I
+50 PRINT T
+"#;
+    assert_eq!(run(source), "15\n");
+}
+
+#[test]
+fn while_and_repeat() {
+    let source = r#"
+10 W=0
+20 WHILE W<3
+30 W=W+1
+40 ENDWHILE
+50 R=0
+60 REPEAT
+70 R=R+1
+80 UNTIL R>=3
+90 PRINT W;R
+"#;
+    assert_eq!(run(source), "33\n");
+}
+
+#[test]
+fn goto_and_gosub() {
+    let source = r#"
+10 GOSUB 100
+20 PRINT "back"
+30 GOTO 200
+100 PRINT "sub"
+110 RETURN
+200 PRINT "done"
+"#;
+    assert_eq!(run(source), "sub\nback\ndone\n");
+}
+
+#[test]
+fn arrays() {
+    let source = r#"
+10 DIM A(3)
+20 A(0)=10:A(3)=40
+30 PRINT A(0);A(3)
+"#;
+    assert_eq!(run(source), "1040\n");
+}
+
+#[test]
+fn builtins() {
+    let source = r#"
+10 PRINT ABS(-3);INT(3.9);SGN(-2)
+20 PRINT LEN("SOPHIE");LEFT$("SOPHIE",3);RIGHT$("BASIC",2)
+30 PRINT MID$("BASIC",2,3);CHR$(65);ASC("A")
+40 PRINT STR$(42);VAL("42");INSTR("HELLO","LL")
+"#;
+    assert_eq!(run(source), "33-1\n6SOPIC\nASIA65\n42423\n");
+}
+
+#[test]
+fn input_values() {
+    let source = r#"
+10 INPUT A
+20 INPUT B$
+30 PRINT A;B$
+"#;
+    let output = run_source(source, vec!["7".into(), "hello".into()]).unwrap();
+    assert_eq!(output, "7hello\n");
+}
+
+#[test]
+fn reports_errors_with_line() {
+    let error = run_source("10 PRINT 1/0\n", Vec::new()).unwrap_err();
+    assert_eq!(error.line, Some(10));
+    assert!(error.message.contains("Division by zero"));
+}
+
+#[test]
+fn unnumbered_lines_get_numbers() {
+    assert_eq!(run("PRINT 1\nPRINT 2\n"), "1\n2\n");
+}

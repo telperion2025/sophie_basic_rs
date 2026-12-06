@@ -1,0 +1,84 @@
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Number(f64),
+    Str(String),
+    Var(String),
+    Call(String, Vec<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    IDiv,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrintSep {
+    None,
+    Semicolon,
+    Comma,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintItem {
+    pub expr: Expr,
+    pub sep: PrintSep,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Print {
+        items: Vec<PrintItem>,
+        newline: bool,
+    },
+    Assign {
+        name: String,
+        indices: Vec<Expr>,
+        value: Expr,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
+    For {
+        var: String,
+        start: Expr,
+        end: Expr,
+        step: Option<Expr>,
+    },
+    Next(Option<String>),
+    While(Expr),
+    EndWhile,
+    Repeat,
+    Until(Expr),
+    Goto(u32),
+    Gosub(u32),
+    Return,
+    End,
+    Stop,
+    Dim(Vec<(String, Vec<Expr>)>),
+    Input(Vec<String>),
+    Nop,
+}

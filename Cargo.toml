@@ -1,0 +1,20 @@
+[package]
+name = "sophie_basic_rs"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust implementation of SOPHIE BASIC"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/telperion2025/sophie_basic_rs"
+
+[lib]
+name = "sophie_basic"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sophie"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,571 @@
+use std::collections::BTreeMap;
+
+use crate::ast::{BinOp, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::error::{BasicError, Result};
+use crate::lexer::{lex_line, Token};
+
+#[derive(Debug, Clone)]
+pub struct Line {
+    pub number: u32,
+    pub statements: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub lines: Vec<Line>,
+    pub source: String,
+}
+
+impl Program {
+    pub fn index_of(&self, number: u32) -> Option<usize> {
+        self.lines
+            .binary_search_by_key(&number, |line| line.number)
+            .ok()
+    }
+
+    pub fn line_number(&self, index: usize) -> Option<u32> {
+        self.lines.get(index).map(|line| line.number)
+    }
+}
+
+pub fn parse_program(source: &str) -> Result<Program> {
+    let mut map: BTreeMap<u32, Vec<Stmt>> = BTreeMap::new();
+    let mut auto_line = 10u32;
+
+    for raw in source.lines() {
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let (number, body) = split_line_number(text);
+        let number = match number {
+            Some(n) => {
+                auto_line = n.saturating_add(10);
+                n
+            }
+            None => {
+                let n = auto_line;
+                auto_line = auto_line.saturating_add(10);
+                n
+            }
+        };
+        let tokens = lex_line(body)?;
+        if tokens.is_empty() {
+            map.insert(number, vec![Stmt::Nop]);
+            continue;
+        }
+        let stmts = if tokens.first().is_some_and(|t| t.is_ident("IF")) {
+            vec![parse_statement(&tokens).map_err(|e| at_line(e, number))?]
+        } else {
+            let mut out = Vec::new();
+            for group in split_on_colon(&tokens) {
+                if group.is_empty() {
+                    continue;
+                }
+                out.push(parse_statement(&group).map_err(|e| at_line(e, number))?);
+            }
+            out
+        };
+        map.insert(number, stmts);
+    }
+
+    let lines = map
+        .into_iter()
+        .map(|(number, statements)| Line { number, statements })
+        .collect();
+
+    Ok(Program {
+        lines,
+        source: source.to_string(),
+    })
+}
+
+fn at_line(mut error: BasicError, line: u32) -> BasicError {
+    if error.line.is_none() {
+        error.line = Some(line);
+    }
+    error
+}
+
+fn split_line_number(text: &str) -> (Option<u32>, &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return (None, text);
+    }
+    if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        return (None, text);
+    }
+    let number = text[..i].parse::<u32>().ok();
+    (number, text[i..].trim_start())
+}
+
+fn split_on_colon(tokens: &[Token]) -> Vec<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    for token in tokens {
+        if token.is_sym(':') {
+            out.push(std::mem::take(&mut current));
+        } else {
+            current.push(token.clone());
+        }
+    }
+    out.push(current);
+    out
+}
+
+fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
+    if tokens.is_empty() {
+        return Ok(Stmt::Nop);
+    }
+    let head = tokens[0].ident().unwrap_or("").to_ascii_uppercase();
+    match head.as_str() {
+        "PRINT" => parse_print(tokens),
+        "IF" => parse_if(tokens),
+        "FOR" => parse_for(tokens),
+        "NEXT" => {
+            let tail = tokens.get(1).and_then(|t| t.ident()).map(str::to_string);
+            Ok(Stmt::Next(tail))
+        }
+        "WHILE" => Ok(Stmt::While(parse_all_expr(&tokens[1..])?)),
+        "ENDWHILE" => Ok(Stmt::EndWhile),
+        "REPEAT" => Ok(Stmt::Repeat),
+        "UNTIL" => Ok(Stmt::Until(parse_all_expr(&tokens[1..])?)),
+        "GOTO" => Ok(Stmt::Goto(parse_line_number_expr(&tokens[1..])?)),
+        "GOSUB" => Ok(Stmt::Gosub(parse_line_number_expr(&tokens[1..])?)),
+        "RETURN" => Ok(Stmt::Return),
+        "END" => Ok(Stmt::End),
+        "STOP" => Ok(Stmt::Stop),
+        "DIM" => parse_dim(&tokens[1..]),
+        "INPUT" => parse_input(&tokens[1..]),
+        "LET" => parse_assignment(&tokens[1..]),
+        "REM" => Ok(Stmt::Nop),
+        _ => parse_assignment(tokens),
+    }
+}
+
+fn parse_print(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    let mut items = Vec::new();
+    let mut newline = true;
+    while !parser.eof() {
+        let expr = parser.parse_expr()?;
+        let sep = if parser.accept_sym(';') {
+            PrintSep::Semicolon
+        } else if parser.accept_sym(',') {
+            PrintSep::Comma
+        } else {
+            PrintSep::None
+        };
+        items.push(PrintItem { expr, sep });
+        if items.last().is_some_and(|i| i.sep == PrintSep::None) {
+            break;
+        }
+        if parser.eof() {
+            newline = false;
+            break;
+        }
+    }
+    Ok(Stmt::Print { items, newline })
+}
+
+fn parse_if(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    let cond = parser.parse_expr()?;
+    parser.expect_word("THEN")?;
+    let rest = &tokens[parser.pos + 1..];
+    let (then_tokens, else_tokens) = split_else(rest);
+    let then_body = parse_inline(&then_tokens)?;
+    let else_body = parse_inline(&else_tokens)?;
+    Ok(Stmt::If {
+        cond,
+        then_body,
+        else_body,
+    })
+}
+
+fn split_else(tokens: &[Token]) -> (Vec<Token>, Vec<Token>) {
+    let mut depth = 0i32;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.is_sym('(') {
+            depth += 1;
+        } else if token.is_sym(')') {
+            depth -= 1;
+        } else if depth == 0 && token.is_ident("ELSE") {
+            return (tokens[..i].to_vec(), tokens[i + 1..].to_vec());
+        }
+    }
+    (tokens.to_vec(), Vec::new())
+}
+
+fn parse_inline(tokens: &[Token]) -> Result<Vec<Stmt>> {
+    let mut out = Vec::new();
+    for group in split_on_colon(tokens) {
+        if !group.is_empty() {
+            out.push(parse_statement(&group)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_for(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    let var = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    parser.expect_sym('=')?;
+    let start = parser.parse_expr()?;
+    parser.expect_word("TO")?;
+    let end = parser.parse_expr()?;
+    let step = if parser.accept_word("STEP") {
+        Some(parser.parse_expr()?)
+    } else {
+        None
+    };
+    Ok(Stmt::For {
+        var,
+        start,
+        end,
+        step,
+    })
+}
+
+fn parse_dim(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let mut defs = Vec::new();
+    loop {
+        let name = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        parser.expect_sym('(')?;
+        let mut dims = Vec::new();
+        loop {
+            dims.push(parser.parse_expr()?);
+            if parser.accept_sym(',') {
+                continue;
+            }
+            parser.expect_sym(')')?;
+            break;
+        }
+        defs.push((name, dims));
+        if !parser.accept_sym(',') {
+            break;
+        }
+    }
+    Ok(Stmt::Dim(defs))
+}
+
+fn parse_input(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let mut names = Vec::new();
+    while !parser.eof() {
+        if let Some(Token::Str(_)) = parser.peek() {
+            parser.pos += 1;
+            parser.accept_sym(';');
+            continue;
+        }
+        let name = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        names.push(name);
+        if !parser.accept_sym(',') {
+            break;
+        }
+    }
+    if names.is_empty() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(Stmt::Input(names))
+}
+
+fn parse_assignment(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let mut indices = Vec::new();
+    if parser.accept_sym('(') {
+        loop {
+            indices.push(parser.parse_expr()?);
+            if parser.accept_sym(',') {
+                continue;
+            }
+            parser.expect_sym(')')?;
+            break;
+        }
+    }
+    parser.expect_sym('=')?;
+    let value = parser.parse_expr()?;
+    Ok(Stmt::Assign {
+        name,
+        indices,
+        value,
+    })
+}
+
+fn parse_line_number_expr(tokens: &[Token]) -> Result<u32> {
+    let mut parser = Parser::new(tokens);
+    let value = parser.parse_expr()?;
+    match value {
+        Expr::Number(n) if n >= 0.0 => Ok(n as u32),
+        _ => Err(BasicError::new("Mistake")),
+    }
+}
+
+fn parse_all_expr(tokens: &[Token]) -> Result<Expr> {
+    let mut parser = Parser::new(tokens);
+    let expr = parser.parse_expr()?;
+    if !parser.eof() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(expr)
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next_ident(&mut self) -> Option<&'a str> {
+        let token = self.tokens.get(self.pos)?;
+        if let Token::Ident(name) = token {
+            self.pos += 1;
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    fn accept_sym(&mut self, ch: char) -> bool {
+        if self.peek().is_some_and(|t| t.is_sym(ch)) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_sym(&mut self, ch: char) -> Result<()> {
+        if self.accept_sym(ch) {
+            Ok(())
+        } else {
+            Err(BasicError::new("Mistake"))
+        }
+    }
+
+    fn accept_word(&mut self, word: &str) -> bool {
+        if self.peek().is_some_and(|t| t.is_ident(word)) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.accept_word(word) {
+            Ok(())
+        } else {
+            Err(BasicError::new("Mistake"))
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_and()?;
+        while self.accept_word("OR") {
+            let rhs = self.parse_and()?;
+            expr = Expr::Binary(BinOp::Or, Box::new(expr), Box::new(rhs));
+        }
+        Ok(expr)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_not()?;
+        while self.accept_word("AND") {
+            let rhs = self.parse_not()?;
+            expr = Expr::Binary(BinOp::And, Box::new(expr), Box::new(rhs));
+        }
+        Ok(expr)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr> {
+        if self.accept_word("NOT") {
+            Ok(Expr::Unary(UnOp::Not, Box::new(self.parse_not()?)))
+        } else {
+            self.parse_compare()
+        }
+    }
+
+    fn parse_compare(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_add()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Sym('=')) => Some(BinOp::Eq),
+                Some(Token::Op(s)) if s == "<>" => Some(BinOp::Ne),
+                Some(Token::Sym('<')) => Some(BinOp::Lt),
+                Some(Token::Op(s)) if s == "<=" => Some(BinOp::Le),
+                Some(Token::Sym('>')) => Some(BinOp::Gt),
+                Some(Token::Op(s)) if s == ">=" => Some(BinOp::Ge),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.pos += 1;
+            let rhs = self.parse_add()?;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
+        }
+        Ok(expr)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_mul()?;
+        loop {
+            if self.accept_sym('+') {
+                let rhs = self.parse_mul()?;
+                expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(rhs));
+            } else if self.accept_sym('-') {
+                let rhs = self.parse_mul()?;
+                expr = Expr::Binary(BinOp::Sub, Box::new(expr), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_pow()?;
+        loop {
+            let op = if self.accept_sym('*') {
+                Some(BinOp::Mul)
+            } else if self.accept_sym('/') {
+                Some(BinOp::Div)
+            } else if self.accept_word("MOD") {
+                Some(BinOp::Mod)
+            } else if self.accept_word("DIV") {
+                Some(BinOp::IDiv)
+            } else {
+                None
+            };
+            let Some(op) = op else { break };
+            let rhs = self.parse_pow()?;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
+        }
+        Ok(expr)
+    }
+
+    fn parse_pow(&mut self) -> Result<Expr> {
+        let expr = self.parse_unary()?;
+        if self.accept_sym('^') {
+            let rhs = self.parse_pow()?;
+            Ok(Expr::Binary(BinOp::Pow, Box::new(expr), Box::new(rhs)))
+        } else {
+            Ok(expr)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr> {
+        if self.accept_sym('-') {
+            Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)))
+        } else if self.accept_sym('+') {
+            self.parse_unary()
+        } else {
+            self.parse_atom()
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<Expr> {
+        let Some(token) = self.tokens.get(self.pos) else {
+            return Err(BasicError::new("Mistake"));
+        };
+        let expr = match token {
+            Token::Number(n) => {
+                self.pos += 1;
+                Expr::Number(*n)
+            }
+            Token::Str(s) => {
+                self.pos += 1;
+                Expr::Str(s.clone())
+            }
+            Token::Ident(name) => {
+                self.pos += 1;
+                let upper = name.to_ascii_uppercase();
+                if self.accept_sym('(') {
+                    let mut args = Vec::new();
+                    if !self.accept_sym(')') {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if self.accept_sym(',') {
+                                continue;
+                            }
+                            self.expect_sym(')')?;
+                            break;
+                        }
+                    }
+                    Expr::Call(upper, args)
+                } else {
+                    Expr::Var(upper)
+                }
+            }
+            Token::Sym('(') => {
+                self.pos += 1;
+                let expr = self.parse_expr()?;
+                self.expect_sym(')')?;
+                expr
+            }
+            _ => return Err(BasicError::new("Mistake")),
+        };
+        Ok(expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_line_numbers_and_colons() {
+        let program = parse_program("10 A=1:B=2\n20 PRINT A+B\n").unwrap();
+        assert_eq!(program.lines.len(), 2);
+        assert_eq!(program.lines[0].number, 10);
+        assert_eq!(program.lines[0].statements.len(), 2);
+    }
+
+    #[test]
+    fn parse_if_then_else() {
+        let program = parse_program("10 IF 1=1 THEN PRINT \"yes\" ELSE PRINT \"no\"\n").unwrap();
+        let Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } = &program.lines[0].statements[0]
+        else {
+            panic!("not IF");
+        };
+        assert_eq!(then_body.len(), 1);
+        assert_eq!(else_body.len(), 1);
+    }
+}

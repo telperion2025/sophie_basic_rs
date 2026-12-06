@@ -1,0 +1,111 @@
+# SOPHIE BASIC Rust
+
+A Rust implementation of SOPHIE BASIC, starting from the hosted core.
+
+This repository is **not yet full SOPHIE BASIC parity**. It is the first working
+vertical slice of the Rust port: a clean, dependency-free interpreter core that
+can grow toward the portable `no_std` / baremetal target.
+
+## Current status
+
+Implemented:
+
+- numbered and unnumbered program lines, `:` statement separators
+- `REM`
+- `PRINT` with `;` and `,`, including trailing-separator semantics
+- `LET`/assignment
+- numeric and string variables, `$` and `%` suffixes, case-insensitive names
+- `DIM` and 1-D/2-D numeric/string arrays
+- arithmetic: `+ - * / MOD DIV ^`
+- comparisons: `= <> < <= > >=`
+- boolean operators: `AND OR NOT` using BBC-style `-1`/`0`
+- `IF ... THEN ... ELSE ...` single-line form
+- `FOR ... NEXT` with `STEP`
+- `WHILE ... ENDWHILE`
+- `REPEAT ... UNTIL`
+- `GOTO`
+- `GOSUB ... RETURN`
+- `END`, `STOP`
+- `INPUT` from supplied input lines
+- built-ins: `ABS INT SGN SQR SIN COS TAN ATN EXP LN LOG ROUND RND LEN
+  LEFT$ RIGHT$ MID$ CHR$ ASC STR$ VAL INSTR STRING$`
+- constants `PI`, `TRUE`, `FALSE`
+- line-numbered runtime errors
+- library API and CLI
+- unit and integration tests
+
+Not yet implemented:
+
+- `PROC`/`FN` definitions and calls
+- block `IF` / `CASE`
+- `ON ERROR` / error handling
+- `DATA` / `READ` / `RESTORE`
+- `PROPERTY`/`CLASS`/OOP
+- events, graphics, sound, file I/O
+- inline assembler / CPU cabinet integration
+- SOPHIE libraries
+- REPL
+- `no_std` / baremetal platform layer
+
+## Run
+
+```sh
+cargo run -- --test
+cargo run -- examples/hello.bas
+```
+
+Pipe `INPUT` values in non-interactive runs:
+
+```sh
+printf '42\nSOPHIE\n' | cargo run -- examples/input.bas
+```
+
+## Example
+
+```basic
+10 REM SOPHIE BASIC Rust
+20 FOR I=1 TO 3
+30   PRINT "SOPHIE ";I
+40 NEXT I
+50 PRINT "done"
+```
+
+## Verify
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo run -- --test
+```
+
+## Architecture
+
+```text
+src/lexer.rs    tokens, strings, numbers, identifiers, comments
+src/ast.rs      expressions and statements
+src/parser.rs   line/statement/expression parser
+src/value.rs    SOPHIE values and formatting
+src/runtime.rs  execution, variables, arrays, built-ins, control flow
+src/main.rs     CLI
+```
+
+The core is deliberately free of third-party crates. It uses `std` for the
+hosted first milestone, but the module split is intended to make the language
+core and platform boundary separable for a future `no_std` target.
+
+## Roadmap
+
+1. `PROC`/`FN`, local scopes, `RETURN` parameters.
+2. Block `IF`, `CASE`, `EXIT`, error handling.
+3. `DATA`/`READ`/`RESTORE`, `SWAP`, `EVAL`, library `USE`.
+4. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
+5. `no_std` core and serial/framebuffer backend.
+6. Baremetal bring-up.
+
+The Python SOPHIE BASIC repository remains the reference implementation and
+conformance target.
+
+## License
+
+MIT.
