@@ -1,5 +1,8 @@
-use crate::ast::{BinOp, Expr, UnOp};
+use std::collections::HashMap;
+
+use crate::ast::{BinOp, Expr, Stmt, UnOp};
 use crate::error::{BasicError, Result};
+use crate::parser::{parse_program, Program};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArmMode {
@@ -28,6 +31,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         mode,
         bytes: Vec::new(),
         asm: Vec::new(),
+        slots: HashMap::new(),
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -45,6 +49,7 @@ struct Compiler {
     mode: ArmMode,
     bytes: Vec<u8>,
     asm: Vec<String>,
+    slots: HashMap<String, usize>,
 }
 
 impl Compiler {
@@ -119,10 +124,48 @@ impl Compiler {
                     }
                 }
             }
+            Expr::Var(name) => {
+                let slot = *self.slots.get(&name.to_ascii_uppercase()).ok_or_else(|| {
+                    BasicError::new(format!("ARM compiler: unknown variable {name}"))
+                })?;
+                self.emit_load(reg, slot)?;
+            }
             _ => {
                 return Err(BasicError::new(
                     "ARM compiler: expression is not native yet",
                 ))
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_load(&mut self, reg: u32, slot: usize) -> Result<()> {
+        let offset = (slot * 8) as u32;
+        match self.mode {
+            ArmMode::Arm64 => {
+                let word = 0xF940_0000 | ((offset / 8) << 10) | (31 << 5) | reg;
+                self.emit_word(word, format!("ldr x{}, [sp, #{}]", reg, offset));
+            }
+            ArmMode::Arm32 => {
+                let offset = (slot * 4) as u32;
+                let word = 0xE59D_0000 | (reg << 12) | offset;
+                self.emit_word(word, format!("ldr r{}, [sp, #{}]", reg, offset));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_store(&mut self, reg: u32, slot: usize) -> Result<()> {
+        let offset = (slot * 8) as u32;
+        match self.mode {
+            ArmMode::Arm64 => {
+                let word = 0xF900_0000 | ((offset / 8) << 10) | (31 << 5) | reg;
+                self.emit_word(word, format!("str x{}, [sp, #{}]", reg, offset));
+            }
+            ArmMode::Arm32 => {
+                let offset = (slot * 4) as u32;
+                let word = 0xE58D_0000 | (reg << 12) | offset;
+                self.emit_word(word, format!("str r{}, [sp, #{}]", reg, offset));
             }
         }
         Ok(())
@@ -166,4 +209,110 @@ impl Compiler {
 
 pub fn backend_policy() -> &'static str {
     "ARM32/ARM64: native compiler; other CPUs: emulation only"
+}
+
+pub fn compile_program(source: &str, mode: ArmMode) -> Result<Emitted> {
+    let program = parse_program(source)?;
+    compile_native_program(&program, mode)
+}
+
+pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitted> {
+    let mut slots = HashMap::new();
+    let mut last_numeric = None;
+    for line in &program.lines {
+        for stmt in &line.statements {
+            if let Stmt::Assign {
+                name,
+                indices,
+                value,
+            } = stmt
+            {
+                if indices.is_empty() && !name.ends_with('$') {
+                    let next = slots.len();
+                    slots.entry(name.to_ascii_uppercase()).or_insert(next);
+                    last_numeric = Some(name.to_ascii_uppercase());
+                    if !matches!(
+                        value,
+                        Expr::Number(_) | Expr::Var(_) | Expr::Unary(_, _) | Expr::Binary(_, _, _)
+                    ) {
+                        return Err(BasicError::new(
+                            "ARM compiler: unsupported assignment expression",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if slots.is_empty() {
+        return Err(BasicError::new("ARM compiler: no numeric assignments"));
+    }
+    let mut c = Compiler {
+        mode,
+        bytes: Vec::new(),
+        asm: Vec::new(),
+        slots,
+    };
+    let slot_count = c.slots.len() as u32;
+    let frame = match mode {
+        ArmMode::Arm64 => slot_count * 8,
+        ArmMode::Arm32 => slot_count * 4,
+    };
+    match mode {
+        ArmMode::Arm64 => c.emit_word(
+            0xD100_03FF | ((frame & 0xFFF) << 10),
+            format!("sub sp, sp, #{}", frame),
+        ),
+        ArmMode::Arm32 => c.emit_word(
+            0xE24D_D000 | (frame & 0xFFF),
+            format!("sub sp, sp, #{}", frame),
+        ),
+    }
+
+    for line in &program.lines {
+        for stmt in &line.statements {
+            match stmt {
+                Stmt::Assign {
+                    name,
+                    indices,
+                    value,
+                } if indices.is_empty() && !name.ends_with('$') => {
+                    let slot = *c
+                        .slots
+                        .get(&name.to_ascii_uppercase())
+                        .ok_or_else(|| BasicError::new("ARM compiler: variable"))?;
+                    c.emit_expr(value, 0)?;
+                    c.emit_store(0, slot)?;
+                }
+                Stmt::Nop | Stmt::End | Stmt::Stop => {}
+                _ => return Err(BasicError::new("ARM compiler: statement is not native yet")),
+            }
+        }
+    }
+    if let Some(name) = last_numeric {
+        let slot = *c.slots.get(&name).unwrap();
+        c.emit_load(0, slot)?;
+    } else {
+        c.emit_imm(0, 0)?;
+    }
+    match mode {
+        ArmMode::Arm64 => {
+            c.emit_word(
+                0x9100_03FF | ((frame & 0xFFF) << 10),
+                format!("add sp, sp, #{}", frame),
+            );
+            c.emit_word(0xD65F_03C0, "ret");
+        }
+        ArmMode::Arm32 => {
+            c.emit_word(
+                0xE28D_D000 | (frame & 0xFFF),
+                format!("add sp, sp, #{}", frame),
+            );
+            c.emit_word(0xE12F_FF1E, "bx lr");
+        }
+    }
+    Ok(Emitted {
+        mode,
+        bytes: c.bytes,
+        asm: c.asm,
+    })
 }

@@ -23,10 +23,44 @@ fn main() {
         print_help();
         return;
     }
-    if let Some(index) = args
-        .iter()
-        .position(|arg| arg == "--emit-arm32" || arg == "--emit-arm64")
-    {
+    if let Some(index) = args.iter().position(|arg| {
+        arg == "--emit-arm32"
+            || arg == "--emit-arm64"
+            || arg == "--compile-arm32"
+            || arg == "--compile-arm64"
+    }) {
+        let compile_program_mode = args[index].starts_with("--compile");
+        let mode = if args[index].ends_with("32") {
+            ArmMode::Arm32
+        } else {
+            ArmMode::Arm64
+        };
+        if compile_program_mode {
+            let Some(file) = args.get(index + 1) else {
+                eprintln!("missing file");
+                std::process::exit(2);
+            };
+            let source = match std::fs::read_to_string(file) {
+                Ok(source) => source,
+                Err(error) => {
+                    eprintln!("cannot read {file}: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match sophie_basic::arm::compile_program(&source, mode) {
+                Ok(code) => {
+                    println!("{}", code.hex());
+                    for line in code.asm {
+                        println!("{line}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         let mode = if args[index] == "--emit-arm32" {
             ArmMode::Arm32
         } else {

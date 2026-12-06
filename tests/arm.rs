@@ -38,3 +38,22 @@ fn arm_codegen_compiles_arithmetic_expression() {
 fn policy_is_explicit() {
     assert!(backend_policy().contains("native compiler"));
 }
+
+#[test]
+fn arm_compiles_numeric_assignments() {
+    let source = "10 X=2+3*4\n20 Y=X+1\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    assert!(code.asm.iter().any(|line| line.contains("str x0, [sp")));
+    assert!(code.asm.iter().any(|line| line.contains("ldr x0, [sp")));
+    assert!(code.asm.iter().any(|line| line.contains("mul")));
+    assert!(code.asm.iter().any(|line| line.contains("ret")));
+}
+
+#[test]
+fn arm32_compiles_numeric_assignments() {
+    let source = "10 X=2+3*4\n20 Y=X+1\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    assert!(code.asm.iter().any(|line| line.contains("str r0, [sp")));
+    assert!(code.asm.iter().any(|line| line.contains("ldr r0, [sp")));
+    assert!(code.asm.iter().any(|line| line.contains("bx lr")));
+}

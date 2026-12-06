@@ -60,7 +60,7 @@ Not yet implemented:
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
-- full native ARM compiler integration and `CALL`
+- full native ARM compiler integration, control flow and `CALL`
 - CPU cabinet / emulation backends
 - inline assembler
 - SOPHIE libraries
@@ -109,6 +109,10 @@ src/value.rs    SOPHIE values and formatting
 src/runtime.rs  execution, variables, arrays, built-ins, control flow
 src/main.rs     CLI
 ```
+
+The native ARM path is intentionally a genuine compiler: it emits ARM/AArch64
+machine code rather than emulating an ARM CPU. Non-ARM CPU targets will use
+emulation backends.
 
 The core is deliberately free of third-party crates. It uses `std` for the
 hosted first milestone, but the module split is intended to make the language
