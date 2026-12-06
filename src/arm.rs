@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Expr, Stmt, UnOp};
+use crate::ast::{BinOp, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_program, Program};
 
@@ -42,6 +42,8 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         temp_cursor: 0,
         arrays: HashMap::new(),
         next_slot: 0,
+        data: Vec::new(),
+        data_fixups: Vec::new(),
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -93,6 +95,8 @@ struct Compiler {
     temp_cursor: usize,
     arrays: HashMap<String, ArraySlot>,
     next_slot: usize,
+    data: Vec<u8>,
+    data_fixups: Vec<(usize, usize, u32)>,
 }
 
 impl Compiler {
@@ -491,6 +495,101 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_adr(&mut self, reg: u32, data_offset: usize) {
+        let at = self.bytes.len();
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(
+                    0x1000_0000 | reg,
+                    format!("adr x{}, data+{}", reg, data_offset),
+                );
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(
+                    0xE28F_0000 | (reg << 12),
+                    format!("add r{}, pc, data+{}", reg, data_offset),
+                );
+            }
+        }
+        self.data_fixups.push((at, data_offset, reg));
+    }
+
+    fn patch_data(&mut self) -> Result<()> {
+        let code_len = self.bytes.len();
+        for (at, data_offset, reg) in self.data_fixups.clone() {
+            let target = code_len + data_offset;
+            let delta = target as isize - at as isize;
+            match self.mode {
+                ArmMode::Arm64 => {
+                    if !(-(1 << 20)..(1 << 20)).contains(&delta) {
+                        return Err(BasicError::new("ARM compiler: string data out of range"));
+                    }
+                    let imm = delta as i32;
+                    let word = 0x1000_0000
+                        | (((imm & 3) as u32) << 29)
+                        | ((((imm >> 2) as u32) & 0x7FFFF) << 5)
+                        | reg;
+                    self.write_word(at, word)?;
+                }
+                ArmMode::Arm32 => {
+                    let d = target as isize - (at as isize + 8);
+                    if !(0..=4095).contains(&d) {
+                        return Err(BasicError::new("ARM compiler: string data out of range"));
+                    }
+                    let word = 0xE28F_0000
+                        | ((self.bytes[at + 2] as u32 & 0xF) << 12)
+                        | (d as u32 & 0xFFF);
+                    self.write_word(at, word)?;
+                }
+            }
+        }
+        let data = std::mem::take(&mut self.data);
+        self.bytes.extend(data);
+        Ok(())
+    }
+
+    fn emit_print(&mut self, items: &[PrintItem], newline: bool) -> Result<()> {
+        for item in items {
+            let Expr::Str(text) = &item.expr else {
+                return Err(BasicError::new(
+                    "ARM compiler: native PRINT supports string literals only",
+                ));
+            };
+            if item.sep == PrintSep::Comma {
+                return Err(BasicError::new(
+                    "ARM compiler: comma PRINT is not native yet",
+                ));
+            }
+            self.write_string(text)?;
+        }
+        if newline {
+            self.write_string("\n")?;
+        }
+        Ok(())
+    }
+
+    fn write_string(&mut self, text: &str) -> Result<()> {
+        let offset = self.data.len();
+        self.data.extend_from_slice(text.as_bytes());
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(0, 1)?;
+                self.emit_adr(1, offset);
+                self.emit_imm(2, text.len() as i64)?;
+                self.emit_imm(8, 64)?;
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(0, 1)?;
+                self.emit_adr(1, offset);
+                self.emit_imm(2, text.len() as i64)?;
+                self.emit_imm(7, 4)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        Ok(())
+    }
+
     fn emit_call(&mut self, label: usize) {
         let at = self.bytes.len();
         match self.mode {
@@ -786,6 +885,8 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         temp_cursor: 0,
         arrays,
         next_slot: slots_len,
+        data: Vec::new(),
+        data_fixups: Vec::new(),
     };
     let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
@@ -856,6 +957,7 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         compile_native_function(&mut c, program, label, start, end, &params)?;
     }
     c.patch_labels()?;
+    c.patch_data()?;
     Ok(Emitted {
         mode,
         bytes: c.bytes,
@@ -884,6 +986,10 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             value,
         } if !indices.is_empty() && indices.len() <= 2 => {
             c.emit_array_store(name, indices, value)?;
+            Ok(())
+        }
+        Stmt::Print { items, newline } => {
+            c.emit_print(items, *newline)?;
             Ok(())
         }
         Stmt::Dim(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
@@ -1105,6 +1211,7 @@ fn compile_native_range(
                     }
                 }
                 Stmt::Dim(_) => {}
+                Stmt::Print { items, newline } => c.emit_print(items, *newline)?,
                 Stmt::Nop
                 | Stmt::End
                 | Stmt::Stop

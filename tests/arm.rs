@@ -202,3 +202,23 @@ fn arm32_compiles_2d_array() {
     assert!(asm.contains("mul"));
     assert!(asm.contains("str r0, [r2]"));
 }
+
+#[test]
+fn arm64_compiles_native_string_print() {
+    let code =
+        sophie_basic::arm::compile_program("10 PRINT \"HELLO\"\n20 END\n", ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("adr x1"));
+    assert!(asm.contains("svc #0"));
+    assert!(code.bytes.ends_with(b"HELLO\n"));
+}
+
+#[test]
+fn arm32_compiles_native_string_print() {
+    let code =
+        sophie_basic::arm::compile_program("10 PRINT \"HELLO\"\n20 END\n", ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("add r1, pc"));
+    assert!(asm.contains("svc #0"));
+    assert!(code.bytes.ends_with(b"HELLO\n"));
+}
