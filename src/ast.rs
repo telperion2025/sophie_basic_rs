@@ -88,6 +88,7 @@ pub enum Stmt {
     Def {
         name: String,
         params: Vec<String>,
+        ret_params: Vec<String>,
         is_fn: bool,
         inline: Option<Expr>,
     },
@@ -95,6 +96,7 @@ pub enum Stmt {
     ProcCall {
         name: String,
         args: Vec<Expr>,
+        ret_args: Vec<Option<String>>,
     },
     ReturnValue(Expr),
     Data(Vec<Expr>),

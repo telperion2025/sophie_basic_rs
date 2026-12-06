@@ -250,3 +250,30 @@ fn unhandled_error_has_line() {
     assert_eq!(error.code, Some(7));
     assert!(error.message.contains("bad"));
 }
+
+#[test]
+fn explicit_return_output_parameter() {
+    let source = r#"
+10 PROCSET(1, RETURN B)
+20 PRINT B
+30 END
+100 DEF PROCSET(X, RETURN Y)
+110 Y=X+1
+120 ENDPROC
+"#;
+    assert_eq!(run(source), "2\n");
+}
+
+#[test]
+fn implicit_return_output_parameter() {
+    let source = r#"
+10 A=1
+20 PROCINC(A)
+30 PRINT A
+40 END
+100 DEF PROCINC(RETURN X)
+110 X=X+1
+120 ENDPROC
+"#;
+    assert_eq!(run(source), "2\n");
+}

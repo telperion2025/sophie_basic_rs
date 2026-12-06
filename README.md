@@ -37,6 +37,8 @@ Implemented:
 - `DATA` / `READ` / `RESTORE`
 - `ON ERROR GOTO` / `ON ERROR` handlers / `ON ERROR OFF`
 - `ERROR`, `ERR`, `ERL`, `REPORT$`
+- `RETURN` output parameters (`DEF PROCx(..., RETURN y)` and
+  `PROCx(..., RETURN y)` / implicit output arguments)
 - built-ins: `ABS INT SGN SQR SIN COS TAN ATN EXP LN LOG ROUND RND LEN
   LEFT$ RIGHT$ MID$ CHR$ ASC STR$ VAL INSTR STRING$`
 - constants `PI`, `TRUE`, `FALSE`
@@ -47,7 +49,6 @@ Implemented:
 Not yet implemented:
 
 - `ON ERROR LOCAL` scoping details
-- `RETURN` output parameters
 - `CALL`, `USE` / `LIBRARY`
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound, file I/O
@@ -105,9 +106,8 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `RETURN` output parameters and richer scoping.
-2. `CALL`, `USE` / `LIBRARY`.
-3. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
+1. `CALL`, `USE` / `LIBRARY`.
+2. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
 4. `no_std` core and serial/framebuffer backend.
 5. Baremetal bring-up.
 

@@ -208,12 +208,17 @@ fn parse_def(tokens: &[Token]) -> Result<Stmt> {
     }
     let mut parser = Parser::new(&tokens[pos..]);
     let mut params = Vec::new();
+    let mut ret_params = Vec::new();
     if parser.accept_sym('(') && !parser.accept_sym(')') {
         loop {
+            let is_ret = parser.accept_word("RETURN");
             let param = parser
                 .next_ident()
                 .ok_or_else(|| BasicError::new("Mistake"))?
                 .to_ascii_uppercase();
+            if is_ret {
+                ret_params.push(param.clone());
+            }
             params.push(param);
             if parser.accept_sym(',') {
                 continue;
@@ -230,6 +235,7 @@ fn parse_def(tokens: &[Token]) -> Result<Stmt> {
     Ok(Stmt::Def {
         name,
         params,
+        ret_params,
         is_fn: kind == "FN",
         inline,
     })
@@ -255,11 +261,22 @@ fn parse_proc_call(tokens: &[Token]) -> Result<Stmt> {
         return Err(BasicError::new("Mistake"));
     };
     let mut parser = Parser::new(&tokens[pos..]);
-    let args = if parser.accept_sym('(') {
+    let (args, ret_args) = if parser.accept_sym('(') {
         let mut args = Vec::new();
+        let mut ret_args = Vec::new();
         if !parser.accept_sym(')') {
             loop {
-                args.push(parser.parse_expr()?);
+                if parser.accept_word("RETURN") {
+                    let caller = parser
+                        .next_ident()
+                        .ok_or_else(|| BasicError::new("Mistake"))?
+                        .to_ascii_uppercase();
+                    args.push(Expr::Number(0.0));
+                    ret_args.push(Some(caller));
+                } else {
+                    args.push(parser.parse_expr()?);
+                    ret_args.push(None);
+                }
                 if parser.accept_sym(',') {
                     continue;
                 }
@@ -267,11 +284,15 @@ fn parse_proc_call(tokens: &[Token]) -> Result<Stmt> {
                 break;
             }
         }
-        args
+        (args, ret_args)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    Ok(Stmt::ProcCall { name, args })
+    Ok(Stmt::ProcCall {
+        name,
+        args,
+        ret_args,
+    })
 }
 
 fn parse_data(tokens: &[Token]) -> Result<Stmt> {

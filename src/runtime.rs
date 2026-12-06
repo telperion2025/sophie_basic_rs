@@ -56,6 +56,7 @@ struct FunctionDef {
     start: usize,
     end: usize,
     params: Vec<String>,
+    ret_params: Vec<String>,
     is_fn: bool,
     inline: Option<Expr>,
 }
@@ -120,6 +121,7 @@ impl<'a> Runtime<'a> {
                     Stmt::Def {
                         name,
                         params,
+                        ret_params,
                         is_fn,
                         inline,
                     } => {
@@ -134,6 +136,7 @@ impl<'a> Runtime<'a> {
                                 start: line_index,
                                 end,
                                 params: params.clone(),
+                                ret_params: ret_params.clone(),
                                 is_fn: *is_fn,
                                 inline: inline.clone(),
                             },
@@ -376,7 +379,11 @@ impl<'a> Runtime<'a> {
                 }
             }
             Stmt::EndDef => Ok(Flow::Next),
-            Stmt::ProcCall { name, args } => self.call_proc(name, args),
+            Stmt::ProcCall {
+                name,
+                args,
+                ret_args,
+            } => self.call_proc(name, args, ret_args),
             Stmt::Data(_) => Ok(Flow::Next),
             Stmt::Read(names) => {
                 for name in names {
@@ -612,18 +619,69 @@ impl<'a> Runtime<'a> {
         Err(BasicError::new("Mistake"))
     }
 
-    fn call_proc(&mut self, name: &str, args: &[Expr]) -> Result<Flow> {
+    fn call_proc(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        ret_args: &[Option<String>],
+    ) -> Result<Flow> {
         let def = self
             .functions
             .get(&name.to_ascii_uppercase())
             .cloned()
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
-        let values = self.eval_args(args)?;
+        if args.len() != def.params.len() {
+            return Err(BasicError::new("Mistake"));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        let mut outputs = Vec::new();
+        for (index, (arg, explicit)) in args.iter().zip(ret_args.iter()).enumerate() {
+            let param = &def.params[index];
+            let declared = def
+                .ret_params
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(param));
+            let caller = explicit.clone().or_else(|| {
+                if declared {
+                    if let Expr::Var(caller) = arg {
+                        Some(caller.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            if let Some(caller) = caller {
+                let initial = self
+                    .vars
+                    .get(&caller.to_ascii_uppercase())
+                    .cloned()
+                    .unwrap_or_else(|| Value::default_for_name(param));
+                outputs.push((index, caller));
+                values.push(initial);
+            } else {
+                values.push(self.eval(arg)?);
+            }
+        }
         let saved = self.bind_params(&def.params, values)?;
         self.frames.push(Vec::new());
         let result = self.exec_lines(def.start + 1, def.end, true);
+        let mut out_values = Vec::with_capacity(outputs.len());
+        for (index, caller) in &outputs {
+            let param = &def.params[*index];
+            let value = self
+                .vars
+                .get(&param.to_ascii_uppercase())
+                .cloned()
+                .unwrap_or_else(|| Value::default_for_name(caller));
+            out_values.push((caller.clone(), value));
+        }
         self.restore_frame();
         self.restore_params(saved);
+        for (caller, value) in out_values {
+            self.set_var(&caller, value)?;
+        }
         match result? {
             Flow::Return | Flow::Next => Ok(Flow::Next),
             other => Ok(other),
