@@ -104,3 +104,22 @@ fn arm64_compiles_while_and_repeat() {
     assert!(code.asm.iter().any(|line| line.starts_with("cmp")));
     assert!(code.asm.iter().any(|line| line.contains("b.")));
 }
+
+#[test]
+fn arm64_compiles_native_function_call() {
+    let source = "10 X=FNADD(2,3)\n20 END\n100 DEF FNADD(A,B)\n110 =A+B\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("add x0, x0, x1"));
+    assert!(asm.matches("ret").count() >= 2);
+}
+
+#[test]
+fn arm32_compiles_native_function_call() {
+    let source = "10 X=FNADD(2,3)\n20 END\n100 DEF FNADD(A,B)\n110 =A+B\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("add r0, r0, r1"));
+}

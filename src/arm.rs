@@ -35,6 +35,8 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         labels: HashMap::new(),
         next_label: 0,
         fixups: Vec::new(),
+        functions: HashMap::new(),
+        return_label: None,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -54,6 +56,7 @@ enum FixupKind {
     Cbz,
     Cbnz,
     Cond(u32),
+    Bl,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +75,8 @@ struct Compiler {
     labels: HashMap<usize, usize>,
     next_label: usize,
     fixups: Vec<Fixup>,
+    functions: HashMap<String, usize>,
+    return_label: Option<usize>,
 }
 
 impl Compiler {
@@ -145,6 +150,26 @@ impl Compiler {
                         )))
                     }
                 }
+            }
+            Expr::Call(name, args) => {
+                let key = name
+                    .to_ascii_uppercase()
+                    .strip_prefix("FN")
+                    .unwrap_or(&name.to_ascii_uppercase())
+                    .replace('.', "_");
+                let Some(label) = self.functions.get(&key).copied() else {
+                    return Err(BasicError::new(format!(
+                        "ARM compiler: unsupported call {name}"
+                    )));
+                };
+                let max = if self.mode == ArmMode::Arm32 { 4 } else { 8 };
+                if args.len() > max {
+                    return Err(BasicError::new("ARM compiler: too many call arguments"));
+                }
+                for (index, arg) in args.iter().enumerate() {
+                    self.emit_expr(arg, index as u32)?;
+                }
+                self.emit_call(label);
             }
             Expr::Var(name) => {
                 let slot = *self.slots.get(&name.to_ascii_uppercase()).ok_or_else(|| {
@@ -233,6 +258,30 @@ impl Compiler {
                     at,
                     label,
                     kind: FixupKind::B,
+                    reg: 0,
+                });
+            }
+        }
+    }
+
+    fn emit_call(&mut self, label: usize) {
+        let at = self.bytes.len();
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0x9400_0000, format!("bl L{}", label));
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::Bl,
+                    reg: 0,
+                });
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xEB00_0000, format!("bl L{}", label));
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::Bl,
                     reg: 0,
                 });
             }
@@ -338,6 +387,20 @@ impl Compiler {
                         ArmMode::Arm32 => {
                             let d = (target as isize - (at as isize + 8)) / 4;
                             let word = 0xEA00_0000 | ((d as u32) & 0x00FF_FFFF);
+                            self.write_word(at, word)?;
+                        }
+                    }
+                }
+                FixupKind::Bl => {
+                    let delta = target as isize - at as isize;
+                    match self.mode {
+                        ArmMode::Arm64 => {
+                            let word = 0x9400_0000 | ((delta / 4) as u32 & 0x03FF_FFFF);
+                            self.write_word(at, word)?;
+                        }
+                        ArmMode::Arm32 => {
+                            let d = (target as isize - (at as isize + 8)) / 4;
+                            let word = 0xEB00_0000 | ((d as u32) & 0x00FF_FFFF);
                             self.write_word(at, word)?;
                         }
                     }
@@ -459,10 +522,18 @@ pub fn compile_program(source: &str, mode: ArmMode) -> Result<Emitted> {
 pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitted> {
     let mut slots = HashMap::new();
     let mut last_numeric = None;
-    for line in &program.lines {
+    let mut scan = 0usize;
+    while scan < program.lines.len() {
+        let line = &program.lines[scan];
+        let mut skip_to = None;
         for stmt in &line.statements {
+            if matches!(stmt, Stmt::Def { .. }) {
+                skip_to = Some(find_native_def_end(program, scan) + 1);
+                break;
+            }
             collect_native_slots(stmt, &mut slots, &mut last_numeric)?;
         }
+        scan = skip_to.unwrap_or(scan + 1);
     }
     if slots.is_empty() {
         return Err(BasicError::new("ARM compiler: no numeric assignments"));
@@ -475,6 +546,8 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         labels: HashMap::new(),
         next_label: 0,
         fixups: Vec::new(),
+        functions: HashMap::new(),
+        return_label: None,
     };
     let slot_count = c.slots.len() as u32;
     let frame = match mode {
@@ -492,8 +565,29 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         ),
     }
 
+    let mut definitions = Vec::new();
+    for (index, line) in program.lines.iter().enumerate() {
+        for stmt in &line.statements {
+            if let Stmt::Def {
+                name,
+                params,
+                is_fn,
+                inline,
+                ..
+            } = stmt
+            {
+                if !is_fn || inline.is_some() {
+                    continue;
+                }
+                let end = find_native_def_end(program, index);
+                let label = c.new_label();
+                c.functions.insert(name.to_ascii_uppercase(), label);
+                definitions.push((name.clone(), label, index, end, params.clone()));
+            }
+        }
+    }
+
     compile_native_range(&mut c, program, 0, program.lines.len())?;
-    c.patch_labels()?;
     if let Some(name) = last_numeric {
         let slot = *c.slots.get(&name).unwrap();
         c.emit_load(0, slot)?;
@@ -516,6 +610,10 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
             c.emit_word(0xE12F_FF1E, "bx lr");
         }
     }
+    for (_name, label, start, end, params) in definitions {
+        compile_native_function(&mut c, program, label, start, end, &params)?;
+    }
+    c.patch_labels()?;
     Ok(Emitted {
         mode,
         bytes: c.bytes,
@@ -580,7 +678,11 @@ fn collect_native_slots(
             *last_numeric = Some(name.to_ascii_uppercase());
             if !matches!(
                 value,
-                Expr::Number(_) | Expr::Var(_) | Expr::Unary(_, _) | Expr::Binary(_, _, _)
+                Expr::Number(_)
+                    | Expr::Var(_)
+                    | Expr::Call(_, _)
+                    | Expr::Unary(_, _)
+                    | Expr::Binary(_, _, _)
             ) {
                 return Err(BasicError::new(
                     "ARM compiler: unsupported assignment expression",
@@ -693,6 +795,26 @@ fn compile_native_range(
                     c.place_label(end_label);
                     skip_to = Some(end_index + 1);
                     break;
+                }
+                Stmt::Def { .. } => {
+                    let end = find_native_def_end(program, index);
+                    skip_to = Some(end + 1);
+                    break;
+                }
+                Stmt::ReturnValue(expr) => {
+                    c.emit_expr(expr, 0)?;
+                    if let Some(label) = c.return_label {
+                        c.emit_branch(label);
+                    } else {
+                        return Err(BasicError::new("ARM compiler: return outside function"));
+                    }
+                }
+                Stmt::Return => {
+                    if let Some(label) = c.return_label {
+                        c.emit_branch(label);
+                    } else {
+                        return Err(BasicError::new("ARM compiler: return outside function"));
+                    }
                 }
                 Stmt::Nop
                 | Stmt::End
@@ -811,4 +933,100 @@ fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usi
         }
     }
     Err(BasicError::new("ARM compiler: unmatched IF"))
+}
+
+fn compile_native_function(
+    c: &mut Compiler,
+    program: &Program,
+    label: usize,
+    start: usize,
+    end: usize,
+    params: &[String],
+) -> Result<()> {
+    let saved_slots = std::mem::take(&mut c.slots);
+    let saved_return = c.return_label;
+    let mut slots = HashMap::new();
+    for param in params {
+        let next = slots.len();
+        slots.insert(param.to_ascii_uppercase(), next);
+    }
+    let mut last = None;
+    for line in program
+        .lines
+        .iter()
+        .take(end.min(program.lines.len()))
+        .skip(start + 1)
+    {
+        for stmt in &line.statements {
+            collect_native_slots(stmt, &mut slots, &mut last)?;
+        }
+    }
+    c.slots = slots;
+    let frame = match c.mode {
+        ArmMode::Arm64 => c.slots.len() as u32 * 8,
+        ArmMode::Arm32 => c.slots.len() as u32 * 4,
+    };
+    c.place_label(label);
+    match c.mode {
+        ArmMode::Arm64 => c.emit_word(
+            0xD100_03FF | ((frame & 0xFFF) << 10),
+            format!("sub sp, sp, #{}", frame),
+        ),
+        ArmMode::Arm32 => c.emit_word(
+            0xE24D_D000 | (frame & 0xFFF),
+            format!("sub sp, sp, #{}", frame),
+        ),
+    }
+    for (index, param) in params.iter().enumerate() {
+        let slot = *c.slots.get(&param.to_ascii_uppercase()).unwrap();
+        c.emit_store(index as u32, slot)?;
+    }
+    let return_label = c.new_label();
+    c.return_label = Some(return_label);
+    compile_native_range(c, program, start + 1, end)?;
+    c.emit_imm(0, 0)?;
+    c.place_label(return_label);
+    match c.mode {
+        ArmMode::Arm64 => {
+            c.emit_word(
+                0x9100_03FF | ((frame & 0xFFF) << 10),
+                format!("add sp, sp, #{}", frame),
+            );
+            c.emit_word(0xD65F_03C0, "ret");
+        }
+        ArmMode::Arm32 => {
+            c.emit_word(
+                0xE28D_D000 | (frame & 0xFFF),
+                format!("add sp, sp, #{}", frame),
+            );
+            c.emit_word(0xE12F_FF1E, "bx lr");
+        }
+    }
+    c.return_label = saved_return;
+    c.slots = saved_slots;
+    Ok(())
+}
+
+fn find_native_def_end(program: &Program, start: usize) -> usize {
+    let mut depth = 0i32;
+    for (index, line) in program.lines.iter().enumerate().skip(start) {
+        for stmt in &line.statements {
+            match stmt {
+                Stmt::Def { .. } => {
+                    if index > start && depth == 0 {
+                        return index;
+                    }
+                    depth += 1;
+                }
+                Stmt::EndDef => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return index;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    program.lines.len()
 }
