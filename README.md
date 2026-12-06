@@ -13,6 +13,7 @@ Implemented:
 - numbered and unnumbered program lines, `:` statement separators
 - `REM`
 - `PRINT` with `;` and `,`, including trailing-separator semantics
+- SOPHIE/BBC numeric field width for the first numeric item in `PRINT`
 - `LET`/assignment
 - numeric and string variables, `$` and `%` suffixes, case-insensitive names
 - `DIM` and 1-D/2-D numeric/string arrays
@@ -50,6 +51,7 @@ Implemented:
 - library API and CLI
 - unit and integration tests
 - golden conformance corpus for the implemented core
+- imported Python SOPHIE golden cases where the Rust core already supports them
 
 Not yet implemented:
 

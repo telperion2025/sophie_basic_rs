@@ -175,7 +175,12 @@ impl<'a> Runtime<'a> {
         for (index, line) in self.program.lines.iter().enumerate().skip(start) {
             for stmt in &line.statements {
                 match stmt {
-                    Stmt::Def { .. } => depth += 1,
+                    Stmt::Def { .. } => {
+                        if index > start && depth == 0 {
+                            return index;
+                        }
+                        depth += 1;
+                    }
                     Stmt::EndDef => {
                         depth -= 1;
                         if depth == 0 {
@@ -186,7 +191,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        start
+        self.program.lines.len()
     }
 
     pub fn run(mut self) -> Result<String> {
@@ -1279,11 +1284,15 @@ impl<'a> Runtime<'a> {
                     .first()
                     .ok_or_else(|| BasicError::new("Mistake"))?
                     .as_int()?;
-                let ch = values
-                    .get(1)
-                    .ok_or_else(|| BasicError::new("Mistake"))?
-                    .as_num()? as u32;
-                let ch = char::from_u32(ch).ok_or_else(|| BasicError::new("Bad number"))?;
+                let ch = match values.get(1) {
+                    Some(Value::Str(text)) => text
+                        .chars()
+                        .next()
+                        .ok_or_else(|| BasicError::new("Bad number"))?,
+                    Some(value) => char::from_u32(value.as_num()? as u32)
+                        .ok_or_else(|| BasicError::new("Bad number"))?,
+                    None => return Err(BasicError::new("Mistake")),
+                };
                 Ok(Value::Str(
                     std::iter::repeat_n(ch, n.max(0) as usize).collect(),
                 ))
@@ -1341,9 +1350,14 @@ impl<'a> Runtime<'a> {
 
     fn render_print(&mut self, items: &[PrintItem], newline: bool) -> Result<String> {
         let mut text = String::new();
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let value = self.eval(&item.expr)?;
-            text.push_str(&value.as_str());
+            let raw = value.as_str();
+            if index == 0 && matches!(value, Value::Num(_)) {
+                text.push_str(&format!("{:>10}", raw));
+            } else {
+                text.push_str(&raw);
+            }
             if item.sep == PrintSep::Comma {
                 let column = text.rsplit('\n').next().unwrap_or("").chars().count();
                 text.push_str(&" ".repeat(8 - (column % 8)));

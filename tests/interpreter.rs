@@ -8,7 +8,7 @@ fn run(source: &str) -> String {
 fn prints_arithmetic_and_strings() {
     assert_eq!(
         run("10 PRINT 2+3*4\n20 PRINT \"SOPHIE\";\" BASIC\"\n"),
-        "14\nSOPHIE BASIC\n"
+        "        14\nSOPHIE BASIC\n"
     );
 }
 
@@ -16,7 +16,7 @@ fn prints_arithmetic_and_strings() {
 fn variables_and_suffixes() {
     assert_eq!(
         run("10 A=2:B=3\n20 S$=\"SOPHIE\"\n30 PRINT A+B;S$\n40 N%=3.9\n50 PRINT N%\n"),
-        "5SOPHIE\n3\n"
+        "         5SOPHIE\n         3\n"
     );
 }
 
@@ -39,7 +39,7 @@ fn for_next() {
 40 NEXT I
 50 PRINT T
 "#;
-    assert_eq!(run(source), "15\n");
+    assert_eq!(run(source), "        15\n");
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn while_and_repeat() {
 80 UNTIL R>=3
 90 PRINT W;R
 "#;
-    assert_eq!(run(source), "33\n");
+    assert_eq!(run(source), "         33\n");
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn arrays() {
 20 A(0)=10:A(3)=40
 30 PRINT A(0);A(3)
 "#;
-    assert_eq!(run(source), "1040\n");
+    assert_eq!(run(source), "        1040\n");
 }
 
 #[test]
@@ -89,7 +89,10 @@ fn builtins() {
 30 PRINT MID$("BASIC",2,3);CHR$(65);ASC("A")
 40 PRINT STR$(42);VAL("42");INSTR("HELLO","LL")
 "#;
-    assert_eq!(run(source), "33-1\n6SOPIC\nASIA65\n42423\n");
+    assert_eq!(
+        run(source),
+        "         33-1\n         6SOPIC\nASIA65\n42423\n"
+    );
 }
 
 #[test]
@@ -100,7 +103,7 @@ fn input_values() {
 30 PRINT A;B$
 "#;
     let output = run_source(source, vec!["7".into(), "hello".into()]).unwrap();
-    assert_eq!(output, "7hello\n");
+    assert_eq!(output, "         7hello\n");
 }
 
 #[test]
@@ -112,7 +115,7 @@ fn reports_errors_with_line() {
 
 #[test]
 fn unnumbered_lines_get_numbers() {
-    assert_eq!(run("PRINT 1\nPRINT 2\n"), "1\n2\n");
+    assert_eq!(run("PRINT 1\nPRINT 2\n"), "         1\n         2\n");
 }
 
 #[test]
@@ -144,7 +147,7 @@ fn proc_and_fn_definitions() {
 210 =A+B
 220 ENDPROC
 "#;
-    assert_eq!(run(source), "P=42\n42\n");
+    assert_eq!(run(source), "P=42\n        42\n");
 }
 
 #[test]
@@ -153,7 +156,7 @@ fn inline_fn_definition() {
 10 DEF FNDOUBLE(X)=X*2
 20 PRINT FNDOUBLE(21)
 "#;
-    assert_eq!(run(source), "42\n");
+    assert_eq!(run(source), "        42\n");
 }
 
 #[test]
@@ -172,7 +175,7 @@ fn data_read_and_restore() {
 fn names_are_case_insensitive() {
     assert_eq!(
         run("10 a=1\n20 PRINT A\n30 s$=\"OK\"\n40 PRINT S$\n"),
-        "1\nOK\n"
+        "         1\nOK\n"
     );
 }
 
@@ -216,7 +219,10 @@ fn swap_and_local() {
 130 PRINT G
 140 ENDPROC
 "#;
-    assert_eq!(run(source), "7\n1\n32\n7\n");
+    assert_eq!(
+        run(source),
+        "         7\n         1\n         32\n         7\n"
+    );
 }
 
 #[test]
@@ -261,7 +267,7 @@ fn explicit_return_output_parameter() {
 110 Y=X+1
 120 ENDPROC
 "#;
-    assert_eq!(run(source), "2\n");
+    assert_eq!(run(source), "         2\n");
 }
 
 #[test]
@@ -275,7 +281,7 @@ fn implicit_return_output_parameter() {
 110 X=X+1
 120 ENDPROC
 "#;
-    assert_eq!(run(source), "2\n");
+    assert_eq!(run(source), "         2\n");
 }
 
 #[test]
@@ -304,5 +310,5 @@ fn exit_loops_and_proc() {
 220 PRINT "NOT"
 230 ENDPROC
 "#;
-    assert_eq!(run(source), "111\n");
+    assert_eq!(run(source), "         111\n");
 }
