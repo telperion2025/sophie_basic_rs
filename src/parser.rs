@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::ast::{BinOp, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::lexer::{lex_line, Token};
 
@@ -54,7 +54,10 @@ pub fn parse_program(source: &str) -> Result<Program> {
             map.insert(number, vec![Stmt::Nop]);
             continue;
         }
-        let stmts = if tokens.first().is_some_and(|t| t.is_ident("IF")) {
+        let stmts = if tokens
+            .first()
+            .is_some_and(|t| t.is_ident("IF") || t.is_ident("WHEN") || t.is_ident("OTHERWISE"))
+        {
             vec![parse_statement(&tokens).map_err(|e| at_line(e, number))?]
         } else {
             let mut out = Vec::new();
@@ -128,6 +131,13 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
     match head.as_str() {
         "PRINT" => parse_print(tokens),
         "IF" => parse_if(tokens),
+        "CASE" => parse_case(tokens),
+        "WHEN" => parse_when(tokens),
+        "OTHERWISE" => parse_otherwise(tokens),
+        "ENDCASE" => Ok(Stmt::EndCase),
+        "SWAP" => parse_swap(tokens),
+        "LOCAL" => parse_local(tokens, false),
+        "PRIVATE" => parse_local(tokens, true),
         "ELSE" => Ok(Stmt::Else),
         "ENDIF" => Ok(Stmt::EndIf),
         "FOR" => parse_for(tokens),
@@ -312,6 +322,111 @@ fn parse_restore(tokens: &[Token]) -> Result<Stmt> {
     } else {
         Ok(Stmt::Restore(Some(parse_all_expr(tokens)?)))
     }
+}
+
+fn parse_case(tokens: &[Token]) -> Result<Stmt> {
+    let Some(of_index) = tokens.iter().position(|t| t.is_ident("OF")) else {
+        return Err(BasicError::new("Mistake"));
+    };
+    let expr = parse_all_expr(&tokens[1..of_index])?;
+    Ok(Stmt::Case(expr))
+}
+
+fn parse_when(tokens: &[Token]) -> Result<Stmt> {
+    let (tests, body) = split_clause_body(&tokens[1..]);
+    Ok(Stmt::When {
+        tests: parse_case_tests(&tests)?,
+        body: parse_inline(&body)?,
+    })
+}
+
+fn parse_otherwise(tokens: &[Token]) -> Result<Stmt> {
+    let (_, body) = split_clause_body(&tokens[1..]);
+    Ok(Stmt::Otherwise {
+        body: parse_inline(&body)?,
+    })
+}
+
+fn split_clause_body(tokens: &[Token]) -> (Vec<Token>, Vec<Token>) {
+    for (i, token) in tokens.iter().enumerate() {
+        if token.is_sym(':') {
+            return (tokens[..i].to_vec(), tokens[i + 1..].to_vec());
+        }
+    }
+    (tokens.to_vec(), Vec::new())
+}
+
+fn parse_case_tests(tokens: &[Token]) -> Result<Vec<CaseTest>> {
+    let mut parser = Parser::new(tokens);
+    let mut tests = Vec::new();
+    loop {
+        if parser.eof() {
+            break;
+        }
+        parser.accept_word("IS");
+        let op = match parser.peek() {
+            Some(Token::Sym('>')) => Some(BinOp::Gt),
+            Some(Token::Sym('<')) => Some(BinOp::Lt),
+            Some(Token::Sym('=')) => Some(BinOp::Eq),
+            Some(Token::Op(s)) if s == ">=" => Some(BinOp::Ge),
+            Some(Token::Op(s)) if s == "<=" => Some(BinOp::Le),
+            Some(Token::Op(s)) if s == "<>" => Some(BinOp::Ne),
+            _ => None,
+        };
+        if let Some(op) = op {
+            parser.pos += 1;
+            tests.push(CaseTest::Compare(op, parser.parse_expr()?));
+        } else {
+            let first = parser.parse_expr()?;
+            if parser.accept_word("TO") {
+                let last = parser.parse_expr()?;
+                tests.push(CaseTest::Range(first, last));
+            } else {
+                tests.push(CaseTest::Value(first));
+            }
+        }
+        if !parser.accept_sym(',') {
+            break;
+        }
+    }
+    if tests.is_empty() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(tests)
+}
+
+fn parse_swap(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    let a = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    parser.expect_sym(',')?;
+    let b = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    Ok(Stmt::Swap(a, b))
+}
+
+fn parse_local(tokens: &[Token], private: bool) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    let mut names = Vec::new();
+    loop {
+        let name = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        names.push(name);
+        if !parser.accept_sym(',') {
+            break;
+        }
+    }
+    Ok(if private {
+        Stmt::Private(names)
+    } else {
+        Stmt::Local(names)
+    })
 }
 
 fn parse_print(tokens: &[Token]) -> Result<Stmt> {
@@ -717,6 +832,16 @@ impl<'a> Parser<'a> {
         };
         Ok(expr)
     }
+}
+
+pub fn parse_expression(source: &str) -> Result<Expr> {
+    let tokens = lex_line(source)?;
+    let mut parser = Parser::new(&tokens);
+    let expr = parser.parse_expr()?;
+    if !parser.eof() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(expr)
 }
 
 #[cfg(test)]

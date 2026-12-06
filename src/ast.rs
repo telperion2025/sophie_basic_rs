@@ -100,5 +100,24 @@ pub enum Stmt {
     Data(Vec<Expr>),
     Read(Vec<String>),
     Restore(Option<Expr>),
+    Swap(String, String),
+    Local(Vec<String>),
+    Private(Vec<String>),
+    Case(Expr),
+    When {
+        tests: Vec<CaseTest>,
+        body: Vec<Stmt>,
+    },
+    Otherwise {
+        body: Vec<Stmt>,
+    },
+    EndCase,
     Nop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaseTest {
+    Value(Expr),
+    Range(Expr, Expr),
+    Compare(BinOp, Expr),
 }

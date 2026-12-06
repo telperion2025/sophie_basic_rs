@@ -21,6 +21,8 @@ Implemented:
 - boolean operators: `AND OR NOT` using BBC-style `-1`/`0`
 - `IF ... THEN ... ELSE ...` single-line form
 - block `IF ... THEN` / `ELSE` / `ENDIF`
+- `CASE ... OF` / `WHEN` / `OTHERWISE` / `ENDCASE`
+- `LOCAL`, `PRIVATE`, `SWAP`, `EVAL`
 - `FOR ... NEXT` with `STEP`
 - `WHILE ... ENDWHILE`
 - `REPEAT ... UNTIL`
@@ -42,10 +44,9 @@ Implemented:
 
 Not yet implemented:
 
-- `CASE`
 - `ON ERROR` / error handling
-- `LOCAL` / `PRIVATE` / `RETURN` output parameters
-- `SWAP`, `EVAL`, `CALL`, `USE` / `LIBRARY`
+- `RETURN` output parameters
+- `CALL`, `USE` / `LIBRARY`
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound, file I/O
 - inline assembler / CPU cabinet integration
@@ -102,9 +103,9 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `CASE`, `EXIT`, `LOCAL` and scoped variables.
-2. `ON ERROR`, `REPORT$`, `ERR`/`ERL`.
-3. `SWAP`, `EVAL`, `CALL`, `USE` / `LIBRARY`.
+1. `ON ERROR`, `REPORT$`, `ERR`/`ERL`.
+2. `RETURN` output parameters and richer scoping.
+3. `CALL`, `USE` / `LIBRARY`.
 4. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
 5. `no_std` core and serial/framebuffer backend.
 6. Baremetal bring-up.

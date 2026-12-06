@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use crate::ast::{BinOp, Expr, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, Expr, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
-use crate::parser::{Line, Program};
+use crate::parser::{parse_expression, Line, Program};
 use crate::value::{compare, format_number, Value};
 
 #[derive(Debug, Clone)]
@@ -80,6 +80,7 @@ pub struct Runtime<'a> {
     data: Vec<(u32, Value)>,
     data_pos: usize,
     return_value: Option<Value>,
+    frames: Vec<Vec<(String, Option<Value>)>>,
 }
 
 impl<'a> Runtime<'a> {
@@ -96,6 +97,7 @@ impl<'a> Runtime<'a> {
             data: Vec::new(),
             data_pos: 0,
             return_value: None,
+            frames: Vec::new(),
         };
         runtime.collect_defs_and_data();
         runtime
@@ -274,6 +276,19 @@ impl<'a> Runtime<'a> {
                 end,
                 step,
             } => self.exec_for(var, start, end, step.as_ref(), line_index),
+            Stmt::Swap(a, b) => {
+                let av = self.get_var(a)?;
+                let bv = self.get_var(b)?;
+                self.set_var(a, bv)?;
+                self.set_var(b, av)?;
+                Ok(Flow::Next)
+            }
+            Stmt::Local(names) | Stmt::Private(names) => {
+                self.localize_names(names)?;
+                Ok(Flow::Next)
+            }
+            Stmt::Case(expr) => self.exec_case(expr, line_index),
+            Stmt::When { .. } | Stmt::Otherwise { .. } | Stmt::EndCase => Ok(Flow::Next),
             Stmt::IfBlock { cond } => self.exec_if_block(cond, line_index),
             Stmt::Else | Stmt::EndIf => Ok(Flow::Next),
             Stmt::Next(_) => Ok(Flow::Next),
@@ -370,6 +385,139 @@ impl<'a> Runtime<'a> {
         }
     }
 
+    fn exec_case(&mut self, expr: &Expr, line_index: usize) -> Result<Flow> {
+        let selector = self.eval(expr)?;
+        let (clauses, end_index) = self.find_case_parts(line_index)?;
+        for (position, clause_index) in clauses.iter().enumerate() {
+            let next = clauses.get(position + 1).copied().unwrap_or(end_index);
+            let body_start = clause_index + 1;
+            match &self.program.lines[*clause_index].statements[0] {
+                Stmt::When { tests, body } => {
+                    let mut matched = false;
+                    for test in tests {
+                        if self.case_matches(test, &selector)? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if matched {
+                        for stmt in body {
+                            match self.exec_stmt(stmt, *clause_index)? {
+                                Flow::Next => {}
+                                other => return Ok(other),
+                            }
+                        }
+                        match self.exec_lines(body_start, next, false)? {
+                            Flow::Next => {}
+                            other => return Ok(other),
+                        }
+                        return self.after_index(end_index);
+                    }
+                }
+                Stmt::Otherwise { body } => {
+                    for stmt in body {
+                        match self.exec_stmt(stmt, *clause_index)? {
+                            Flow::Next => {}
+                            other => return Ok(other),
+                        }
+                    }
+                    match self.exec_lines(body_start, next, false)? {
+                        Flow::Next => {}
+                        other => return Ok(other),
+                    }
+                    return self.after_index(end_index);
+                }
+                _ => {}
+            }
+        }
+        self.after_index(end_index)
+    }
+
+    fn find_case_parts(&self, start: usize) -> Result<(Vec<usize>, usize)> {
+        let mut depth = 0i32;
+        let mut clauses = Vec::new();
+        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+            for stmt in &line.statements {
+                match stmt {
+                    Stmt::Case(_) => depth += 1,
+                    Stmt::When { .. } | Stmt::Otherwise { .. } if depth == 1 => clauses.push(index),
+                    Stmt::EndCase => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok((clauses, index));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(BasicError::new("Mistake"))
+    }
+
+    fn case_matches(&mut self, test: &CaseTest, selector: &Value) -> Result<bool> {
+        match test {
+            CaseTest::Value(expr) => {
+                let value = self.eval(expr)?;
+                Ok(compare(&value, selector)? == std::cmp::Ordering::Equal)
+            }
+            CaseTest::Range(start, end) => {
+                let start = self.eval(start)?;
+                let end = self.eval(end)?;
+                Ok(compare(&start, selector)? != std::cmp::Ordering::Greater
+                    && compare(selector, &end)? != std::cmp::Ordering::Greater)
+            }
+            CaseTest::Compare(op, expr) => {
+                let value = self.eval(expr)?;
+                let ordering = compare(selector, &value)?;
+                Ok(match op {
+                    BinOp::Eq => ordering == std::cmp::Ordering::Equal,
+                    BinOp::Ne => ordering != std::cmp::Ordering::Equal,
+                    BinOp::Lt => ordering == std::cmp::Ordering::Less,
+                    BinOp::Le => ordering != std::cmp::Ordering::Greater,
+                    BinOp::Gt => ordering == std::cmp::Ordering::Greater,
+                    BinOp::Ge => ordering != std::cmp::Ordering::Less,
+                    _ => false,
+                })
+            }
+        }
+    }
+
+    fn after_index(&self, index: usize) -> Result<Flow> {
+        match self.program.line_number(index + 1) {
+            Some(line) => Ok(Flow::Goto(line)),
+            None => Ok(Flow::End),
+        }
+    }
+
+    fn localize_names(&mut self, names: &[String]) -> Result<()> {
+        let Some(frame) = self.frames.last_mut() else {
+            return Err(BasicError::new("Mistake"));
+        };
+        let mut saved = Vec::with_capacity(names.len());
+        for name in names {
+            let key = name.to_ascii_uppercase();
+            saved.push((key.clone(), self.vars.get(&key).cloned()));
+            self.vars.insert(key, Value::default_for_name(name));
+        }
+        frame.extend(saved);
+        Ok(())
+    }
+
+    fn restore_frame(&mut self) {
+        if let Some(frame) = self.frames.pop() {
+            for (name, old) in frame.into_iter().rev() {
+                match old {
+                    Some(value) => {
+                        self.vars.insert(name, value);
+                    }
+                    None => {
+                        self.vars.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
     fn exec_if_block(&mut self, cond: &Expr, line_index: usize) -> Result<Flow> {
         let (else_index, end_index) = self.find_if_parts(line_index)?;
         let branch = if self.eval(cond)?.truthy() {
@@ -421,7 +569,9 @@ impl<'a> Runtime<'a> {
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
         let values = self.eval_args(args)?;
         let saved = self.bind_params(&def.params, values)?;
+        self.frames.push(Vec::new());
         let result = self.exec_lines(def.start + 1, def.end, true);
+        self.restore_frame();
         self.restore_params(saved);
         match result? {
             Flow::Return | Flow::Next => Ok(Flow::Next),
@@ -440,6 +590,7 @@ impl<'a> Runtime<'a> {
         }
         let values = self.eval_args(args)?;
         let saved = self.bind_params(&def.params, values)?;
+        self.frames.push(Vec::new());
         let result = if let Some(inline) = &def.inline {
             self.eval(inline)
         } else {
@@ -454,6 +605,7 @@ impl<'a> Runtime<'a> {
                 Err(error) => Err(error),
             }
         };
+        self.restore_frame();
         self.restore_params(saved);
         result
     }
@@ -718,6 +870,11 @@ impl<'a> Runtime<'a> {
 
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
         let upper = name.to_ascii_uppercase();
+        if upper == "EVAL" && args.len() == 1 {
+            let text = self.eval(&args[0])?.as_str();
+            let expr = parse_expression(&text)?;
+            return self.eval(&expr);
+        }
         let fn_name = upper.strip_prefix("FN").unwrap_or(&upper);
         if self.functions.get(fn_name).is_some_and(|def| def.is_fn) {
             return self.call_fn(fn_name, args);

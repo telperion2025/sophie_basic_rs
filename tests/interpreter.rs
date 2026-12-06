@@ -175,3 +175,46 @@ fn names_are_case_insensitive() {
         "1\nOK\n"
     );
 }
+
+#[test]
+fn case_when_ranges_and_compare() {
+    let source = r#"
+10 X=5
+20 CASE X OF
+30 WHEN 1: PRINT "one"
+40 WHEN 2 TO 4: PRINT "mid"
+50 WHEN >4: PRINT "high"
+60 OTHERWISE: PRINT "other"
+70 ENDCASE
+"#;
+    assert_eq!(run(source), "high\n");
+}
+
+#[test]
+fn case_otherwise() {
+    let source = r#"
+10 CASE 9 OF
+20 WHEN 1: PRINT "one"
+30 OTHERWISE: PRINT "other"
+40 ENDCASE
+"#;
+    assert_eq!(run(source), "other\n");
+}
+
+#[test]
+fn swap_and_local() {
+    let source = r#"
+10 G=1
+20 PROCLOC
+30 PRINT G
+40 A=2:B=3:SWAP A,B:PRINT A;B
+50 PRINT EVAL("1+2*3")
+60 END
+100 DEF PROCLOC
+110 LOCAL G
+120 G=7
+130 PRINT G
+140 ENDPROC
+"#;
+    assert_eq!(run(source), "7\n1\n32\n7\n");
+}
