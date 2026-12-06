@@ -23,9 +23,10 @@ Implemented:
 - block `IF ... THEN` / `ELSE` / `ENDIF`
 - `CASE ... OF` / `WHEN` / `OTHERWISE` / `ENDCASE`
 - `LOCAL`, `PRIVATE`, `SWAP`, `EVAL`
-- `FOR ... NEXT` with `STEP`
-- `WHILE ... ENDWHILE`
-- `REPEAT ... UNTIL`
+- `FOR ... NEXT` with `STEP`, `EXIT FOR`
+- `WHILE ... ENDWHILE`, `EXIT WHILE`
+- `REPEAT ... UNTIL`, `EXIT REPEAT`
+- `EXIT PROC` / `EXIT FN`
 - `GOTO`
 - `GOSUB ... RETURN`
 - `END`, `STOP`
@@ -45,6 +46,7 @@ Implemented:
 - line-numbered runtime errors
 - library API and CLI
 - unit and integration tests
+- golden conformance corpus for the implemented core
 
 Not yet implemented:
 
@@ -107,7 +109,7 @@ core and platform boundary separable for a future `no_std` target.
 ## Roadmap
 
 1. `CALL`, `USE` / `LIBRARY`.
-2. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
+2. Shared Python/Rust conformance expansion.
 4. `no_std` core and serial/framebuffer backend.
 5. Baremetal bring-up.
 

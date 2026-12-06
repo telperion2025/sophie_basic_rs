@@ -61,11 +61,12 @@ struct FunctionDef {
     inline: Option<Expr>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Flow {
     Next,
     Goto(u32),
     Return,
+    Exit(String),
     End,
 }
 
@@ -185,6 +186,7 @@ impl<'a> Runtime<'a> {
         match flow {
             Flow::End | Flow::Next | Flow::Return => Ok(self.output),
             Flow::Goto(line) => Err(BasicError::at(format!("No such line {}", line), line)),
+            Flow::Exit(kind) => Err(BasicError::new(format!("EXIT {} outside loop", kind))),
         }
     }
 
@@ -246,6 +248,7 @@ impl<'a> Runtime<'a> {
                         }
                         return Err(BasicError::at("Not in a PROC/FN", number));
                     }
+                    Flow::Exit(kind) => return Ok(Flow::Exit(kind)),
                     Flow::End => return Ok(Flow::End),
                 }
             }
@@ -362,6 +365,13 @@ impl<'a> Runtime<'a> {
                 }
             }
             Stmt::Return => Ok(Flow::Return),
+            Stmt::Exit(kind) => {
+                if kind == "PROC" || kind == "FN" || kind == "PROC/FN" {
+                    Ok(Flow::Return)
+                } else {
+                    Ok(Flow::Exit(kind.clone()))
+                }
+            }
             Stmt::ReturnValue(expr) => {
                 self.return_value = Some(self.eval(expr)?);
                 Ok(Flow::Return)
@@ -684,6 +694,7 @@ impl<'a> Runtime<'a> {
         }
         match result? {
             Flow::Return | Flow::Next => Ok(Flow::Next),
+            Flow::Exit(kind) if kind == "PROC" || kind == "FN" => Ok(Flow::Next),
             other => Ok(other),
         }
     }
@@ -705,7 +716,7 @@ impl<'a> Runtime<'a> {
         } else {
             let flow = self.exec_lines(def.start + 1, def.end, true);
             match flow {
-                Ok(Flow::Return | Flow::Next) => Ok(self
+                Ok(Flow::Return | Flow::Next | Flow::Exit(_)) => Ok(self
                     .return_value
                     .take()
                     .unwrap_or_else(|| Value::default_for_name(name))),
@@ -789,6 +800,7 @@ impl<'a> Runtime<'a> {
             self.set_var(var, Value::Num(value))?;
             match self.exec_lines(line_index + 1, next_index, false)? {
                 Flow::Next => {}
+                Flow::Exit(kind) if kind == "FOR" => break,
                 other => return Ok(other),
             }
             value += step_value;
@@ -805,6 +817,7 @@ impl<'a> Runtime<'a> {
         while self.eval(cond)?.truthy() {
             match self.exec_lines(line_index + 1, end_index, false)? {
                 Flow::Next => {}
+                Flow::Exit(kind) if kind == "WHILE" => break,
                 other => return Ok(other),
             }
         }
@@ -824,6 +837,7 @@ impl<'a> Runtime<'a> {
         loop {
             match self.exec_lines(line_index + 1, until_index, false)? {
                 Flow::Next => {}
+                Flow::Exit(kind) if kind == "REPEAT" => break,
                 other => return Ok(other),
             }
             if self.eval(&until_cond)?.truthy() {

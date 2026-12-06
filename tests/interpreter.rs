@@ -277,3 +277,32 @@ fn implicit_return_output_parameter() {
 "#;
     assert_eq!(run(source), "2\n");
 }
+
+#[test]
+fn exit_loops_and_proc() {
+    let source = r#"
+10 T=0
+20 FOR I=1 TO 10
+30 T=T+1
+40 EXIT FOR
+50 NEXT I
+60 W=0
+70 WHILE 1
+80 W=W+1
+90 EXIT WHILE
+100 ENDWHILE
+110 R=0
+120 REPEAT
+130 R=R+1
+140 EXIT REPEAT
+150 UNTIL 0
+160 PROCEXIT
+170 PRINT T;W;R
+180 END
+200 DEF PROCEXIT
+210 EXIT PROC
+220 PRINT "NOT"
+230 ENDPROC
+"#;
+    assert_eq!(run(source), "111\n");
+}

@@ -142,6 +142,14 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "PRIVATE" => parse_local(tokens, true),
         "ELSE" => Ok(Stmt::Else),
         "ENDIF" => Ok(Stmt::EndIf),
+        "EXIT" => {
+            let kind = tokens
+                .get(1)
+                .and_then(|t| t.ident())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "PROC".to_string());
+            Ok(Stmt::Exit(kind))
+        }
         "FOR" => parse_for(tokens),
         "NEXT" => {
             let tail = tokens.get(1).and_then(|t| t.ident()).map(str::to_string);

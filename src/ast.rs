@@ -67,6 +67,7 @@ pub enum Stmt {
     },
     Else,
     EndIf,
+    Exit(String),
     For {
         var: String,
         start: Expr,
