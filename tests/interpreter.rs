@@ -218,3 +218,35 @@ fn swap_and_local() {
 "#;
     assert_eq!(run(source), "7\n1\n32\n7\n");
 }
+
+#[test]
+fn on_error_goto_sets_err_erl_report() {
+    let source = r#"
+10 ON ERROR GOTO 100
+20 ERROR 42,"boom"
+30 PRINT "NOT REACHED"
+40 END
+100 PRINT "CAUGHT";ERR;ERL;REPORT$
+110 ON ERROR OFF
+120 PRINT "OK"
+"#;
+    assert_eq!(run(source), "CAUGHT4220boom\nOK\n");
+}
+
+#[test]
+fn on_error_print_runs_once_and_stops() {
+    let source = r#"
+10 ON ERROR PRINT "caught"
+20 ERROR 1,"x"
+30 PRINT "NOT REACHED"
+"#;
+    assert_eq!(run(source), "caught\n");
+}
+
+#[test]
+fn unhandled_error_has_line() {
+    let error = run_source("10 ERROR 7,\"bad\"\n", Vec::new()).unwrap_err();
+    assert_eq!(error.line, Some(10));
+    assert_eq!(error.code, Some(7));
+    assert!(error.message.contains("bad"));
+}

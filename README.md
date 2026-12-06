@@ -35,6 +35,8 @@ Implemented:
 - inline `DEF FNname(x)=expr`
 - function return with `=expr`
 - `DATA` / `READ` / `RESTORE`
+- `ON ERROR GOTO` / `ON ERROR` handlers / `ON ERROR OFF`
+- `ERROR`, `ERR`, `ERL`, `REPORT$`
 - built-ins: `ABS INT SGN SQR SIN COS TAN ATN EXP LN LOG ROUND RND LEN
   LEFT$ RIGHT$ MID$ CHR$ ASC STR$ VAL INSTR STRING$`
 - constants `PI`, `TRUE`, `FALSE`
@@ -44,7 +46,7 @@ Implemented:
 
 Not yet implemented:
 
-- `ON ERROR` / error handling
+- `ON ERROR LOCAL` scoping details
 - `RETURN` output parameters
 - `CALL`, `USE` / `LIBRARY`
 - `PROPERTY`/`CLASS`/OOP
@@ -103,12 +105,11 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `ON ERROR`, `REPORT$`, `ERR`/`ERL`.
-2. `RETURN` output parameters and richer scoping.
-3. `CALL`, `USE` / `LIBRARY`.
-4. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
-5. `no_std` core and serial/framebuffer backend.
-6. Baremetal bring-up.
+1. `RETURN` output parameters and richer scoping.
+2. `CALL`, `USE` / `LIBRARY`.
+3. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
+4. `no_std` core and serial/framebuffer backend.
+5. Baremetal bring-up.
 
 The Python SOPHIE BASIC repository remains the reference implementation and
 conformance target.

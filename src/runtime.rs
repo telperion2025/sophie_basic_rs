@@ -81,6 +81,11 @@ pub struct Runtime<'a> {
     data_pos: usize,
     return_value: Option<Value>,
     frames: Vec<Vec<(String, Option<Value>)>>,
+    on_error: Option<Vec<Stmt>>,
+    error_active: bool,
+    err: i64,
+    erl: u32,
+    report: String,
 }
 
 impl<'a> Runtime<'a> {
@@ -98,6 +103,11 @@ impl<'a> Runtime<'a> {
             data_pos: 0,
             return_value: None,
             frames: Vec::new(),
+            on_error: None,
+            error_active: false,
+            err: 0,
+            erl: 0,
+            report: String::new(),
         };
         runtime.collect_defs_and_data();
         runtime
@@ -186,13 +196,38 @@ impl<'a> Runtime<'a> {
                 if self.steps > 10_000_000 {
                     return Err(BasicError::at("Program step limit", number));
                 }
-                let flow = self.exec_stmt(stmt, index).map_err(|e| {
-                    if e.line.is_some() {
-                        e
-                    } else {
-                        BasicError::at(e.message, number)
+                let flow = match self.exec_stmt(stmt, index) {
+                    Ok(flow) => flow,
+                    Err(error) => {
+                        let error = error.with_line(number);
+                        if self.error_active {
+                            return Err(error);
+                        }
+                        let Some(handler) = self.on_error.take() else {
+                            return Err(error);
+                        };
+                        self.err = error.code.unwrap_or(0);
+                        self.erl = error.line.unwrap_or(number);
+                        self.report = error.message.clone();
+                        self.error_active = true;
+                        let mut flow = Flow::End;
+                        for handler_stmt in handler {
+                            match self.exec_stmt(&handler_stmt, index) {
+                                Ok(Flow::Next) => {}
+                                Ok(other) => {
+                                    flow = other;
+                                    break;
+                                }
+                                Err(handler_error) => {
+                                    self.error_active = false;
+                                    return Err(handler_error);
+                                }
+                            }
+                        }
+                        self.error_active = false;
+                        flow
                     }
-                })?;
+                };
                 match flow {
                     Flow::Next => {}
                     Flow::Goto(target) => {
@@ -286,6 +321,22 @@ impl<'a> Runtime<'a> {
             Stmt::Local(names) | Stmt::Private(names) => {
                 self.localize_names(names)?;
                 Ok(Flow::Next)
+            }
+            Stmt::OnError(handler) => {
+                self.on_error = Some(handler.clone());
+                Ok(Flow::Next)
+            }
+            Stmt::OnErrorOff => {
+                self.on_error = None;
+                Ok(Flow::Next)
+            }
+            Stmt::Error { code, message } => {
+                let code = match code {
+                    Some(expr) => self.eval(expr)?.as_int()?,
+                    None => 0,
+                };
+                let message = self.eval(message)?.as_str();
+                Err(BasicError::new(message).with_code(code))
             }
             Stmt::Case(expr) => self.exec_case(expr, line_index),
             Stmt::When { .. } | Stmt::Otherwise { .. } | Stmt::EndCase => Ok(Flow::Next),
@@ -1095,6 +1146,15 @@ impl<'a> Runtime<'a> {
         }
         if name.eq_ignore_ascii_case("FALSE") {
             return Ok(Value::Num(0.0));
+        }
+        if name.eq_ignore_ascii_case("ERR") {
+            return Ok(Value::Num(self.err as f64));
+        }
+        if name.eq_ignore_ascii_case("ERL") {
+            return Ok(Value::Num(self.erl as f64));
+        }
+        if name.eq_ignore_ascii_case("REPORT$") {
+            return Ok(Value::Str(self.report.clone()));
         }
         self.vars
             .get(&name.to_ascii_uppercase())

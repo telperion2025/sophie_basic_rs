@@ -136,6 +136,8 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "OTHERWISE" => parse_otherwise(tokens),
         "ENDCASE" => Ok(Stmt::EndCase),
         "SWAP" => parse_swap(tokens),
+        "ON" => parse_on(tokens),
+        "ERROR" => parse_error(tokens),
         "LOCAL" => parse_local(tokens, false),
         "PRIVATE" => parse_local(tokens, true),
         "ELSE" => Ok(Stmt::Else),
@@ -322,6 +324,40 @@ fn parse_restore(tokens: &[Token]) -> Result<Stmt> {
     } else {
         Ok(Stmt::Restore(Some(parse_all_expr(tokens)?)))
     }
+}
+
+fn parse_on(tokens: &[Token]) -> Result<Stmt> {
+    if !tokens.get(1).is_some_and(|t| t.is_ident("ERROR")) {
+        return Err(BasicError::new("Mistake"));
+    }
+    let mut pos = 2;
+    if tokens.get(pos).is_some_and(|t| t.is_ident("OFF")) {
+        return Ok(Stmt::OnErrorOff);
+    }
+    if tokens.get(pos).is_some_and(|t| t.is_ident("LOCAL")) {
+        pos += 1;
+    }
+    if pos >= tokens.len() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(Stmt::OnError(parse_inline(&tokens[pos..])?))
+}
+
+fn parse_error(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    if parser.eof() {
+        return Err(BasicError::new("Mistake"));
+    }
+    let code = parser.parse_expr()?;
+    let message = if parser.accept_sym(',') {
+        parser.parse_expr()?
+    } else {
+        Expr::Str("Error".to_string())
+    };
+    Ok(Stmt::Error {
+        code: Some(code),
+        message,
+    })
 }
 
 fn parse_case(tokens: &[Token]) -> Result<Stmt> {

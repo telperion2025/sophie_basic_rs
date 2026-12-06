@@ -103,6 +103,12 @@ pub enum Stmt {
     Swap(String, String),
     Local(Vec<String>),
     Private(Vec<String>),
+    OnError(Vec<Stmt>),
+    OnErrorOff,
+    Error {
+        code: Option<Expr>,
+        message: Expr,
+    },
     Case(Expr),
     When {
         tests: Vec<CaseTest>,
