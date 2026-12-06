@@ -20,6 +20,7 @@ Implemented:
 - comparisons: `= <> < <= > >=`
 - boolean operators: `AND OR NOT` using BBC-style `-1`/`0`
 - `IF ... THEN ... ELSE ...` single-line form
+- block `IF ... THEN` / `ELSE` / `ENDIF`
 - `FOR ... NEXT` with `STEP`
 - `WHILE ... ENDWHILE`
 - `REPEAT ... UNTIL`
@@ -27,6 +28,11 @@ Implemented:
 - `GOSUB ... RETURN`
 - `END`, `STOP`
 - `INPUT` from supplied input lines
+- `DEF PROC` / `DEF PROCname` and `DEF FN` / `DEF FNname`
+- `PROC` / `PROCname` calls and `FN` calls
+- inline `DEF FNname(x)=expr`
+- function return with `=expr`
+- `DATA` / `READ` / `RESTORE`
 - built-ins: `ABS INT SGN SQR SIN COS TAN ATN EXP LN LOG ROUND RND LEN
   LEFT$ RIGHT$ MID$ CHR$ ASC STR$ VAL INSTR STRING$`
 - constants `PI`, `TRUE`, `FALSE`
@@ -36,10 +42,10 @@ Implemented:
 
 Not yet implemented:
 
-- `PROC`/`FN` definitions and calls
-- block `IF` / `CASE`
+- `CASE`
 - `ON ERROR` / error handling
-- `DATA` / `READ` / `RESTORE`
+- `LOCAL` / `PRIVATE` / `RETURN` output parameters
+- `SWAP`, `EVAL`, `CALL`, `USE` / `LIBRARY`
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound, file I/O
 - inline assembler / CPU cabinet integration
@@ -96,9 +102,9 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `PROC`/`FN`, local scopes, `RETURN` parameters.
-2. Block `IF`, `CASE`, `EXIT`, error handling.
-3. `DATA`/`READ`/`RESTORE`, `SWAP`, `EVAL`, library `USE`.
+1. `CASE`, `EXIT`, `LOCAL` and scoped variables.
+2. `ON ERROR`, `REPORT$`, `ERR`/`ERL`.
+3. `SWAP`, `EVAL`, `CALL`, `USE` / `LIBRARY`.
 4. Host platform traits (`Screen`, `Input`, `Storage`, `Clock`, `Rng`).
 5. `no_std` core and serial/framebuffer backend.
 6. Baremetal bring-up.

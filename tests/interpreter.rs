@@ -114,3 +114,64 @@ fn reports_errors_with_line() {
 fn unnumbered_lines_get_numbers() {
     assert_eq!(run("PRINT 1\nPRINT 2\n"), "1\n2\n");
 }
+
+#[test]
+fn block_if_else_endif() {
+    let source = r#"
+10 X=2
+20 IF X=1 THEN
+30 PRINT "one"
+40 ELSE
+50 PRINT "other"
+60 ENDIF
+70 IF X=2 THEN
+80 PRINT "two"
+90 ENDIF
+"#;
+    assert_eq!(run(source), "other\ntwo\n");
+}
+
+#[test]
+fn proc_and_fn_definitions() {
+    let source = r#"
+10 PROCSHOW(42)
+20 PRINT FNADD(40,2)
+30 END
+100 DEF PROCSHOW(X)
+110 PRINT "P=";X
+120 ENDPROC
+200 DEF FNADD(A,B)
+210 =A+B
+220 ENDPROC
+"#;
+    assert_eq!(run(source), "P=42\n42\n");
+}
+
+#[test]
+fn inline_fn_definition() {
+    let source = r#"
+10 DEF FNDOUBLE(X)=X*2
+20 PRINT FNDOUBLE(21)
+"#;
+    assert_eq!(run(source), "42\n");
+}
+
+#[test]
+fn data_read_and_restore() {
+    let source = r#"
+10 DATA "alpha",42
+20 READ A$,N
+30 RESTORE
+40 READ B$
+50 PRINT A$;N;B$
+"#;
+    assert_eq!(run(source), "alpha42alpha\n");
+}
+
+#[test]
+fn names_are_case_insensitive() {
+    assert_eq!(
+        run("10 a=1\n20 PRINT A\n30 s$=\"OK\"\n40 PRINT S$\n"),
+        "1\nOK\n"
+    );
+}

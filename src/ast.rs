@@ -62,6 +62,11 @@ pub enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+    IfBlock {
+        cond: Expr,
+    },
+    Else,
+    EndIf,
     For {
         var: String,
         start: Expr,
@@ -80,5 +85,20 @@ pub enum Stmt {
     Stop,
     Dim(Vec<(String, Vec<Expr>)>),
     Input(Vec<String>),
+    Def {
+        name: String,
+        params: Vec<String>,
+        is_fn: bool,
+        inline: Option<Expr>,
+    },
+    EndDef,
+    ProcCall {
+        name: String,
+        args: Vec<Expr>,
+    },
+    ReturnValue(Expr),
+    Data(Vec<Expr>),
+    Read(Vec<String>),
+    Restore(Option<Expr>),
     Nop,
 }

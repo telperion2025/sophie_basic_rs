@@ -51,6 +51,15 @@ impl Array {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FunctionDef {
+    start: usize,
+    end: usize,
+    params: Vec<String>,
+    is_fn: bool,
+    inline: Option<Expr>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
     Next,
@@ -67,11 +76,15 @@ pub struct Runtime<'a> {
     output: String,
     rng: u64,
     steps: usize,
+    functions: HashMap<String, FunctionDef>,
+    data: Vec<(u32, Value)>,
+    data_pos: usize,
+    return_value: Option<Value>,
 }
 
 impl<'a> Runtime<'a> {
     pub fn new(program: &'a Program, input: Vec<String>) -> Self {
-        Self {
+        let mut runtime = Self {
             program,
             vars: HashMap::new(),
             arrays: HashMap::new(),
@@ -79,7 +92,74 @@ impl<'a> Runtime<'a> {
             output: String::new(),
             rng: 0x5EED_1234_ABCD_0001,
             steps: 0,
+            functions: HashMap::new(),
+            data: Vec::new(),
+            data_pos: 0,
+            return_value: None,
+        };
+        runtime.collect_defs_and_data();
+        runtime
+    }
+
+    fn collect_defs_and_data(&mut self) {
+        for (line_index, line) in self.program.lines.iter().enumerate() {
+            for stmt in &line.statements {
+                match stmt {
+                    Stmt::Def {
+                        name,
+                        params,
+                        is_fn,
+                        inline,
+                    } => {
+                        let end = if inline.is_some() {
+                            line_index
+                        } else {
+                            self.find_def_end(line_index)
+                        };
+                        self.functions.insert(
+                            name.clone(),
+                            FunctionDef {
+                                start: line_index,
+                                end,
+                                params: params.clone(),
+                                is_fn: *is_fn,
+                                inline: inline.clone(),
+                            },
+                        );
+                    }
+                    Stmt::Data(values) => {
+                        for value in values {
+                            let value = match value {
+                                Expr::Number(n) => Value::Num(*n),
+                                Expr::Str(s) => Value::Str(s.clone()),
+                                _ => Value::Num(0.0),
+                            };
+                            self.data.push((line.number, value));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+
+    fn find_def_end(&self, start: usize) -> usize {
+        let mut depth = 0i32;
+        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+            for stmt in &line.statements {
+                match stmt {
+                    Stmt::Def { .. } => depth += 1,
+                    Stmt::EndDef => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return index;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        start
     }
 
     pub fn run(mut self) -> Result<String> {
@@ -194,6 +274,8 @@ impl<'a> Runtime<'a> {
                 end,
                 step,
             } => self.exec_for(var, start, end, step.as_ref(), line_index),
+            Stmt::IfBlock { cond } => self.exec_if_block(cond, line_index),
+            Stmt::Else | Stmt::EndIf => Ok(Flow::Next),
             Stmt::Next(_) => Ok(Flow::Next),
             Stmt::While(cond) => self.exec_while(cond, line_index),
             Stmt::EndWhile => Ok(Flow::Next),
@@ -211,6 +293,50 @@ impl<'a> Runtime<'a> {
                 }
             }
             Stmt::Return => Ok(Flow::Return),
+            Stmt::ReturnValue(expr) => {
+                self.return_value = Some(self.eval(expr)?);
+                Ok(Flow::Return)
+            }
+            Stmt::Def { .. } => {
+                let end = self
+                    .functions
+                    .values()
+                    .find(|def| def.start == line_index)
+                    .map(|def| def.end)
+                    .unwrap_or(line_index);
+                match self.program.line_number(end + 1) {
+                    Some(line) => Ok(Flow::Goto(line)),
+                    None => Ok(Flow::End),
+                }
+            }
+            Stmt::EndDef => Ok(Flow::Next),
+            Stmt::ProcCall { name, args } => self.call_proc(name, args),
+            Stmt::Data(_) => Ok(Flow::Next),
+            Stmt::Read(names) => {
+                for name in names {
+                    let (_, value) = self
+                        .data
+                        .get(self.data_pos)
+                        .cloned()
+                        .ok_or_else(|| BasicError::new("Out of DATA"))?;
+                    self.data_pos += 1;
+                    self.set_var(name, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Restore(target) => {
+                self.data_pos = match target {
+                    Some(expr) => {
+                        let line = self.eval(expr)?.as_num()? as u32;
+                        self.data
+                            .iter()
+                            .position(|(data_line, _)| *data_line >= line)
+                            .unwrap_or(self.data.len())
+                    }
+                    None => 0,
+                };
+                Ok(Flow::Next)
+            }
             Stmt::End | Stmt::Stop => Ok(Flow::End),
             Stmt::Dim(defs) => {
                 for (name, dims) in defs {
@@ -240,6 +366,133 @@ impl<'a> Runtime<'a> {
                     self.set_var(name, value)?;
                 }
                 Ok(Flow::Next)
+            }
+        }
+    }
+
+    fn exec_if_block(&mut self, cond: &Expr, line_index: usize) -> Result<Flow> {
+        let (else_index, end_index) = self.find_if_parts(line_index)?;
+        let branch = if self.eval(cond)?.truthy() {
+            (line_index + 1, else_index.unwrap_or(end_index))
+        } else {
+            match else_index {
+                Some(index) => (index + 1, end_index),
+                None => (end_index, end_index),
+            }
+        };
+        if branch.0 < branch.1 {
+            match self.exec_lines(branch.0, branch.1, false)? {
+                Flow::Next => {}
+                other => return Ok(other),
+            }
+        }
+        match self.program.line_number(end_index + 1) {
+            Some(line) => Ok(Flow::Goto(line)),
+            None => Ok(Flow::End),
+        }
+    }
+
+    fn find_if_parts(&self, start: usize) -> Result<(Option<usize>, usize)> {
+        let mut depth = 0i32;
+        let mut else_index = None;
+        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+            for stmt in &line.statements {
+                match stmt {
+                    Stmt::IfBlock { .. } => depth += 1,
+                    Stmt::Else if depth == 1 => else_index = Some(index),
+                    Stmt::EndIf => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok((else_index, index));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(BasicError::new("Mistake"))
+    }
+
+    fn call_proc(&mut self, name: &str, args: &[Expr]) -> Result<Flow> {
+        let def = self
+            .functions
+            .get(&name.to_ascii_uppercase())
+            .cloned()
+            .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
+        let values = self.eval_args(args)?;
+        let saved = self.bind_params(&def.params, values)?;
+        let result = self.exec_lines(def.start + 1, def.end, true);
+        self.restore_params(saved);
+        match result? {
+            Flow::Return | Flow::Next => Ok(Flow::Next),
+            other => Ok(other),
+        }
+    }
+
+    fn call_fn(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
+        let def = self
+            .functions
+            .get(&name.to_ascii_uppercase())
+            .cloned()
+            .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
+        if !def.is_fn {
+            return Err(BasicError::new("Type mismatch"));
+        }
+        let values = self.eval_args(args)?;
+        let saved = self.bind_params(&def.params, values)?;
+        let result = if let Some(inline) = &def.inline {
+            self.eval(inline)
+        } else {
+            let flow = self.exec_lines(def.start + 1, def.end, true);
+            match flow {
+                Ok(Flow::Return | Flow::Next) => Ok(self
+                    .return_value
+                    .take()
+                    .unwrap_or_else(|| Value::default_for_name(name))),
+                Ok(Flow::Goto(target)) => Err(BasicError::new(format!("GOTO {} from FN", target))),
+                Ok(Flow::End) => Err(BasicError::new("END from FN")),
+                Err(error) => Err(error),
+            }
+        };
+        self.restore_params(saved);
+        result
+    }
+
+    fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval(arg)?);
+        }
+        Ok(values)
+    }
+
+    fn bind_params(
+        &mut self,
+        params: &[String],
+        values: Vec<Value>,
+    ) -> Result<Vec<(String, Option<Value>)>> {
+        if params.len() != values.len() {
+            return Err(BasicError::new("Mistake"));
+        }
+        let mut saved = Vec::with_capacity(params.len());
+        for (param, value) in params.iter().zip(values) {
+            let old = self.vars.get(&param.to_ascii_uppercase()).cloned();
+            saved.push((param.clone(), old));
+            self.set_var(param, value)?;
+        }
+        Ok(saved)
+    }
+
+    fn restore_params(&mut self, saved: Vec<(String, Option<Value>)>) {
+        for (param, old) in saved.into_iter().rev() {
+            let key = param.to_ascii_uppercase();
+            match old {
+                Some(value) => {
+                    self.vars.insert(key, value);
+                }
+                None => {
+                    self.vars.remove(&key);
+                }
             }
         }
     }
@@ -465,6 +718,10 @@ impl<'a> Runtime<'a> {
 
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
         let upper = name.to_ascii_uppercase();
+        let fn_name = upper.strip_prefix("FN").unwrap_or(&upper);
+        if self.functions.get(fn_name).is_some_and(|def| def.is_fn) {
+            return self.call_fn(fn_name, args);
+        }
         if upper == "PI" && args.is_empty() {
             return Ok(Value::Num(std::f64::consts::PI));
         }
