@@ -492,46 +492,7 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         ),
     }
 
-    for line in &program.lines {
-        for stmt in &line.statements {
-            match stmt {
-                Stmt::Assign {
-                    name,
-                    indices,
-                    value,
-                } if indices.is_empty() && !name.ends_with('$') => {
-                    let slot = *c
-                        .slots
-                        .get(&name.to_ascii_uppercase())
-                        .ok_or_else(|| BasicError::new("ARM compiler: variable"))?;
-                    c.emit_expr(value, 0)?;
-                    c.emit_store(0, slot)?;
-                }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    let else_label = c.new_label();
-                    let end_label = c.new_label();
-                    c.branch_if(cond, else_label, false)?;
-                    for nested in then_body {
-                        compile_native_stmt(&mut c, nested)?;
-                    }
-                    if !else_body.is_empty() {
-                        c.emit_branch(end_label);
-                    }
-                    c.place_label(else_label);
-                    for nested in else_body {
-                        compile_native_stmt(&mut c, nested)?;
-                    }
-                    c.place_label(end_label);
-                }
-                Stmt::Nop | Stmt::End | Stmt::Stop => {}
-                _ => return Err(BasicError::new("ARM compiler: statement is not native yet")),
-            }
-        }
-    }
+    compile_native_range(&mut c, program, 0, program.lines.len())?;
     c.patch_labels()?;
     if let Some(name) = last_numeric {
         let slot = *c.slots.get(&name).unwrap();
@@ -635,6 +596,10 @@ fn collect_native_slots(
                 collect_native_slots(nested, slots, last_numeric)?;
             }
         }
+        Stmt::For { var, .. } => {
+            let next = slots.len();
+            slots.entry(var.to_ascii_uppercase()).or_insert(next);
+        }
         _ => {}
     }
     Ok(())
@@ -662,4 +627,188 @@ fn arm32_cond_name(cond: u32) -> &'static str {
         0xD => "le",
         _ => "cond",
     }
+}
+
+fn compile_native_range(
+    c: &mut Compiler,
+    program: &Program,
+    start: usize,
+    end: usize,
+) -> Result<()> {
+    let mut index = start;
+    while index < end && index < program.lines.len() {
+        let line = &program.lines[index];
+        let mut skip_to = None;
+        for stmt in &line.statements {
+            match stmt {
+                Stmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                } => {
+                    let next = find_native_end(program, index, NativeBlock::Next)?;
+                    compile_native_for(c, program, index, next, var, start, end, step)?;
+                    skip_to = Some(next + 1);
+                    break;
+                }
+                Stmt::While(cond) => {
+                    let next = find_native_end(program, index, NativeBlock::EndWhile)?;
+                    let check = c.new_label();
+                    let done = c.new_label();
+                    c.place_label(check);
+                    c.branch_if(cond, done, false)?;
+                    compile_native_range(c, program, index + 1, next)?;
+                    c.emit_branch(check);
+                    c.place_label(done);
+                    skip_to = Some(next + 1);
+                    break;
+                }
+                Stmt::Repeat => {
+                    let next = find_native_end(program, index, NativeBlock::Until)?;
+                    let check = c.new_label();
+                    c.place_label(check);
+                    compile_native_range(c, program, index + 1, next)?;
+                    if let Some(Stmt::Until(cond)) = program.lines[next].statements.first() {
+                        c.branch_if(cond, check, false)?;
+                    } else {
+                        return Err(BasicError::new("ARM compiler: bad UNTIL"));
+                    }
+                    skip_to = Some(next + 1);
+                    break;
+                }
+                Stmt::IfBlock { cond } => {
+                    let (else_index, end_index) = find_native_if(program, index)?;
+                    let else_label = c.new_label();
+                    let end_label = c.new_label();
+                    c.branch_if(cond, else_label, false)?;
+                    compile_native_range(c, program, index + 1, else_index.unwrap_or(end_index))?;
+                    if else_index.is_some() {
+                        c.emit_branch(end_label);
+                    }
+                    c.place_label(else_label);
+                    if let Some(else_index) = else_index {
+                        compile_native_range(c, program, else_index + 1, end_index)?;
+                    }
+                    c.place_label(end_label);
+                    skip_to = Some(end_index + 1);
+                    break;
+                }
+                Stmt::Nop
+                | Stmt::End
+                | Stmt::Stop
+                | Stmt::Next(_)
+                | Stmt::EndWhile
+                | Stmt::Until(_)
+                | Stmt::Else
+                | Stmt::EndIf => {}
+                other => compile_native_stmt(c, other)?,
+            }
+        }
+        index = skip_to.unwrap_or(index + 1);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_native_for(
+    c: &mut Compiler,
+    program: &Program,
+    line_index: usize,
+    next_index: usize,
+    var: &str,
+    start: &Expr,
+    end: &Expr,
+    step: &Option<Expr>,
+) -> Result<()> {
+    let slot = *c
+        .slots
+        .get(&var.to_ascii_uppercase())
+        .ok_or_else(|| BasicError::new("ARM compiler: FOR variable"))?;
+    let step_value = match step {
+        Some(Expr::Number(n)) => *n,
+        Some(_) => return Err(BasicError::new("ARM compiler: FOR STEP must be constant")),
+        None => 1.0,
+    };
+    c.emit_expr(start, 0)?;
+    c.emit_store(0, slot)?;
+    let check = c.new_label();
+    let done = c.new_label();
+    c.place_label(check);
+    let op = if step_value >= 0.0 {
+        BinOp::Gt
+    } else {
+        BinOp::Lt
+    };
+    c.emit_compare_branch(op, &Expr::Var(var.to_string()), end, done, true)?;
+    compile_native_range(c, program, line_index + 1, next_index)?;
+    let increment = Expr::Binary(
+        BinOp::Add,
+        Box::new(Expr::Var(var.to_string())),
+        Box::new(Expr::Number(step_value)),
+    );
+    c.emit_expr(&increment, 0)?;
+    c.emit_store(0, slot)?;
+    c.emit_branch(check);
+    c.place_label(done);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum NativeBlock {
+    Next,
+    EndWhile,
+    Until,
+}
+
+fn find_native_end(program: &Program, start: usize, block: NativeBlock) -> Result<usize> {
+    let mut depth = 0i32;
+    for (index, line) in program.lines.iter().enumerate().skip(start) {
+        for stmt in &line.statements {
+            let (opens, closes) = match block {
+                NativeBlock::Next => (
+                    matches!(stmt, Stmt::For { .. }),
+                    matches!(stmt, Stmt::Next(_)),
+                ),
+                NativeBlock::EndWhile => (
+                    matches!(stmt, Stmt::While(_)),
+                    matches!(stmt, Stmt::EndWhile),
+                ),
+                NativeBlock::Until => {
+                    (matches!(stmt, Stmt::Repeat), matches!(stmt, Stmt::Until(_)))
+                }
+            };
+            if opens {
+                depth += 1;
+            }
+            if closes {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(index);
+                }
+            }
+        }
+    }
+    Err(BasicError::new("ARM compiler: unmatched block"))
+}
+
+fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usize)> {
+    let mut depth = 0i32;
+    let mut else_index = None;
+    for (index, line) in program.lines.iter().enumerate().skip(start) {
+        for stmt in &line.statements {
+            match stmt {
+                Stmt::IfBlock { .. } => depth += 1,
+                Stmt::Else if depth == 1 => else_index = Some(index),
+                Stmt::EndIf => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((else_index, index));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(BasicError::new("ARM compiler: unmatched IF"))
 }

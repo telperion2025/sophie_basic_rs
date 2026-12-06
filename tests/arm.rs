@@ -76,3 +76,31 @@ fn arm32_compiles_inline_if() {
     assert!(asm.contains("cmp r0, r1"));
     assert!(asm.contains("bx lr"));
 }
+
+#[test]
+fn arm64_compiles_for_loop() {
+    let source = "10 X=0\n20 FOR I=1 TO 3\n30 X=X+I\n40 NEXT I\n50 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp x0, x1"));
+    assert!(asm.contains("b."));
+    assert!(asm.contains("ret"));
+}
+
+#[test]
+fn arm64_compiles_block_if() {
+    let source = "10 X=1\n20 IF X=1 THEN\n30 Y=2\n40 ELSE\n50 Y=3\n60 ENDIF\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp x0, x1"));
+    assert!(asm.contains("L"));
+}
+
+#[test]
+fn arm64_compiles_while_and_repeat() {
+    let source =
+        "10 X=0\n20 WHILE X<2\n30 X=X+1\n40 ENDWHILE\n50 REPEAT\n60 X=X-1\n70 UNTIL X=0\n80 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    assert!(code.asm.iter().any(|line| line.starts_with("cmp")));
+    assert!(code.asm.iter().any(|line| line.contains("b.")));
+}
