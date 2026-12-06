@@ -60,7 +60,9 @@ Not yet implemented:
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
-- inline assembler / CPU cabinet integration
+- full native ARM compiler integration and `CALL`
+- CPU cabinet / emulation backends
+- inline assembler
 - SOPHIE libraries
 - REPL
 - `no_std` / baremetal platform layer
@@ -114,10 +116,11 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `CALL` and assembler/CPU integration.
-2. Shared Python/Rust conformance expansion.
-4. `no_std` core and serial/framebuffer backend.
-5. Baremetal bring-up.
+1. Full ARM32/ARM64 native compiler for the BASIC runtime and `CALL`.
+2. Emulation backends for non-ARM CPUs.
+3. Shared Python/Rust conformance expansion.
+5. `no_std` core and serial/framebuffer backend.
+6. Baremetal bring-up.
 
 The Python SOPHIE BASIC repository remains the reference implementation and
 conformance target.

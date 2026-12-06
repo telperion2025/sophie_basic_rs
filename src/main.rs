@@ -1,6 +1,8 @@
 use std::env;
 use std::io::{self, IsTerminal, Read};
 
+use sophie_basic::arm::{compile_numeric, ArmMode};
+use sophie_basic::parser::parse_expression;
 use sophie_basic::{run_file_with_input, run_source, VERSION};
 
 const SMOKE: &str = r#"
@@ -19,6 +21,33 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
+        return;
+    }
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--emit-arm32" || arg == "--emit-arm64")
+    {
+        let mode = if args[index] == "--emit-arm32" {
+            ArmMode::Arm32
+        } else {
+            ArmMode::Arm64
+        };
+        let Some(expression) = args.get(index + 1) else {
+            eprintln!("missing expression");
+            std::process::exit(2);
+        };
+        match parse_expression(expression).and_then(|expr| compile_numeric(&expr, mode)) {
+            Ok(code) => {
+                println!("{}", code.hex());
+                for line in code.asm {
+                    println!("{line}");
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.iter().any(|arg| arg == "--test") {
@@ -72,6 +101,7 @@ fn print_help() {
          \n\
          usage: sophie [--test] FILE.bas\n\
          \n\
+         native ARM codegen: sophie --emit-arm32|--emit-arm64 \"2+3*4\"\n\
          hosted std-first core: line-numbered programs, PRINT/INPUT,\n\
          variables, arrays, expressions, IF, FOR/NEXT, WHILE/ENDWHILE,\n\
          REPEAT/UNTIL, GOTO and GOSUB/RETURN."
