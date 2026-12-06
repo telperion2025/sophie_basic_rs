@@ -36,6 +36,7 @@ Implemented:
 - inline `DEF FNname(x)=expr`
 - function return with `=expr`
 - `DATA` / `READ` / `RESTORE`
+- `LIBRARY "file.bas"` expansion through `run_file` / CLI
 - `ON ERROR GOTO` / `ON ERROR` handlers / `ON ERROR OFF`
 - `ERROR`, `ERR`, `ERL`, `REPORT$`
 - `RETURN` output parameters (`DEF PROCx(..., RETURN y)` and
@@ -51,7 +52,8 @@ Implemented:
 Not yet implemented:
 
 - `ON ERROR LOCAL` scoping details
-- `CALL`, `USE` / `LIBRARY`
+- `CALL`
+- `USE ... AS alias` namespaces
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound, file I/O
 - inline assembler / CPU cabinet integration
@@ -108,7 +110,7 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `CALL`, `USE` / `LIBRARY`.
+1. `CALL` and `USE ... AS alias`.
 2. Shared Python/Rust conformance expansion.
 4. `no_std` core and serial/framebuffer backend.
 5. Baremetal bring-up.

@@ -407,6 +407,9 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(Flow::Next)
             }
+            Stmt::Library(_) => Err(BasicError::new(
+                "LIBRARY requires the file loader (run_file)",
+            )),
             Stmt::Restore(target) => {
                 self.data_pos = match target {
                     Some(expr) => {
@@ -1332,4 +1335,18 @@ pub fn _line_count(program: &Program) -> usize {
 
 pub fn _first_line(program: &Program) -> Option<&Line> {
     program.lines.first()
+}
+
+pub fn run_file(path: &str) -> Result<String> {
+    run_file_with_input(path, Vec::new())
+}
+
+pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
+    let path = std::path::Path::new(path);
+    let source = std::fs::read_to_string(path)
+        .map_err(|error| BasicError::new(format!("Cannot load {:?}: {}", path, error)))?;
+    let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut stack = Vec::new();
+    let expanded = crate::library::expand_library_source(&source, base, &mut stack)?;
+    run_source(&expanded, input)
 }

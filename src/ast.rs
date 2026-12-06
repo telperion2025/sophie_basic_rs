@@ -103,6 +103,7 @@ pub enum Stmt {
     Data(Vec<Expr>),
     Read(Vec<String>),
     Restore(Option<Expr>),
+    Library(String),
     Swap(String, String),
     Local(Vec<String>),
     Private(Vec<String>),

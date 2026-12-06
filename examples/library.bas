@@ -1,0 +1,3 @@
+10 LIBRARY "lib/greet.bas"
+20 PROCGREET("LIBRARY")
+30 END

@@ -1,8 +1,7 @@
 use std::env;
-use std::fs;
 use std::io::{self, IsTerminal, Read};
 
-use sophie_basic::{run_source, VERSION};
+use sophie_basic::{run_file_with_input, run_source, VERSION};
 
 const SMOKE: &str = r#"
 10 REM SOPHIE BASIC Rust smoke test
@@ -47,14 +46,6 @@ fn main() {
         std::process::exit(2);
     };
 
-    let source = match fs::read_to_string(file) {
-        Ok(source) => source,
-        Err(error) => {
-            eprintln!("cannot read {file}: {error}");
-            std::process::exit(1);
-        }
-    };
-
     let input = if io::stdin().is_terminal() {
         Vec::new()
     } else {
@@ -66,7 +57,7 @@ fn main() {
         text.lines().map(str::to_string).collect()
     };
 
-    match run_source(&source, input) {
+    match run_file_with_input(file, input) {
         Ok(output) => print!("{output}"),
         Err(error) => {
             eprintln!("{error}");

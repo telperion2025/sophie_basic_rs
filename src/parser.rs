@@ -171,6 +171,7 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "DATA" => parse_data(&tokens[1..]),
         "READ" => parse_read(&tokens[1..]),
         "RESTORE" => parse_restore(&tokens[1..]),
+        "LIBRARY" => parse_library(&tokens[1..]),
         "PROC" => parse_proc_call(tokens),
         "LET" => parse_assignment(&tokens[1..]),
         "=" => Ok(Stmt::ReturnValue(parse_all_expr(tokens)?)),
@@ -345,6 +346,18 @@ fn parse_read(tokens: &[Token]) -> Result<Stmt> {
         }
     }
     Ok(Stmt::Read(names))
+}
+
+fn parse_library(tokens: &[Token]) -> Result<Stmt> {
+    let Some(token) = tokens.first() else {
+        return Err(BasicError::new("Mistake"));
+    };
+    let path = match token {
+        Token::Str(path) => path.clone(),
+        Token::Ident(path) => path.clone(),
+        _ => return Err(BasicError::new("Mistake")),
+    };
+    Ok(Stmt::Library(path))
 }
 
 fn parse_restore(tokens: &[Token]) -> Result<Stmt> {
