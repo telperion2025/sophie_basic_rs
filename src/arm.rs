@@ -37,6 +37,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         fixups: Vec::new(),
         functions: HashMap::new(),
         return_label: None,
+        temp_base: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -77,6 +78,7 @@ struct Compiler {
     fixups: Vec<Fixup>,
     functions: HashMap<String, usize>,
     return_label: Option<usize>,
+    temp_base: usize,
 }
 
 impl Compiler {
@@ -115,6 +117,23 @@ impl Compiler {
                 return Err(BasicError::new("ARM compiler: NOT is not native yet"));
             }
             Expr::Binary(op, left, right) => {
+                if contains_call(left) || contains_call(right) {
+                    if reg != 0 {
+                        return Err(BasicError::new(
+                            "ARM compiler: call expression requires result register 0",
+                        ));
+                    }
+                    let left_slot = self.temp_base;
+                    let right_slot = self.temp_base + 1;
+                    self.emit_expr(left, 0)?;
+                    self.emit_store(0, left_slot)?;
+                    self.emit_expr(right, 1)?;
+                    self.emit_store(1, right_slot)?;
+                    self.emit_load(0, left_slot)?;
+                    self.emit_load(1, right_slot)?;
+                    self.emit_binop(*op, 0, 1)?;
+                    return Ok(());
+                }
                 self.emit_expr(left, reg)?;
                 self.emit_expr(right, reg + 1)?;
                 match (self.mode, op) {
@@ -170,6 +189,9 @@ impl Compiler {
                     self.emit_expr(arg, index as u32)?;
                 }
                 self.emit_call(label);
+                if reg != 0 {
+                    self.emit_move(reg, 0)?;
+                }
             }
             Expr::Var(name) => {
                 let slot = *self.slots.get(&name.to_ascii_uppercase()).ok_or_else(|| {
@@ -262,6 +284,67 @@ impl Compiler {
                 });
             }
         }
+    }
+
+    fn emit_binop(&mut self, op: BinOp, dst: u32, rhs: u32) -> Result<()> {
+        match (self.mode, op) {
+            (ArmMode::Arm64, BinOp::Add) => {
+                self.emit_word(
+                    0x8B00_0000 | (rhs << 16) | (dst << 5) | dst,
+                    format!("add x{}, x{}, x{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm64, BinOp::Sub) => {
+                self.emit_word(
+                    0xCB00_0000 | (rhs << 16) | (dst << 5) | dst,
+                    format!("sub x{}, x{}, x{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm64, BinOp::Mul) => {
+                self.emit_word(
+                    0x9B00_0000 | (rhs << 16) | (0x1F << 10) | (dst << 5) | dst,
+                    format!("mul x{}, x{}, x{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm32, BinOp::Add) => {
+                self.emit_word(
+                    0xE080_0000 | (dst << 16) | (dst << 12) | rhs,
+                    format!("add r{}, r{}, r{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm32, BinOp::Sub) => {
+                self.emit_word(
+                    0xE040_0000 | (dst << 16) | (dst << 12) | rhs,
+                    format!("sub r{}, r{}, r{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm32, BinOp::Mul) => {
+                self.emit_word(
+                    0xE000_0090 | (dst << 16) | (rhs << 8) | dst,
+                    format!("mul r{}, r{}, r{}", dst, dst, rhs),
+                );
+            }
+            _ => {
+                return Err(BasicError::new(
+                    "ARM compiler: unsupported binary operation in call context",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_move(&mut self, dst: u32, src: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => {
+                let word = 0x9100_0000 | (src << 5) | dst;
+                self.emit_word(word, format!("mov x{}, x{}", dst, src));
+            }
+            ArmMode::Arm32 => {
+                let word = 0xE1A0_0000 | (dst << 12) | src;
+                self.emit_word(word, format!("mov r{}, r{}", dst, src));
+            }
+        }
+        Ok(())
     }
 
     fn emit_call(&mut self, label: usize) {
@@ -538,6 +621,7 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
     if slots.is_empty() {
         return Err(BasicError::new("ARM compiler: no numeric assignments"));
     }
+    let slots_len = slots.len();
     let mut c = Compiler {
         mode,
         bytes: Vec::new(),
@@ -548,8 +632,9 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         fixups: Vec::new(),
         functions: HashMap::new(),
         return_label: None,
+        temp_base: slots_len,
     };
-    let slot_count = c.slots.len() as u32;
+    let slot_count = c.slots.len() as u32 + 8;
     let frame = match mode {
         ArmMode::Arm64 => slot_count * 8,
         ArmMode::Arm32 => slot_count * 4,
@@ -961,21 +1046,30 @@ fn compile_native_function(
             collect_native_slots(stmt, &mut slots, &mut last)?;
         }
     }
+    c.temp_base = slots.len();
     c.slots = slots;
     let frame = match c.mode {
-        ArmMode::Arm64 => c.slots.len() as u32 * 8,
-        ArmMode::Arm32 => c.slots.len() as u32 * 4,
+        ArmMode::Arm64 => (c.slots.len() as u32 + 8) * 8,
+        ArmMode::Arm32 => (c.slots.len() as u32 + 8) * 4,
     };
     c.place_label(label);
     match c.mode {
-        ArmMode::Arm64 => c.emit_word(
-            0xD100_03FF | ((frame & 0xFFF) << 10),
-            format!("sub sp, sp, #{}", frame),
-        ),
-        ArmMode::Arm32 => c.emit_word(
-            0xE24D_D000 | (frame & 0xFFF),
-            format!("sub sp, sp, #{}", frame),
-        ),
+        ArmMode::Arm64 => {
+            c.emit_word(0xA9BF_7BFD, "stp x29, x30, [sp, #-16]!");
+            c.emit_word(0x9100_03FD, "mov x29, sp");
+            c.emit_word(
+                0xD100_03FF | ((frame & 0xFFF) << 10),
+                format!("sub sp, sp, #{}", frame),
+            );
+        }
+        ArmMode::Arm32 => {
+            c.emit_word(0xE92D_4800, "push {r11, lr}");
+            c.emit_word(0xE1A0_B00D, "mov r11, sp");
+            c.emit_word(
+                0xE24D_D000 | (frame & 0xFFF),
+                format!("sub sp, sp, #{}", frame),
+            );
+        }
     }
     for (index, param) in params.iter().enumerate() {
         let slot = *c.slots.get(&param.to_ascii_uppercase()).unwrap();
@@ -992,6 +1086,7 @@ fn compile_native_function(
                 0x9100_03FF | ((frame & 0xFFF) << 10),
                 format!("add sp, sp, #{}", frame),
             );
+            c.emit_word(0xA8C1_7BFD, "ldp x29, x30, [sp], #16");
             c.emit_word(0xD65F_03C0, "ret");
         }
         ArmMode::Arm32 => {
@@ -999,7 +1094,7 @@ fn compile_native_function(
                 0xE28D_D000 | (frame & 0xFFF),
                 format!("add sp, sp, #{}", frame),
             );
-            c.emit_word(0xE12F_FF1E, "bx lr");
+            c.emit_word(0xE8BD_8800, "pop {r11, pc}");
         }
     }
     c.return_label = saved_return;
@@ -1029,4 +1124,13 @@ fn find_native_def_end(program: &Program, start: usize) -> usize {
         }
     }
     program.lines.len()
+}
+
+fn contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(_, _) => true,
+        Expr::Unary(_, inner) => contains_call(inner),
+        Expr::Binary(_, left, right) => contains_call(left) || contains_call(right),
+        _ => false,
+    }
 }

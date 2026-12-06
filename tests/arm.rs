@@ -123,3 +123,23 @@ fn arm32_compiles_native_function_call() {
     assert!(asm.contains("bl L"));
     assert!(asm.contains("add r0, r0, r1"));
 }
+
+#[test]
+fn arm64_nested_native_calls_save_link_register() {
+    let source = "10 X=FNADD(1,2)\n20 END\n100 DEF FNADD(A,B)\n110 =A+FNINC(B)\n200 DEF FNINC(N)\n210 =N+1\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("stp x29, x30, [sp, #-16]!"));
+    assert!(asm.contains("ldp x29, x30, [sp], #16"));
+    assert!(asm.matches("bl L").count() >= 2);
+}
+
+#[test]
+fn arm32_nested_native_calls_save_link_register() {
+    let source = "10 X=FNADD(1,2)\n20 END\n100 DEF FNADD(A,B)\n110 =A+FNINC(B)\n200 DEF FNINC(N)\n210 =N+1\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("push {r11, lr}"));
+    assert!(asm.contains("pop {r11, pc}"));
+    assert!(asm.matches("bl L").count() >= 2);
+}
