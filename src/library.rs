@@ -77,3 +77,199 @@ fn unquote(text: &str) -> String {
         text.to_string()
     }
 }
+
+use crate::ast::{CaseTest, Expr, Stmt};
+use crate::parser::{parse_program, Line, Program};
+
+pub fn merge_use_program(mut program: Program, base: &Path) -> Result<Program> {
+    let mut extra = Vec::new();
+    for line in &mut program.lines {
+        let mut kept = Vec::new();
+        for stmt in std::mem::take(&mut line.statements) {
+            match stmt {
+                Stmt::Use { path, alias } => {
+                    let path = if Path::new(&path).is_absolute() {
+                        PathBuf::from(&path)
+                    } else {
+                        base.join(&path)
+                    };
+                    let text = std::fs::read_to_string(&path).map_err(|error| {
+                        BasicError::new(format!("Cannot load USE {:?}: {}", path, error))
+                    })?;
+                    let library_base = path.parent().unwrap_or_else(|| Path::new("."));
+                    let mut stack = Vec::new();
+                    let expanded = expand_library_source(&text, library_base, &mut stack)?;
+                    let library = parse_program(&expanded)?;
+                    let library =
+                        prefix_program(library, &format!("{}_", alias.to_ascii_uppercase()))?;
+                    let library = merge_use_program(library, library_base)?;
+                    extra.extend(library.lines);
+                }
+                other => kept.push(other),
+            }
+        }
+        line.statements = kept;
+    }
+    program.lines.retain(|line| !line.statements.is_empty());
+    program.lines.extend(extra);
+    program.lines.sort_by_key(|line| line.number);
+    for pair in program.lines.windows(2) {
+        if pair[0].number == pair[1].number {
+            return Err(BasicError::new(format!(
+                "USE line number collision at {}",
+                pair[0].number
+            )));
+        }
+    }
+    Ok(program)
+}
+
+fn prefix_program(mut program: Program, prefix: &str) -> Result<Program> {
+    let names: Vec<String> = program
+        .lines
+        .iter()
+        .flat_map(|line| line.statements.iter())
+        .filter_map(|stmt| match stmt {
+            Stmt::Def { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    for line in &mut program.lines {
+        for stmt in &mut line.statements {
+            rename_stmt(stmt, &names, prefix)?;
+        }
+    }
+    Ok(program)
+}
+
+fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
+    match stmt {
+        Stmt::Def {
+            name,
+            inline,
+            params,
+            ..
+        } => {
+            *name = format!("{}{}", prefix, name);
+            params.iter_mut().for_each(|param| {
+                if names.iter().any(|n| n.eq_ignore_ascii_case(param)) {
+                    *param = format!("{}{}", prefix, param);
+                }
+            });
+            if let Some(expr) = inline {
+                rename_expr(expr, names, prefix)?;
+            }
+        }
+        Stmt::ProcCall { name, args, .. } => {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                *name = format!("{}{}", prefix, name);
+            }
+            for arg in args {
+                rename_expr(arg, names, prefix)?;
+            }
+        }
+        Stmt::Print { items, .. } => {
+            for item in items {
+                rename_expr(&mut item.expr, names, prefix)?;
+            }
+        }
+        Stmt::Assign { indices, value, .. } => {
+            for index in indices {
+                rename_expr(index, names, prefix)?;
+            }
+            rename_expr(value, names, prefix)?;
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            rename_expr(cond, names, prefix)?;
+            for nested in then_body.iter_mut().chain(else_body.iter_mut()) {
+                rename_stmt(nested, names, prefix)?;
+            }
+        }
+        Stmt::IfBlock { cond } => rename_expr(cond, names, prefix)?,
+        Stmt::For {
+            start, end, step, ..
+        } => {
+            rename_expr(start, names, prefix)?;
+            rename_expr(end, names, prefix)?;
+            if let Some(step) = step {
+                rename_expr(step, names, prefix)?;
+            }
+        }
+        Stmt::While(expr) | Stmt::Until(expr) => rename_expr(expr, names, prefix)?,
+        Stmt::Dim(defs) => {
+            for (_, dims) in defs {
+                for dim in dims {
+                    rename_expr(dim, names, prefix)?;
+                }
+            }
+        }
+        Stmt::OnError(handler) => {
+            for nested in handler {
+                rename_stmt(nested, names, prefix)?;
+            }
+        }
+        Stmt::Error { code, message } => {
+            if let Some(code) = code {
+                rename_expr(code, names, prefix)?;
+            }
+            rename_expr(message, names, prefix)?;
+        }
+        Stmt::Case(expr) => rename_expr(expr, names, prefix)?,
+        Stmt::When { tests, body } => {
+            for test in tests {
+                match test {
+                    CaseTest::Value(expr) => rename_expr(expr, names, prefix)?,
+                    CaseTest::Range(a, b) => {
+                        rename_expr(a, names, prefix)?;
+                        rename_expr(b, names, prefix)?;
+                    }
+                    CaseTest::Compare(_, expr) => rename_expr(expr, names, prefix)?,
+                }
+            }
+            for nested in body {
+                rename_stmt(nested, names, prefix)?;
+            }
+        }
+        Stmt::Otherwise { body } => {
+            for nested in body {
+                rename_stmt(nested, names, prefix)?;
+            }
+        }
+        Stmt::ReturnValue(expr) | Stmt::Restore(Some(expr)) => rename_expr(expr, names, prefix)?,
+        Stmt::Data(values) => {
+            for value in values {
+                rename_expr(value, names, prefix)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn rename_expr(expr: &mut Expr, names: &[String], prefix: &str) -> Result<()> {
+    match expr {
+        Expr::Call(name, args) => {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                *name = format!("{}{}", prefix, name);
+            }
+            for arg in args {
+                rename_expr(arg, names, prefix)?;
+            }
+        }
+        Expr::Unary(_, value) => rename_expr(value, names, prefix)?,
+        Expr::Binary(_, left, right) => {
+            rename_expr(left, names, prefix)?;
+            rename_expr(right, names, prefix)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn _lines(program: &Program) -> Vec<&Line> {
+    program.lines.iter().collect()
+}

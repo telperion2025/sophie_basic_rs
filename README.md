@@ -37,6 +37,8 @@ Implemented:
 - function return with `=expr`
 - `DATA` / `READ` / `RESTORE`
 - `LIBRARY "file.bas"` expansion through `run_file` / CLI
+- `USE "file.bas" AS alias` namespaced procedure/function imports
+- dotted calls such as `g.GREET(...)` and `g.DOUBLE(...)`
 - `ON ERROR GOTO` / `ON ERROR` handlers / `ON ERROR OFF`
 - `ERROR`, `ERR`, `ERL`, `REPORT$`
 - `RETURN` output parameters (`DEF PROCx(..., RETURN y)` and
@@ -53,7 +55,7 @@ Not yet implemented:
 
 - `ON ERROR LOCAL` scoping details
 - `CALL`
-- `USE ... AS alias` namespaces
+- full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound, file I/O
 - inline assembler / CPU cabinet integration
@@ -110,7 +112,7 @@ core and platform boundary separable for a future `no_std` target.
 
 ## Roadmap
 
-1. `CALL` and `USE ... AS alias`.
+1. `CALL`.
 2. Shared Python/Rust conformance expansion.
 4. `no_std` core and serial/framebuffer backend.
 5. Baremetal bring-up.

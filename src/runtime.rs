@@ -410,6 +410,7 @@ impl<'a> Runtime<'a> {
             Stmt::Library(_) => Err(BasicError::new(
                 "LIBRARY requires the file loader (run_file)",
             )),
+            Stmt::Use { .. } => Err(BasicError::new("USE requires the file loader (run_file)")),
             Stmt::Restore(target) => {
                 self.data_pos = match target {
                     Some(expr) => {
@@ -638,9 +639,10 @@ impl<'a> Runtime<'a> {
         args: &[Expr],
         ret_args: &[Option<String>],
     ) -> Result<Flow> {
+        let lookup = name.to_ascii_uppercase().replace('.', "_");
         let def = self
             .functions
-            .get(&name.to_ascii_uppercase())
+            .get(&lookup)
             .cloned()
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
         if args.len() != def.params.len() {
@@ -703,9 +705,10 @@ impl<'a> Runtime<'a> {
     }
 
     fn call_fn(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
+        let lookup = name.to_ascii_uppercase().replace('.', "_");
         let def = self
             .functions
-            .get(&name.to_ascii_uppercase())
+            .get(&lookup)
             .cloned()
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
         if !def.is_fn {
@@ -1001,9 +1004,9 @@ impl<'a> Runtime<'a> {
             let expr = parse_expression(&text)?;
             return self.eval(&expr);
         }
-        let fn_name = upper.strip_prefix("FN").unwrap_or(&upper);
-        if self.functions.get(fn_name).is_some_and(|def| def.is_fn) {
-            return self.call_fn(fn_name, args);
+        let fn_name = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
+        if self.functions.get(&fn_name).is_some_and(|def| def.is_fn) {
+            return self.call_fn(&fn_name, args);
         }
         if upper == "PI" && args.is_empty() {
             return Ok(Value::Num(std::f64::consts::PI));
@@ -1348,5 +1351,7 @@ pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
     let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let mut stack = Vec::new();
     let expanded = crate::library::expand_library_source(&source, base, &mut stack)?;
-    run_source(&expanded, input)
+    let program = crate::parser::parse_program(&expanded)?;
+    let program = crate::library::merge_use_program(program, base)?;
+    run_program(&program, input)
 }

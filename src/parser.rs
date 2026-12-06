@@ -172,11 +172,13 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "READ" => parse_read(&tokens[1..]),
         "RESTORE" => parse_restore(&tokens[1..]),
         "LIBRARY" => parse_library(&tokens[1..]),
+        "USE" => parse_use(&tokens[1..]),
         "PROC" => parse_proc_call(tokens),
         "LET" => parse_assignment(&tokens[1..]),
         "=" => Ok(Stmt::ReturnValue(parse_all_expr(tokens)?)),
         "REM" => Ok(Stmt::Nop),
         _ if head.starts_with("PROC") => parse_proc_call(tokens),
+        _ if tokens.get(1).is_some_and(|t| t.is_sym('.')) => parse_member_proc_call(tokens),
         _ => parse_assignment(tokens),
     }
 }
@@ -346,6 +348,63 @@ fn parse_read(tokens: &[Token]) -> Result<Stmt> {
         }
     }
     Ok(Stmt::Read(names))
+}
+
+fn parse_use(tokens: &[Token]) -> Result<Stmt> {
+    let Token::Str(path) = tokens.first().ok_or_else(|| BasicError::new("Mistake"))? else {
+        return Err(BasicError::new("Mistake"));
+    };
+    if !tokens.get(1).is_some_and(|t| t.is_ident("AS")) {
+        return Err(BasicError::new("Mistake"));
+    }
+    let alias = tokens
+        .get(2)
+        .and_then(|t| t.ident())
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    Ok(Stmt::Use {
+        path: path.clone(),
+        alias,
+    })
+}
+
+fn parse_member_proc_call(tokens: &[Token]) -> Result<Stmt> {
+    let alias = tokens
+        .first()
+        .and_then(|t| t.ident())
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    if !tokens.get(1).is_some_and(|t| t.is_sym('.')) {
+        return Err(BasicError::new("Mistake"));
+    }
+    let member = tokens
+        .get(2)
+        .and_then(|t| t.ident())
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let mut parser = Parser::new(&tokens[3..]);
+    let args = if parser.accept_sym('(') {
+        let mut args = Vec::new();
+        if !parser.accept_sym(')') {
+            loop {
+                args.push(parser.parse_expr()?);
+                if parser.accept_sym(',') {
+                    continue;
+                }
+                parser.expect_sym(')')?;
+                break;
+            }
+        }
+        args
+    } else {
+        Vec::new()
+    };
+    let ret_args = vec![None; args.len()];
+    Ok(Stmt::ProcCall {
+        name: format!("{}.{}", alias, member),
+        args,
+        ret_args,
+    })
 }
 
 fn parse_library(tokens: &[Token]) -> Result<Stmt> {
@@ -882,6 +941,13 @@ impl<'a> Parser<'a> {
                         .ok_or_else(|| BasicError::new("Mistake"))?
                         .to_ascii_uppercase();
                     upper = format!("FN{}", next);
+                }
+                if self.accept_sym('.') {
+                    let member = self
+                        .next_ident()
+                        .ok_or_else(|| BasicError::new("Mistake"))?
+                        .to_ascii_uppercase();
+                    upper = format!("{}.{}", upper, member);
                 }
                 if self.accept_sym('(') {
                     let mut args = Vec::new();
