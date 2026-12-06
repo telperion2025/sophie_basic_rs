@@ -57,3 +57,22 @@ fn arm32_compiles_numeric_assignments() {
     assert!(code.asm.iter().any(|line| line.contains("ldr r0, [sp")));
     assert!(code.asm.iter().any(|line| line.contains("bx lr")));
 }
+
+#[test]
+fn arm64_compiles_inline_if() {
+    let source = "10 X=1\n20 IF X=1 THEN Y=2 ELSE Y=3\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp x0, x1"));
+    assert!(asm.contains("L"));
+    assert!(asm.contains("ret"));
+}
+
+#[test]
+fn arm32_compiles_inline_if() {
+    let source = "10 X=1\n20 IF X=1 THEN Y=2 ELSE Y=3\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp r0, r1"));
+    assert!(asm.contains("bx lr"));
+}

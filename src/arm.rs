@@ -32,6 +32,9 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         bytes: Vec::new(),
         asm: Vec::new(),
         slots: HashMap::new(),
+        labels: HashMap::new(),
+        next_label: 0,
+        fixups: Vec::new(),
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -45,11 +48,30 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+enum FixupKind {
+    B,
+    Cbz,
+    Cbnz,
+    Cond(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fixup {
+    at: usize,
+    label: usize,
+    kind: FixupKind,
+    reg: u32,
+}
+
 struct Compiler {
     mode: ArmMode,
     bytes: Vec<u8>,
     asm: Vec<String>,
     slots: HashMap<String, usize>,
+    labels: HashMap<usize, usize>,
+    next_label: usize,
+    fixups: Vec<Fixup>,
 }
 
 impl Compiler {
@@ -139,6 +161,224 @@ impl Compiler {
         Ok(())
     }
 
+    fn new_label(&mut self) -> usize {
+        let label = self.next_label;
+        self.next_label += 1;
+        label
+    }
+
+    fn place_label(&mut self, label: usize) {
+        self.labels.insert(label, self.bytes.len());
+        self.asm.push(format!("L{}:", label));
+    }
+
+    fn emit_branch(&mut self, label: usize) {
+        let at = self.bytes.len();
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0x1400_0000, format!("b L{}", label));
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::B,
+                    reg: 0,
+                });
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xEA00_0000, format!("b L{}", label));
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::B,
+                    reg: 0,
+                });
+            }
+        }
+    }
+
+    fn emit_cbz(&mut self, reg: u32, label: usize, nonzero: bool) {
+        let at = self.bytes.len();
+        match self.mode {
+            ArmMode::Arm64 => {
+                let base = if nonzero { 0xB500_0000 } else { 0xB400_0000 };
+                self.emit_word(
+                    base | reg,
+                    format!(
+                        "{} x{}, L{}",
+                        if nonzero { "cbnz" } else { "cbz" },
+                        reg,
+                        label
+                    ),
+                );
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: if nonzero {
+                        FixupKind::Cbnz
+                    } else {
+                        FixupKind::Cbz
+                    },
+                    reg,
+                });
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE350_0000, format!("cmp r{}, #0", reg));
+                let at = self.bytes.len();
+                let base = if nonzero { 0x1A00_0000 } else { 0x0A00_0000 };
+                self.emit_word(
+                    base,
+                    format!("{} L{}", if nonzero { "bne" } else { "beq" }, label),
+                );
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::B,
+                    reg: 0,
+                });
+            }
+        }
+    }
+
+    fn emit_compare_branch(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        label: usize,
+        branch_if_true: bool,
+    ) -> Result<()> {
+        self.emit_expr(left, 0)?;
+        self.emit_expr(right, 1)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0xEB01_001F, "cmp x0, x1");
+                let (cond, name) = match op {
+                    BinOp::Eq => (0, "eq"),
+                    BinOp::Ne => (1, "ne"),
+                    BinOp::Lt => (0xB, "lt"),
+                    BinOp::Le => (0xD, "le"),
+                    BinOp::Gt => (0xC, "gt"),
+                    BinOp::Ge => (0xA, "ge"),
+                    _ => return Err(BasicError::new("ARM compiler: bad comparison")),
+                };
+                let cond = if branch_if_true { cond } else { cond ^ 1 };
+                let name = if branch_if_true {
+                    name
+                } else {
+                    arm64_cond_name(cond)
+                };
+                let at = self.bytes.len();
+                self.emit_word(0x5400_0000 | cond, format!("b.{} L{}", name, label));
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::Cond(cond),
+                    reg: 0,
+                });
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE150_0001, "cmp r0, r1");
+                let (cond, name) = match op {
+                    BinOp::Eq => (0x0, "eq"),
+                    BinOp::Ne => (0x1, "ne"),
+                    BinOp::Lt => (0xB, "lt"),
+                    BinOp::Le => (0xD, "le"),
+                    BinOp::Gt => (0xC, "gt"),
+                    BinOp::Ge => (0xA, "ge"),
+                    _ => return Err(BasicError::new("ARM compiler: bad comparison")),
+                };
+                let cond = if branch_if_true { cond } else { cond ^ 1 };
+                let name = if branch_if_true {
+                    name
+                } else {
+                    arm32_cond_name(cond)
+                };
+                let at = self.bytes.len();
+                self.emit_word(0x0A00_0000 | (cond << 28), format!("b{} L{}", name, label));
+                self.fixups.push(Fixup {
+                    at,
+                    label,
+                    kind: FixupKind::Cond(cond),
+                    reg: 0,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn branch_if(&mut self, expr: &Expr, label: usize, branch_if_true: bool) -> Result<()> {
+        if let Expr::Binary(op, left, right) = expr {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                return self.emit_compare_branch(*op, left, right, label, branch_if_true);
+            }
+        }
+        self.emit_expr(expr, 0)?;
+        self.emit_cbz(0, label, branch_if_true);
+        Ok(())
+    }
+
+    fn patch_labels(&mut self) -> Result<()> {
+        for fixup in self.fixups.clone() {
+            let target = *self.labels.get(&fixup.label).ok_or_else(|| {
+                BasicError::new(format!("ARM compiler: missing label {}", fixup.label))
+            })?;
+            let at = fixup.at;
+            match fixup.kind {
+                FixupKind::B => {
+                    let delta = target as isize - at as isize;
+                    let imm = delta / 4;
+                    match self.mode {
+                        ArmMode::Arm64 => {
+                            let word = 0x1400_0000 | ((imm as u32) & 0x03FF_FFFF);
+                            self.write_word(at, word)?;
+                        }
+                        ArmMode::Arm32 => {
+                            let d = (target as isize - (at as isize + 8)) / 4;
+                            let word = 0xEA00_0000 | ((d as u32) & 0x00FF_FFFF);
+                            self.write_word(at, word)?;
+                        }
+                    }
+                }
+                FixupKind::Cbz | FixupKind::Cbnz => {
+                    let delta = target as isize - at as isize;
+                    let imm = (delta / 4) as u32 & 0x7FFFF;
+                    let base = if matches!(fixup.kind, FixupKind::Cbnz) {
+                        0xB500_0000
+                    } else {
+                        0xB400_0000
+                    };
+                    self.write_word(at, base | (imm << 5) | fixup.reg)?;
+                }
+                FixupKind::Cond(cond) => {
+                    let delta = target as isize - at as isize;
+                    match self.mode {
+                        ArmMode::Arm64 => {
+                            let base = 0x5400_0000 | ((delta / 4) as u32 & 0x7FFFF) << 5 | cond;
+                            self.write_word(at, base)?;
+                        }
+                        ArmMode::Arm32 => {
+                            let d = (target as isize - (at as isize + 8)) / 4;
+                            let base = 0x0A00_0000 | (cond << 28) | ((d as u32) & 0x00FF_FFFF);
+                            self.write_word(at, base)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_word(&mut self, at: usize, word: u32) -> Result<()> {
+        if at + 4 > self.bytes.len() {
+            return Err(BasicError::new("ARM compiler: bad fixup"));
+        }
+        self.bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        Ok(())
+    }
+
     fn emit_load(&mut self, reg: u32, slot: usize) -> Result<()> {
         let offset = (slot * 8) as u32;
         match self.mode {
@@ -221,26 +461,7 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
     let mut last_numeric = None;
     for line in &program.lines {
         for stmt in &line.statements {
-            if let Stmt::Assign {
-                name,
-                indices,
-                value,
-            } = stmt
-            {
-                if indices.is_empty() && !name.ends_with('$') {
-                    let next = slots.len();
-                    slots.entry(name.to_ascii_uppercase()).or_insert(next);
-                    last_numeric = Some(name.to_ascii_uppercase());
-                    if !matches!(
-                        value,
-                        Expr::Number(_) | Expr::Var(_) | Expr::Unary(_, _) | Expr::Binary(_, _, _)
-                    ) {
-                        return Err(BasicError::new(
-                            "ARM compiler: unsupported assignment expression",
-                        ));
-                    }
-                }
-            }
+            collect_native_slots(stmt, &mut slots, &mut last_numeric)?;
         }
     }
     if slots.is_empty() {
@@ -251,6 +472,9 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         bytes: Vec::new(),
         asm: Vec::new(),
         slots,
+        labels: HashMap::new(),
+        next_label: 0,
+        fixups: Vec::new(),
     };
     let slot_count = c.slots.len() as u32;
     let frame = match mode {
@@ -283,11 +507,32 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
                     c.emit_expr(value, 0)?;
                     c.emit_store(0, slot)?;
                 }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let else_label = c.new_label();
+                    let end_label = c.new_label();
+                    c.branch_if(cond, else_label, false)?;
+                    for nested in then_body {
+                        compile_native_stmt(&mut c, nested)?;
+                    }
+                    if !else_body.is_empty() {
+                        c.emit_branch(end_label);
+                    }
+                    c.place_label(else_label);
+                    for nested in else_body {
+                        compile_native_stmt(&mut c, nested)?;
+                    }
+                    c.place_label(end_label);
+                }
                 Stmt::Nop | Stmt::End | Stmt::Stop => {}
                 _ => return Err(BasicError::new("ARM compiler: statement is not native yet")),
             }
         }
     }
+    c.patch_labels()?;
     if let Some(name) = last_numeric {
         let slot = *c.slots.get(&name).unwrap();
         c.emit_load(0, slot)?;
@@ -315,4 +560,106 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
         bytes: c.bytes,
         asm: c.asm,
     })
+}
+
+fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
+    match stmt {
+        Stmt::Assign {
+            name,
+            indices,
+            value,
+        } if indices.is_empty() && !name.ends_with('$') => {
+            let slot = *c
+                .slots
+                .get(&name.to_ascii_uppercase())
+                .ok_or_else(|| BasicError::new("ARM compiler: variable"))?;
+            c.emit_expr(value, 0)?;
+            c.emit_store(0, slot)?;
+            Ok(())
+        }
+        Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let else_label = c.new_label();
+            let end_label = c.new_label();
+            c.branch_if(cond, else_label, false)?;
+            for nested in then_body {
+                compile_native_stmt(c, nested)?;
+            }
+            if !else_body.is_empty() {
+                c.emit_branch(end_label);
+            }
+            c.place_label(else_label);
+            for nested in else_body {
+                compile_native_stmt(c, nested)?;
+            }
+            c.place_label(end_label);
+            Ok(())
+        }
+        _ => Err(BasicError::new("ARM compiler: statement is not native yet")),
+    }
+}
+
+fn collect_native_slots(
+    stmt: &Stmt,
+    slots: &mut HashMap<String, usize>,
+    last_numeric: &mut Option<String>,
+) -> Result<()> {
+    match stmt {
+        Stmt::Assign {
+            name,
+            indices,
+            value,
+        } if indices.is_empty() && !name.ends_with('$') => {
+            let next = slots.len();
+            slots.entry(name.to_ascii_uppercase()).or_insert(next);
+            *last_numeric = Some(name.to_ascii_uppercase());
+            if !matches!(
+                value,
+                Expr::Number(_) | Expr::Var(_) | Expr::Unary(_, _) | Expr::Binary(_, _, _)
+            ) {
+                return Err(BasicError::new(
+                    "ARM compiler: unsupported assignment expression",
+                ));
+            }
+        }
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for nested in then_body.iter().chain(else_body.iter()) {
+                collect_native_slots(nested, slots, last_numeric)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn arm64_cond_name(cond: u32) -> &'static str {
+    match cond {
+        0 => "eq",
+        1 => "ne",
+        0xA => "ge",
+        0xB => "lt",
+        0xC => "gt",
+        0xD => "le",
+        _ => "cond",
+    }
+}
+
+fn arm32_cond_name(cond: u32) -> &'static str {
+    match cond {
+        0 => "eq",
+        1 => "ne",
+        0xA => "ge",
+        0xB => "lt",
+        0xC => "gt",
+        0xD => "le",
+        _ => "cond",
+    }
 }

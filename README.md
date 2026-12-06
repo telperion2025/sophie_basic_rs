@@ -60,7 +60,7 @@ Not yet implemented:
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
-- full native ARM compiler integration, control flow and `CALL`
+- full native ARM compiler integration, loops, block control flow and `CALL`
 - CPU cabinet / emulation backends
 - inline assembler
 - SOPHIE libraries
