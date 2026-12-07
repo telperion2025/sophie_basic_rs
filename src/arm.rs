@@ -550,17 +550,18 @@ impl Compiler {
 
     fn emit_print(&mut self, items: &[PrintItem], newline: bool) -> Result<()> {
         for item in items {
-            let Expr::Str(text) = &item.expr else {
-                return Err(BasicError::new(
-                    "ARM compiler: native PRINT supports string literals only",
-                ));
-            };
             if item.sep == PrintSep::Comma {
                 return Err(BasicError::new(
                     "ARM compiler: comma PRINT is not native yet",
                 ));
             }
-            self.write_string(text)?;
+            match &item.expr {
+                Expr::Str(text) => self.write_string(text)?,
+                expr => {
+                    self.emit_expr(expr, 0)?;
+                    self.emit_print_int()?;
+                }
+            }
         }
         if newline {
             self.write_string("\n")?;
@@ -586,6 +587,180 @@ impl Compiler {
                 self.emit_imm(7, 4)?;
                 self.emit_word(0xEF00_0000, "svc #0");
             }
+        }
+        Ok(())
+    }
+
+    fn emit_print_int(&mut self) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_print_int_arm64(),
+            ArmMode::Arm32 => self.emit_print_int_arm32(),
+        }
+    }
+
+    fn emit_print_int_arm64(&mut self) -> Result<()> {
+        // input: x0 = value. clobbers x1-x6,x8.
+        // Build decimal string at [sp .. sp+40), write via syscall.
+        let is_neg = self.new_label();
+        let digits = self.new_label();
+        let loop_div = self.new_label();
+        let done = self.new_label();
+        let write_it = self.new_label();
+        let not_zero = self.new_label();
+        let has_digits = self.new_label();
+        let no_minus = self.new_label();
+        // x6=end ptr, x5=cur ptr
+        self.emit_add_imm(6, 31, 40)?; // x6 = sp + 40
+        self.emit_word(0xAA06_03E5, "mov x5, x6"); // mov x5, x6
+        self.emit_imm(4, 0)?; // x4 = sign
+        self.emit_word(0xF100_001F, "cmp x0, #0");
+        self.emit_bcond_label(0xB, is_neg); // lt
+        self.emit_branch(digits);
+        self.place_label(is_neg);
+        self.emit_imm(4, 1)?;
+        self.emit_word(0xCB00_03E0, "neg x0, x0");
+        self.emit_branch(digits);
+        self.place_label(digits);
+        // if x0 == 0
+        self.emit_word(0xF100_001F, "cmp x0, #0");
+        self.emit_bcond_label(1, not_zero); // ne
+                                            // if no digits yet emit '0'
+        self.emit_word(0xEB06_00BF, "cmp x5, x6");
+        self.emit_bcond_label(1, has_digits); // ne => has digits
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_imm(2, b'0' as i64)?;
+        self.emit_word(0x3900_00A2, "strb w2, [x5]");
+        self.emit_branch(has_digits);
+        self.place_label(not_zero);
+        self.place_label(loop_div);
+        self.emit_word(0xF100_001F, "cmp x0, #0");
+        self.emit_bcond_label(0, done); // eq
+        self.emit_imm(3, 10)?;
+        self.emit_word(0x9AC3_0C01, "udiv x1, x0, x3"); // x1 = x0/10
+        self.emit_word(0x9B03_0822, "msub x2, x1, x3, x0"); // rem
+        self.emit_add_imm(2, 2, b'0' as u32)?;
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_word(0x3900_00A2, "strb w2, [x5]");
+        self.emit_word(0xAA01_03E0, "mov x0, x1");
+        self.emit_branch(loop_div);
+        self.place_label(done);
+        self.place_label(has_digits);
+        // minus?
+        self.emit_word(0xF100_009F, "cmp x4, #0");
+        self.emit_bcond_label(0, no_minus); // eq
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_imm(2, b'-' as i64)?;
+        self.emit_word(0x3900_00A2, "strb w2, [x5]");
+        self.place_label(no_minus);
+        self.place_label(write_it);
+        // write(1, x5, x6-x5)
+        self.emit_word(0xCB05_00C2, "sub x2, x6, x5");
+        self.emit_word(0xAA05_03E1, "mov x1, x5");
+        self.emit_imm(0, 1)?;
+        self.emit_imm(8, 64)?;
+        self.emit_word(0xD400_0001, "svc #0");
+        Ok(())
+    }
+
+    fn emit_print_int_arm32(&mut self) -> Result<()> {
+        // input r0=value. clobbers r1-r7.
+        let is_neg = self.new_label();
+        let digits = self.new_label();
+        let loop_div = self.new_label();
+        let done = self.new_label();
+        let not_zero = self.new_label();
+        let has_digits = self.new_label();
+        let no_minus = self.new_label();
+        let write_it = self.new_label();
+        // r6=end ptr = sp+40, r5=cur
+        self.emit_add_imm(6, 13, 40)?; // add r6, sp, #40
+        self.emit_word(0xE1A0_5006, "mov r5, r6");
+        self.emit_imm(4, 0)?; // sign flag
+        self.emit_word(0xE350_0000, "cmp r0, #0");
+        self.emit_bcond_label(0xB, is_neg); // lt
+        self.emit_branch(digits);
+        self.place_label(is_neg);
+        self.emit_imm(4, 1)?;
+        self.emit_word(0xE260_0000, "rsb r0, r0, #0"); // neg
+        self.emit_branch(digits);
+        self.place_label(digits);
+        self.emit_word(0xE350_0000, "cmp r0, #0");
+        self.emit_bcond_label(1, not_zero); // ne
+        self.emit_word(0xE155_0006, "cmp r5, r6");
+        self.emit_bcond_label(1, has_digits); // ne
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_imm(2, b'0' as i64)?;
+        self.emit_word(0xE5C5_2000, "strb r2, [r5]"); // strb r2,[r5]
+        self.emit_branch(has_digits);
+        self.place_label(not_zero);
+        self.place_label(loop_div);
+        self.emit_word(0xE350_0000, "cmp r0, #0");
+        self.emit_bcond_label(0, done); // eq
+        self.emit_imm(3, 10)?;
+        // r1 = r0 / 10 (unsigned ok for positive)
+        self.emit_word(0xE730_F310, "udiv r1, r0, r3");
+        // r2 = r0 - r1*r3 (remainder)
+        self.emit_word(0xE060_2391, "mls r2, r1, r3, r0");
+        self.emit_add_imm(2, 2, b'0' as u32)?;
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_word(0xE5C5_2000, "strb r2, [r5]");
+        self.emit_word(0xE1A0_0001, "mov r0, r1");
+        self.emit_branch(loop_div);
+        self.place_label(done);
+        self.place_label(has_digits);
+        self.emit_word(0xE354_0000, "cmp r4, #0");
+        self.emit_bcond_label(0, no_minus); // eq
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_imm(2, b'-' as i64)?;
+        self.emit_word(0xE5C5_2000, "strb r2, [r5]");
+        self.place_label(no_minus);
+        self.place_label(write_it);
+        // r2 = r6-r5, r1=r5, r0=1, r7=4, svc
+        self.emit_word(0xE046_2005, "sub r2, r6, r5");
+        self.emit_word(0xE1A0_1005, "mov r1, r5");
+        self.emit_imm(0, 1)?;
+        self.emit_imm(7, 4)?;
+        self.emit_word(0xEF00_0000, "svc #0");
+        Ok(())
+    }
+
+    fn emit_bcond_label(&mut self, cond: u32, label: usize) {
+        let at = self.bytes.len();
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(
+                    0x5400_0000 | cond,
+                    format!("b.{} L{}", arm64_cond_name(cond), label),
+                );
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(
+                    0x0A00_0000 | (cond << 28),
+                    format!("b{} L{}", arm32_cond_name(cond), label),
+                );
+            }
+        }
+        self.fixups.push(Fixup {
+            at,
+            label,
+            kind: FixupKind::Cond(cond),
+            reg: 0,
+        });
+    }
+
+    fn emit_sub_imm(&mut self, dst: u32, src: u32, imm: u32) -> Result<()> {
+        if imm > 0xFFF {
+            return Err(BasicError::new("ARM compiler: immediate too large"));
+        }
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xD100_0000 | (imm << 10) | (src << 5) | dst,
+                format!("sub x{}, x{}, #{}", dst, src, imm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE240_0000 | (src << 16) | (dst << 12) | (imm & 0xFFF),
+                format!("sub r{}, r{}, #{}", dst, src, imm),
+            ),
         }
         Ok(())
     }

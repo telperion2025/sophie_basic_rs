@@ -244,3 +244,23 @@ fn arm32_elf_has_header_and_data() {
     assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 40); // ARM
     assert!(bytes.ends_with(b"HELLO\n"));
 }
+
+#[test]
+fn arm64_compiles_native_numeric_print() {
+    let code =
+        sophie_basic::arm::compile_program("10 PRINT 42\n20 PRINT -7\n30 END\n", ArmMode::Arm64)
+            .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("udiv x1, x0, x3"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_compiles_native_numeric_print() {
+    let code =
+        sophie_basic::arm::compile_program("10 PRINT 42\n20 PRINT -7\n30 END\n", ArmMode::Arm32)
+            .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("udiv r1, r0, r3"));
+    assert!(asm.contains("svc #0"));
+}
