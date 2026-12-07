@@ -49,6 +49,16 @@ cat > "$TMP/sproc.bas" <<'BAS'
 50 END
 BAS
 
+cat > "$TMP/sret.bas" <<'BAS'
+10 DEF PROC SET(RETURN S$)
+20 S$="OK"
+30 ENDPROC
+40 A$=""
+50 PROC SET(RETURN A$)
+60 PRINT A$
+70 END
+BAS
+
 run_one() {
   local arch="$1" flag="$2" qemu="$3"
   "$BIN" "$flag" "$TMP/hello.bas" "$TMP/hello.$arch"
@@ -99,6 +109,14 @@ run_one() {
   if [ "$out6" != $'HI\n' ]; then
     echo "FAIL $arch string-proc"
     printf 'got: [%s]\n' "$out6"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/sret.bas" "$TMP/sret.$arch"
+  chmod +x "$TMP/sret.$arch"
+  out7="$("$qemu" "$TMP/sret.$arch")"
+  if [ "$out7" != $'OK\n' ]; then
+    echo "FAIL $arch string-return"
+    printf 'got: [%s]\n' "$out7"
     exit 1
   fi
   echo "ok $arch"

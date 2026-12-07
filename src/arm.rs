@@ -1831,14 +1831,25 @@ fn compile_native_range(
                         for a in args {
                             extra += if c.is_string_expr(a) { 2 } else { 1 };
                         }
-                        for ret in ret_args {
+                        for (i, ret) in ret_args.iter().enumerate() {
                             if ret.is_some() {
                                 let caller = ret.as_ref().unwrap();
-                                let slot = *c.slots.get(&caller.to_ascii_uppercase()).ok_or_else(
-                                    || BasicError::new("ARM compiler: RETURN target var"),
-                                )?;
-                                c.emit_slot_addr(extra, slot)?;
+                                // RETURN target can be string or numeric
+                                if caller.ends_with('$') {
+                                    let slot =
+                                        *c.str_slots.get(&caller.to_ascii_uppercase()).ok_or_else(
+                                            || BasicError::new("ARM compiler: RETURN target var"),
+                                        )?;
+                                    c.emit_slot_addr(extra, slot)?;
+                                } else {
+                                    let slot =
+                                        *c.slots.get(&caller.to_ascii_uppercase()).ok_or_else(
+                                            || BasicError::new("ARM compiler: RETURN target var"),
+                                        )?;
+                                    c.emit_slot_addr(extra, slot)?;
+                                }
                                 extra += 1;
+                                let _ = i;
                             }
                         }
                         c.emit_call(label);
@@ -2064,21 +2075,21 @@ fn compile_native_function(
     }
     // For RETURN params: caller passes addresses in regs after normal args.
     // Save those addresses into temp slots so we can write back on return.
-    let mut ret_ptr_slots: Vec<(usize, usize)> = Vec::new(); // (param_slot, ptr_temp_slot)
+    let mut ret_ptr_slots: Vec<(usize, usize, bool)> = Vec::new(); // (param_slot, ptr_temp_slot, is_string)
     let mut extra_reg = reg;
     for param in params {
         let key = param.to_ascii_uppercase();
         if ret_params.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
-            if key.ends_with('$') {
-                return Err(BasicError::new(
-                    "ARM compiler: string RETURN params not native yet",
-                ));
-            }
             let ptr_slot = c.temp_base + c.temp_cursor;
             c.temp_cursor += 1;
             c.emit_store(extra_reg, ptr_slot)?;
-            let param_slot = *c.slots.get(&key).unwrap();
-            ret_ptr_slots.push((param_slot, ptr_slot));
+            let is_str = key.ends_with('$');
+            let param_slot = if is_str {
+                *c.str_slots.get(&key).unwrap()
+            } else {
+                *c.slots.get(&key).unwrap()
+            };
+            ret_ptr_slots.push((param_slot, ptr_slot, is_str));
             extra_reg += 1;
         }
     }
@@ -2088,10 +2099,19 @@ fn compile_native_function(
     c.emit_imm(0, 0)?;
     c.place_label(return_label);
     // write back RETURN params
-    for (param_slot, ptr_slot) in ret_ptr_slots {
-        c.emit_load(0, param_slot)?;
-        c.emit_load(1, ptr_slot)?;
-        c.emit_store_base(0, 1)?;
+    for (param_slot, ptr_slot, is_str) in ret_ptr_slots {
+        c.emit_load(1, ptr_slot)?; // destination caller slot address
+        if is_str {
+            c.emit_load(0, param_slot)?; // ptr
+            c.emit_store_base(0, 1)?;
+            c.emit_load(0, param_slot + 1)?; // len
+            let off = if c.mode == ArmMode::Arm64 { 8 } else { 4 };
+            c.emit_add_imm(1, 1, off)?;
+            c.emit_store_base(0, 1)?;
+        } else {
+            c.emit_load(0, param_slot)?;
+            c.emit_store_base(0, 1)?;
+        }
     }
     match c.mode {
         ArmMode::Arm64 => {

@@ -394,3 +394,21 @@ fn arm32_compiles_native_string_param_proc() {
     assert!(asm.contains("bl L"));
     assert!(asm.contains("svc #0"));
 }
+
+#[test]
+fn arm64_compiles_native_string_return_param() {
+    let source = "10 DEF PROC SET(RETURN S$)\n20 S$=\"OK\"\n30 ENDPROC\n40 A$=\"\"\n50 PROC SET(RETURN A$)\n60 PRINT A$\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str x0, [x1]"));
+    assert!(asm.contains("bl L"));
+}
+
+#[test]
+fn arm32_compiles_native_string_return_param() {
+    let source = "10 DEF PROC SET(RETURN S$)\n20 S$=\"OK\"\n30 ENDPROC\n40 A$=\"\"\n50 PROC SET(RETURN A$)\n60 PRINT A$\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str r0, [r1]"));
+    assert!(asm.contains("bl L"));
+}
