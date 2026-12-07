@@ -219,6 +219,41 @@ impl Compiler {
                         }
                     }
                 }
+                if upper == "ASC" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: ASC takes 1 arg"));
+                    }
+                    match &args[0] {
+                        Expr::Str(s) => {
+                            let b = s.as_bytes().first().copied().unwrap_or(0) as i64;
+                            self.emit_imm(reg, b)?;
+                            return Ok(());
+                        }
+                        Expr::Var(v) if v.ends_with('$') => {
+                            let slot = *self
+                                .str_slots
+                                .get(&v.to_ascii_uppercase())
+                                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+                            self.emit_load(3, slot)?; // ptr
+                            match self.mode {
+                                ArmMode::Arm64 => self.emit_word(
+                                    0x3940_0060 | (3 << 5) | reg,
+                                    format!("ldrb w{}, [x3]", reg),
+                                ),
+                                ArmMode::Arm32 => self.emit_word(
+                                    0xE5D3_0000 | (reg << 12),
+                                    format!("ldrb r{}, [r3]", reg),
+                                ),
+                            }
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(BasicError::new(
+                                "ARM compiler: ASC supports string var/literal",
+                            ))
+                        }
+                    }
+                }
                 if self.arrays.contains_key(&upper) {
                     return self.emit_array_load(name, args, reg);
                 }
@@ -622,6 +657,10 @@ impl Compiler {
             match &item.expr {
                 Expr::Str(text) => self.write_string(text)?,
                 Expr::Var(name) if name.ends_with('$') => self.write_string_var(name)?,
+                Expr::Call(name, args) if name.eq_ignore_ascii_case("CHR$") && args.len() == 1 => {
+                    self.emit_expr(&args[0], 0)?;
+                    self.emit_print_chr()?;
+                }
                 expr => {
                     self.emit_expr(expr, 0)?;
                     self.emit_print_int()?;
@@ -811,6 +850,30 @@ impl Compiler {
             kind: FixupKind::Cond(cond),
             reg: 0,
         });
+    }
+
+    fn emit_print_chr(&mut self) -> Result<()> {
+        // input: r0/x0 = char code. write 1 byte from stack.
+        match self.mode {
+            ArmMode::Arm64 => {
+                // store byte at [sp]
+                self.emit_word(0x3900_03E0, "strb w0, [sp]");
+                self.emit_imm(0, 1)?; // fd
+                self.emit_word(0x9100_03E1, "mov x1, sp"); // buf
+                self.emit_imm(2, 1)?; // len
+                self.emit_imm(8, 64)?; // write
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE5CD_0000, "strb r0, [sp]");
+                self.emit_imm(0, 1)?;
+                self.emit_word(0xE1A0_100D, "mov r1, sp");
+                self.emit_imm(2, 1)?;
+                self.emit_imm(7, 4)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        Ok(())
     }
 
     fn emit_sub_imm(&mut self, dst: u32, src: u32, imm: u32) -> Result<()> {

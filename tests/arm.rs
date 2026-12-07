@@ -352,3 +352,27 @@ fn arm32_compiles_native_string_compare() {
     assert!(asm.contains("cmp r6, r7"));
     assert!(asm.contains("svc #0"));
 }
+
+#[test]
+fn arm64_compiles_native_chr_and_asc() {
+    let code = sophie_basic::arm::compile_program(
+        "10 PRINT CHR$(65)\n20 PRINT ASC(\"A\")\n30 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb w0, [sp]"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_compiles_native_chr_and_asc() {
+    let code = sophie_basic::arm::compile_program(
+        "10 PRINT CHR$(65)\n20 PRINT ASC(\"A\")\n30 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb r0, [sp]"));
+    assert!(asm.contains("svc #0"));
+}

@@ -35,6 +35,12 @@ cat > "$TMP/cmp.bas" <<'BAS'
 30 END
 BAS
 
+cat > "$TMP/chr.bas" <<'BAS'
+10 PRINT CHR$(65)
+20 PRINT ASC("B")
+30 END
+BAS
+
 run_one() {
   local arch="$1" flag="$2" qemu="$3"
   "$BIN" "$flag" "$TMP/hello.bas" "$TMP/hello.$arch"
@@ -69,6 +75,14 @@ run_one() {
   if [ "$out4" != $'OK\n' ]; then
     echo "FAIL $arch strcmp"
     printf 'got: [%s]\n' "$out4"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/chr.bas" "$TMP/chr.$arch"
+  chmod +x "$TMP/chr.$arch"
+  out5="$("$qemu" "$TMP/chr.$arch")"
+  if [ "$out5" != $'A\n66\n' ]; then
+    echo "FAIL $arch chr/asc"
+    printf 'got: [%s]\n' "$out5"
     exit 1
   fi
   echo "ok $arch"
