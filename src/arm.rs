@@ -1721,7 +1721,9 @@ fn compile_native_function(
     for param in params {
         let key = param.to_ascii_uppercase();
         if key.ends_with('$') {
-            return Err(BasicError::new("ARM compiler: string parameters not native yet"));
+            return Err(BasicError::new(
+                "ARM compiler: string parameters not native yet",
+            ));
         } else {
             slots.insert(key, next_slot);
             next_slot += 1;
