@@ -292,3 +292,21 @@ fn arm32_compiles_native_string_variable_print() {
     assert!(asm.contains("svc #0"));
     assert!(code.bytes.ends_with(b"HELLO\n"));
 }
+
+#[test]
+fn arm64_compiles_proc_return_param() {
+    let source = "10 DEF PROC ADD1(RETURN X)\n20 X=X+1\n30 ENDPROC\n40 A=41\n50 PROC ADD1(RETURN A)\n60 PRINT A\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str x0, [x1]")); // writeback
+    assert!(asm.contains("bl L"));
+}
+
+#[test]
+fn arm32_compiles_proc_return_param() {
+    let source = "10 DEF PROC ADD1(RETURN X)\n20 X=X+1\n30 ENDPROC\n40 A=41\n50 PROC ADD1(RETURN A)\n60 PRINT A\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str r0, [r1]"));
+    assert!(asm.contains("bl L"));
+}

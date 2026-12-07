@@ -13,6 +13,16 @@ cat > "$TMP/hello.bas" <<'BAS'
 30 END
 BAS
 
+cat > "$TMP/ret.bas" <<'BAS'
+10 DEF PROC ADD1(RETURN X)
+20 X=X+1
+30 ENDPROC
+40 A=41
+50 PROC ADD1(RETURN A)
+60 PRINT A
+70 END
+BAS
+
 run_one() {
   local arch="$1" flag="$2" qemu="$3"
   "$BIN" "$flag" "$TMP/hello.bas" "$TMP/hello.$arch"
@@ -23,6 +33,14 @@ run_one() {
     echo "FAIL $arch"
     printf 'expected: [%s]\n' "$expected"
     printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/ret.bas" "$TMP/ret.$arch"
+  chmod +x "$TMP/ret.$arch"
+  out2="$("$qemu" "$TMP/ret.$arch")"
+  if [ "$out2" != $'42\n' ]; then
+    echo "FAIL $arch return-param"
+    printf 'got: [%s]\n' "$out2"
     exit 1
   fi
   echo "ok $arch"

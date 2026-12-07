@@ -483,6 +483,11 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_slot_addr(&mut self, dst: u32, slot: usize) -> Result<()> {
+        let offset = (slot * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
+        self.emit_add_imm(dst, 31, offset)
+    }
+
     fn emit_move(&mut self, dst: u32, src: u32) -> Result<()> {
         match self.mode {
             ArmMode::Arm64 => {
@@ -1233,7 +1238,20 @@ fn compile_native_program_inner(
                 } else {
                     c.procedures.insert(name.to_ascii_uppercase(), label);
                 }
-                definitions.push((*is_fn, name.clone(), label, index, end, params.clone()));
+                let ret_params = if let Stmt::Def { ret_params, .. } = stmt {
+                    ret_params.clone()
+                } else {
+                    Vec::new()
+                };
+                definitions.push((
+                    *is_fn,
+                    name.clone(),
+                    label,
+                    index,
+                    end,
+                    params.clone(),
+                    ret_params,
+                ));
             }
         }
     }
@@ -1273,8 +1291,8 @@ fn compile_native_program_inner(
             }
         }
     }
-    for (_is_fn, _name, label, start, end, params) in definitions {
-        compile_native_function(&mut c, program, label, start, end, &params)?;
+    for (_is_fn, _name, label, start, end, params, ret_params) in definitions {
+        compile_native_function(&mut c, program, label, start, end, &params, &ret_params)?;
     }
     c.patch_labels()?;
     c.patch_data()?;
@@ -1565,15 +1583,57 @@ fn compile_native_range(
                         return Err(BasicError::new("ARM compiler: return outside function"));
                     }
                 }
-                Stmt::ProcCall { name, args, .. } => {
+                Stmt::ProcCall {
+                    name,
+                    args,
+                    ret_args,
+                } => {
                     let key = name.to_ascii_uppercase().replace('.', "_");
                     let Some(label) = c.procedures.get(&key).copied() else {
                         return Err(BasicError::new(format!(
                             "ARM compiler: unsupported PROC {name}"
                         )));
                     };
-                    c.emit_call_args(args)?;
-                    c.emit_call(label);
+                    let has_ret = ret_args.iter().any(|v| v.is_some());
+                    if has_ret {
+                        // For RETURN params: pass addresses of caller slots after normal args.
+                        // Evaluate normal args first.
+                        if args.iter().any(contains_call) {
+                            let base = c.temp_cursor;
+                            for arg in args {
+                                c.emit_expr(arg, 0)?;
+                                let slot = c.temp_base + c.temp_cursor;
+                                c.temp_cursor += 1;
+                                c.emit_store(0, slot)?;
+                            }
+                            for index in 0..args.len() {
+                                c.emit_load(index as u32, c.temp_base + base + index)?;
+                            }
+                            c.temp_cursor = base;
+                        } else {
+                            for (index, arg) in args.iter().enumerate() {
+                                c.emit_expr(arg, index as u32)?;
+                            }
+                        }
+                        let mut extra = args.len() as u32;
+                        for ret in ret_args {
+                            if ret.is_some() {
+                                // pass address of the arg slot corresponding to this param
+                                // The arg was evaluated into reg i; but we need callee to write to caller var.
+                                // Instead: pass pointer to caller variable in extra reg.
+                                let caller = ret.as_ref().unwrap();
+                                let slot = *c.slots.get(&caller.to_ascii_uppercase()).ok_or_else(
+                                    || BasicError::new("ARM compiler: RETURN target var"),
+                                )?;
+                                c.emit_slot_addr(extra, slot)?;
+                                extra += 1;
+                            }
+                        }
+                        c.emit_call(label);
+                    } else {
+                        c.emit_call_args(args)?;
+                        c.emit_call(label);
+                    }
                 }
                 Stmt::Return => {
                     if let Some(label) = c.return_label {
@@ -1710,6 +1770,7 @@ fn compile_native_function(
     start: usize,
     end: usize,
     params: &[String],
+    ret_params: &[String],
 ) -> Result<()> {
     let saved_slots = std::mem::take(&mut c.slots);
     let saved_str_slots = std::mem::take(&mut c.str_slots);
@@ -1780,11 +1841,32 @@ fn compile_native_function(
         let slot = *c.slots.get(&param.to_ascii_uppercase()).unwrap();
         c.emit_store(index as u32, slot)?;
     }
+    // For RETURN params: caller passes addresses in regs after normal args.
+    // Save those addresses into temp slots so we can write back on return.
+    let mut ret_ptr_slots: Vec<(usize, usize)> = Vec::new(); // (param_slot, ptr_temp_slot)
+    let mut extra_reg = params.len() as u32;
+    for param in params {
+        let key = param.to_ascii_uppercase();
+        if ret_params.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
+            let ptr_slot = c.temp_base + c.temp_cursor;
+            c.temp_cursor += 1;
+            c.emit_store(extra_reg, ptr_slot)?;
+            let param_slot = *c.slots.get(&key).unwrap();
+            ret_ptr_slots.push((param_slot, ptr_slot));
+            extra_reg += 1;
+        }
+    }
     let return_label = c.new_label();
     c.return_label = Some(return_label);
     compile_native_range(c, program, start + 1, end)?;
     c.emit_imm(0, 0)?;
     c.place_label(return_label);
+    // write back RETURN params
+    for (param_slot, ptr_slot) in ret_ptr_slots {
+        c.emit_load(0, param_slot)?;
+        c.emit_load(1, ptr_slot)?;
+        c.emit_store_base(0, 1)?;
+    }
     match c.mode {
         ArmMode::Arm64 => {
             c.emit_word(
