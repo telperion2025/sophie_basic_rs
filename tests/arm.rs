@@ -334,3 +334,21 @@ fn arm32_compiles_native_len() {
     assert!(asm.contains("ldr r0, [sp"));
     assert!(asm.contains("udiv r1, r0, r3"));
 }
+
+#[test]
+fn arm64_compiles_native_string_compare() {
+    let source = "10 A$=\"YES\"\n20 IF A$=\"YES\" THEN PRINT \"OK\"\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp w6, w7"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_compiles_native_string_compare() {
+    let source = "10 A$=\"YES\"\n20 IF A$=\"YES\" THEN PRINT \"OK\"\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp r6, r7"));
+    assert!(asm.contains("svc #0"));
+}

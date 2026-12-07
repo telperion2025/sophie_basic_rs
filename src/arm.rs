@@ -854,6 +854,116 @@ impl Compiler {
         }
     }
 
+    fn is_string_expr(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Str(_)) || matches!(expr, Expr::Var(n) if n.ends_with('$'))
+    }
+
+    fn emit_string_value(&mut self, expr: &Expr) -> Result<()> {
+        // result: ptr in reg1 (arm64 x1 / arm32 r1), len in reg2
+        match expr {
+            Expr::Str(text) => {
+                let offset = self.data.len();
+                self.data.extend_from_slice(text.as_bytes());
+                self.emit_adr(1, offset);
+                self.emit_imm(2, text.len() as i64)?;
+                Ok(())
+            }
+            Expr::Var(name) if name.ends_with('$') => {
+                let slot = *self
+                    .str_slots
+                    .get(&name.to_ascii_uppercase())
+                    .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+                self.emit_load(1, slot)?;
+                self.emit_load(2, slot + 1)?;
+                Ok(())
+            }
+            _ => Err(BasicError::new(
+                "ARM compiler: unsupported string expression",
+            )),
+        }
+    }
+
+    fn emit_string_compare_branch(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        label: usize,
+        branch_if_true: bool,
+    ) -> Result<()> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return Err(BasicError::new("ARM compiler: only string = <> supported"));
+        }
+        // load left to x1/x2, save to x4/x5; load right to x1/x2 => compare (x4,x5) vs (x1,x2)
+        self.emit_string_value(left)?;
+        // move left ptr/len to r4/r5
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0xAA01_03E4, "mov x4, x1");
+                self.emit_word(0xAA02_03E5, "mov x5, x2");
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE1A0_4001, "mov r4, r1");
+                self.emit_word(0xE1A0_5002, "mov r5, r2");
+            }
+        }
+        self.emit_string_value(right)?; // right in 1,2
+        let len_ne = self.new_label();
+        let loop_lbl = self.new_label();
+        let eq_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        // if lengths differ -> not equal
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xEB02_00BF, "cmp x5, x2"),
+            ArmMode::Arm32 => self.emit_word(0xE155_0002, "cmp r5, r2"),
+        }
+        self.emit_bcond_label(1, len_ne); // ne
+                                          // compare bytes
+        self.place_label(loop_lbl);
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0xF100_00BF, "cmp x5, #0"); // cmp x5,#0
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE355_0000, "cmp r5, #0");
+            }
+        }
+        self.emit_bcond_label(0, eq_lbl); // eq -> all matched
+                                          // load bytes
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0x3840_1486, "ldrb w6, [x4], #1");
+                self.emit_word(0x3840_1427, "ldrb w7, [x1], #1");
+                self.emit_word(0x6B07_00DF, "cmp w6, w7");
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE4D4_6001, "ldrb r6, [r4], #1");
+                self.emit_word(0xE4D1_7001, "ldrb r7, [r1], #1");
+                self.emit_word(0xE156_0007, "cmp r6, r7");
+            }
+        }
+        self.emit_bcond_label(1, len_ne); // ne
+                                          // dec len and loop
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_branch(loop_lbl);
+        self.place_label(eq_lbl);
+        // equal: if op==Eq and branch_if_true -> branch label; if op==Ne and !branch_if_true -> branch label
+        let want_eq = (matches!(op, BinOp::Eq) && branch_if_true)
+            || (matches!(op, BinOp::Ne) && !branch_if_true);
+        if want_eq {
+            self.emit_branch(label);
+        }
+        self.emit_branch(done_lbl);
+        self.place_label(len_ne);
+        let want_ne = (matches!(op, BinOp::Ne) && branch_if_true)
+            || (matches!(op, BinOp::Eq) && !branch_if_true);
+        if want_ne {
+            self.emit_branch(label);
+        }
+        self.place_label(done_lbl);
+        Ok(())
+    }
+
     fn emit_compare_branch(
         &mut self,
         op: BinOp,
@@ -862,6 +972,9 @@ impl Compiler {
         label: usize,
         branch_if_true: bool,
     ) -> Result<()> {
+        if self.is_string_expr(left) || self.is_string_expr(right) {
+            return self.emit_string_compare_branch(op, left, right, label, branch_if_true);
+        }
         self.emit_expr(left, 0)?;
         self.emit_expr(right, 1)?;
         match self.mode {

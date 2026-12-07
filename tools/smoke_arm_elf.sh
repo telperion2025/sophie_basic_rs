@@ -29,6 +29,12 @@ cat > "$TMP/len.bas" <<'BAS'
 30 END
 BAS
 
+cat > "$TMP/cmp.bas" <<'BAS'
+10 A$="YES"
+20 IF A$="YES" THEN PRINT "OK"
+30 END
+BAS
+
 run_one() {
   local arch="$1" flag="$2" qemu="$3"
   "$BIN" "$flag" "$TMP/hello.bas" "$TMP/hello.$arch"
@@ -55,6 +61,14 @@ run_one() {
   if [ "$out3" != $'5\n' ]; then
     echo "FAIL $arch len"
     printf 'got: [%s]\n' "$out3"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/cmp.bas" "$TMP/cmp.$arch"
+  chmod +x "$TMP/cmp.$arch"
+  out4="$("$qemu" "$TMP/cmp.$arch")"
+  if [ "$out4" != $'OK\n' ]; then
+    echo "FAIL $arch strcmp"
+    printf 'got: [%s]\n' "$out4"
     exit 1
   fi
   echo "ok $arch"
