@@ -28,9 +28,12 @@ fn main() {
             || arg == "--emit-arm64"
             || arg == "--compile-arm32"
             || arg == "--compile-arm64"
+            || arg == "--elf-arm32"
+            || arg == "--elf-arm64"
     }) {
-        let compile_program_mode = args[index].starts_with("--compile");
-        let mode = if args[index].ends_with("32") {
+        let elf_mode = args[index].starts_with("--elf");
+        let compile_program_mode = args[index].starts_with("--compile") || elf_mode;
+        let mode = if args[index].contains("32") {
             ArmMode::Arm32
         } else {
             ArmMode::Arm64
@@ -47,6 +50,25 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            if elf_mode {
+                let Some(out) = args.get(index + 2) else {
+                    eprintln!("missing output file");
+                    std::process::exit(2);
+                };
+                match sophie_basic::arm::compile_program_elf(&source, mode) {
+                    Ok(bytes) => {
+                        if let Err(error) = std::fs::write(out, bytes) {
+                            eprintln!("cannot write {out}: {error}");
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             match sophie_basic::arm::compile_program(&source, mode) {
                 Ok(code) => {
                     println!("{}", code.hex());
@@ -136,6 +158,8 @@ fn print_help() {
          usage: sophie [--test] FILE.bas\n\
          \n\
          native ARM codegen: sophie --emit-arm32|--emit-arm64 \"2+3*4\"\n\
+         native ARM program: sophie --compile-arm32|--compile-arm64 FILE.bas\n\
+         native ARM ELF: sophie --elf-arm32|--elf-arm64 FILE.bas OUT\n\
          hosted std-first core: line-numbered programs, PRINT/INPUT,\n\
          variables, arrays, expressions, IF, FOR/NEXT, WHILE/ENDWHILE,\n\
          REPEAT/UNTIL, GOTO and GOSUB/RETURN."

@@ -222,3 +222,25 @@ fn arm32_compiles_native_string_print() {
     assert!(asm.contains("svc #0"));
     assert!(code.bytes.ends_with(b"HELLO\n"));
 }
+
+#[test]
+fn arm64_elf_has_header_and_data() {
+    let bytes =
+        sophie_basic::arm::compile_program_elf("10 PRINT \"HELLO\"\n20 END\n", ArmMode::Arm64)
+            .unwrap();
+    assert_eq!(&bytes[0..4], b"\x7fELF");
+    assert_eq!(bytes[4], 2); // 64-bit
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 183); // AArch64
+    assert!(bytes.ends_with(b"HELLO\n"));
+}
+
+#[test]
+fn arm32_elf_has_header_and_data() {
+    let bytes =
+        sophie_basic::arm::compile_program_elf("10 PRINT \"HELLO\"\n20 END\n", ArmMode::Arm32)
+            .unwrap();
+    assert_eq!(&bytes[0..4], b"\x7fELF");
+    assert_eq!(bytes[4], 1); // 32-bit
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 40); // ARM
+    assert!(bytes.ends_with(b"HELLO\n"));
+}

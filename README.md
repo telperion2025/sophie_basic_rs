@@ -61,6 +61,7 @@ Not yet implemented:
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
 - full native ARM ABI: string variables, output parameters and `CALL`
+- native numeric `PRINT` and string variables
 - CPU cabinet / emulation backends
 - inline assembler
 - SOPHIE libraries

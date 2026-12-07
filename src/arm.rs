@@ -845,7 +845,98 @@ pub fn compile_program(source: &str, mode: ArmMode) -> Result<Emitted> {
     compile_native_program(&program, mode)
 }
 
+pub fn link_elf(code: &Emitted) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let ehsize: u16 = match code.mode {
+        ArmMode::Arm64 => 64,
+        ArmMode::Arm32 => 52,
+    };
+    let phentsize: u16 = match code.mode {
+        ArmMode::Arm64 => 56,
+        ArmMode::Arm32 => 32,
+    };
+    let phoff = ehsize as u64;
+    let hdr_len = phoff + phentsize as u64;
+    let base: u64 = 0x400000;
+    let entry = base + hdr_len;
+    let filesz = hdr_len + code.bytes.len() as u64;
+    let memsz = filesz;
+    match code.mode {
+        ArmMode::Arm64 => {
+            data.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+            data.extend_from_slice(&[0; 8]);
+            data.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            data.extend_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&entry.to_le_bytes());
+            data.extend_from_slice(&phoff.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes()); // shoff
+            data.extend_from_slice(&0u32.to_le_bytes()); // flags
+            data.extend_from_slice(&ehsize.to_le_bytes());
+            data.extend_from_slice(&phentsize.to_le_bytes());
+            data.extend_from_slice(&1u16.to_le_bytes()); // phnum
+            data.extend_from_slice(&0u16.to_le_bytes()); // shentsize
+            data.extend_from_slice(&0u16.to_le_bytes()); // shnum
+            data.extend_from_slice(&0u16.to_le_bytes()); // shstrndx
+                                                         // program header
+            data.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            data.extend_from_slice(&7u32.to_le_bytes()); // PF_RWX (simple)
+            data.extend_from_slice(&0u64.to_le_bytes()); // offset
+            data.extend_from_slice(&base.to_le_bytes()); // vaddr
+            data.extend_from_slice(&base.to_le_bytes()); // paddr
+            data.extend_from_slice(&filesz.to_le_bytes());
+            data.extend_from_slice(&memsz.to_le_bytes());
+            data.extend_from_slice(&0x1000u64.to_le_bytes()); // align
+        }
+        ArmMode::Arm32 => {
+            data.extend_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+            data.extend_from_slice(&[0; 8]);
+            data.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            data.extend_from_slice(&40u16.to_le_bytes()); // EM_ARM
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&(entry as u32).to_le_bytes());
+            data.extend_from_slice(&(phoff as u32).to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes()); // shoff
+            data.extend_from_slice(&0x5000200u32.to_le_bytes()); // flags EABI5
+            data.extend_from_slice(&ehsize.to_le_bytes());
+            data.extend_from_slice(&phentsize.to_le_bytes());
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            // program header
+            data.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            data.extend_from_slice(&0u32.to_le_bytes()); // offset
+            data.extend_from_slice(&(base as u32).to_le_bytes());
+            data.extend_from_slice(&(base as u32).to_le_bytes());
+            data.extend_from_slice(&(filesz as u32).to_le_bytes());
+            data.extend_from_slice(&(memsz as u32).to_le_bytes());
+            data.extend_from_slice(&7u32.to_le_bytes()); // flags
+            data.extend_from_slice(&0x1000u32.to_le_bytes()); // align
+        }
+    }
+    if data.len() as u64 != hdr_len {
+        return Err(BasicError::new("ARM compiler: ELF header size mismatch"));
+    }
+    data.extend_from_slice(&code.bytes);
+    Ok(data)
+}
+
+pub fn compile_program_elf(source: &str, mode: ArmMode) -> Result<Vec<u8>> {
+    let program = parse_program(source)?;
+    let code = compile_native_program_inner(&program, mode, true)?;
+    link_elf(&code)
+}
+
 pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitted> {
+    compile_native_program_inner(program, mode, false)
+}
+
+fn compile_native_program_inner(
+    program: &Program,
+    mode: ArmMode,
+    bare_elf: bool,
+) -> Result<Emitted> {
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
     let mut next_slot = 0usize;
@@ -943,14 +1034,26 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
                 0x9100_03FF | ((frame & 0xFFF) << 10),
                 format!("add sp, sp, #{}", frame),
             );
-            c.emit_word(0xD65F_03C0, "ret");
+            if bare_elf {
+                c.emit_imm(0, 0)?;
+                c.emit_imm(8, 93)?;
+                c.emit_word(0xD400_0001, "svc #0");
+            } else {
+                c.emit_word(0xD65F_03C0, "ret");
+            }
         }
         ArmMode::Arm32 => {
             c.emit_word(
                 0xE28D_D000 | (frame & 0xFFF),
                 format!("add sp, sp, #{}", frame),
             );
-            c.emit_word(0xE12F_FF1E, "bx lr");
+            if bare_elf {
+                c.emit_imm(0, 0)?;
+                c.emit_imm(7, 1)?;
+                c.emit_word(0xEF00_0000, "svc #0");
+            } else {
+                c.emit_word(0xE12F_FF1E, "bx lr");
+            }
         }
     }
     for (_is_fn, _name, label, start, end, params) in definitions {
