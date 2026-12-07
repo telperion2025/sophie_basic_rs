@@ -264,3 +264,31 @@ fn arm32_compiles_native_numeric_print() {
     assert!(asm.contains("udiv r1, r0, r3"));
     assert!(asm.contains("svc #0"));
 }
+
+#[test]
+fn arm64_compiles_native_string_variable_print() {
+    let code = sophie_basic::arm::compile_program(
+        "10 A$=\"HELLO\"\n20 PRINT A$\n30 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str x1, [sp"));
+    assert!(asm.contains("ldr x1, [sp"));
+    assert!(asm.contains("svc #0"));
+    assert!(code.bytes.ends_with(b"HELLO\n"));
+}
+
+#[test]
+fn arm32_compiles_native_string_variable_print() {
+    let code = sophie_basic::arm::compile_program(
+        "10 A$=\"HELLO\"\n20 PRINT A$\n30 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str r1, [sp"));
+    assert!(asm.contains("ldr r1, [sp"));
+    assert!(asm.contains("svc #0"));
+    assert!(code.bytes.ends_with(b"HELLO\n"));
+}

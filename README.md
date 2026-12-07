@@ -60,8 +60,8 @@ Not yet implemented:
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
-- full native ARM ABI: string variables, output parameters and `CALL`
-- native string variables/ops, comma `PRINT` zones, float formatting
+- full native ARM ABI: string params/ops, output parameters and `CALL`
+- native string concat/slices/len, comma `PRINT` zones, float formatting
 - CPU cabinet / emulation backends
 - inline assembler
 - SOPHIE libraries

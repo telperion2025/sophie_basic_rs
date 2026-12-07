@@ -44,6 +44,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         next_slot: 0,
         data: Vec::new(),
         data_fixups: Vec::new(),
+        str_slots: HashMap::new(),
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -97,6 +98,7 @@ struct Compiler {
     next_slot: usize,
     data: Vec<u8>,
     data_fixups: Vec<(usize, usize, u32)>,
+    str_slots: HashMap<String, usize>, // base slot: ptr at base, len at base+1
 }
 
 impl Compiler {
@@ -514,6 +516,42 @@ impl Compiler {
         self.data_fixups.push((at, data_offset, reg));
     }
 
+    fn emit_store_pair_slot(&mut self, ptr_reg: u32, len_reg: u32, slot: usize) -> Result<()> {
+        self.emit_store(ptr_reg, slot)?;
+        self.emit_store(len_reg, slot + 1)?;
+        Ok(())
+    }
+
+    fn emit_load_pair_slot(&mut self, ptr_reg: u32, len_reg: u32, slot: usize) -> Result<()> {
+        self.emit_load(ptr_reg, slot)?;
+        self.emit_load(len_reg, slot + 1)?;
+        Ok(())
+    }
+
+    fn write_string_var(&mut self, name: &str) -> Result<()> {
+        let slot = *self
+            .str_slots
+            .get(&name.to_ascii_uppercase())
+            .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_load(1, slot)?; // ptr
+                self.emit_load(2, slot + 1)?; // len
+                self.emit_imm(0, 1)?;
+                self.emit_imm(8, 64)?;
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_load(1, slot)?;
+                self.emit_load(2, slot + 1)?;
+                self.emit_imm(0, 1)?;
+                self.emit_imm(7, 4)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        Ok(())
+    }
+
     fn patch_data(&mut self) -> Result<()> {
         let code_len = self.bytes.len();
         for (at, data_offset, reg) in self.data_fixups.clone() {
@@ -557,6 +595,7 @@ impl Compiler {
             }
             match &item.expr {
                 Expr::Str(text) => self.write_string(text)?,
+                Expr::Var(name) if name.ends_with('$') => self.write_string_var(name)?,
                 expr => {
                     self.emit_expr(expr, 0)?;
                     self.emit_print_int()?;
@@ -1116,6 +1155,7 @@ fn compile_native_program_inner(
     let mut arrays = HashMap::new();
     let mut next_slot = 0usize;
     let mut last_numeric = None;
+    let mut c_str_slots = HashMap::new();
     let mut scan = 0usize;
     while scan < program.lines.len() {
         let line = &program.lines[scan];
@@ -1131,6 +1171,7 @@ fn compile_native_program_inner(
                 &mut arrays,
                 &mut next_slot,
                 &mut last_numeric,
+                &mut c_str_slots,
             )?;
         }
         scan = skip_to.unwrap_or(scan + 1);
@@ -1153,6 +1194,7 @@ fn compile_native_program_inner(
         next_slot: slots_len,
         data: Vec::new(),
         data_fixups: Vec::new(),
+        str_slots: c_str_slots,
     };
     let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
@@ -1262,6 +1304,39 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             name,
             indices,
             value,
+        } if indices.is_empty() && name.ends_with('$') => {
+            let slot = *c
+                .str_slots
+                .get(&name.to_ascii_uppercase())
+                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+            match value {
+                Expr::Str(text) => {
+                    let offset = c.data.len();
+                    c.data.extend_from_slice(text.as_bytes());
+                    c.emit_adr(1, offset);
+                    c.emit_imm(2, text.len() as i64)?;
+                    c.emit_store_pair_slot(1, 2, slot)?;
+                }
+                Expr::Var(src) if src.ends_with('$') => {
+                    let src_slot = *c
+                        .str_slots
+                        .get(&src.to_ascii_uppercase())
+                        .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+                    c.emit_load_pair_slot(1, 2, src_slot)?;
+                    c.emit_store_pair_slot(1, 2, slot)?;
+                }
+                _ => {
+                    return Err(BasicError::new(
+                        "ARM compiler: unsupported string assignment",
+                    ))
+                }
+            }
+            Ok(())
+        }
+        Stmt::Assign {
+            name,
+            indices,
+            value,
         } if !indices.is_empty() && indices.len() <= 2 => {
             c.emit_array_store(name, indices, value)?;
             Ok(())
@@ -1302,6 +1377,7 @@ fn collect_native_slots(
     arrays: &mut HashMap<String, ArraySlot>,
     next_slot: &mut usize,
     last_numeric: &mut Option<String>,
+    str_slots: &mut HashMap<String, usize>,
 ) -> Result<()> {
     match stmt {
         Stmt::Assign {
@@ -1310,8 +1386,9 @@ fn collect_native_slots(
             value,
         } if indices.is_empty() && !name.ends_with('$') => {
             let next = *next_slot;
-            slots.entry(name.to_ascii_uppercase()).or_insert(next);
-            *next_slot += 1;
+            if slots.insert(name.to_ascii_uppercase(), next).is_none() {
+                *next_slot += 1;
+            }
             *last_numeric = Some(name.to_ascii_uppercase());
             if !matches!(
                 value,
@@ -1326,13 +1403,30 @@ fn collect_native_slots(
                 ));
             }
         }
+        Stmt::Assign {
+            name,
+            indices,
+            value,
+        } if indices.is_empty() && name.ends_with('$') => {
+            let key = name.to_ascii_uppercase();
+            if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                let base = *next_slot;
+                e.insert(base);
+                *next_slot += 2; // ptr, len
+            }
+            if !matches!(value, Expr::Str(_) | Expr::Var(_)) {
+                return Err(BasicError::new(
+                    "ARM compiler: only simple string assignment supported",
+                ));
+            }
+        }
         Stmt::If {
             then_body,
             else_body,
             ..
         } => {
             for nested in then_body.iter().chain(else_body.iter()) {
-                collect_native_slots(nested, slots, arrays, next_slot, last_numeric)?;
+                collect_native_slots(nested, slots, arrays, next_slot, last_numeric, str_slots)?;
             }
         }
         Stmt::For { var, .. } => {
@@ -1618,13 +1712,20 @@ fn compile_native_function(
     params: &[String],
 ) -> Result<()> {
     let saved_slots = std::mem::take(&mut c.slots);
+    let saved_str_slots = std::mem::take(&mut c.str_slots);
     let saved_return = c.return_label;
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
+    let mut str_slots = HashMap::new();
     let mut next_slot = 0usize;
     for param in params {
-        slots.insert(param.to_ascii_uppercase(), next_slot);
-        next_slot += 1;
+        let key = param.to_ascii_uppercase();
+        if key.ends_with('$') {
+            return Err(BasicError::new("ARM compiler: string parameters not native yet"));
+        } else {
+            slots.insert(key, next_slot);
+            next_slot += 1;
+        }
     }
     let mut last = None;
     for line in program
@@ -1634,7 +1735,14 @@ fn compile_native_function(
         .skip(start + 1)
     {
         for stmt in &line.statements {
-            collect_native_slots(stmt, &mut slots, &mut arrays, &mut next_slot, &mut last)?;
+            collect_native_slots(
+                stmt,
+                &mut slots,
+                &mut arrays,
+                &mut next_slot,
+                &mut last,
+                &mut str_slots,
+            )?;
         }
     }
     c.temp_base = next_slot;
@@ -1642,6 +1750,7 @@ fn compile_native_function(
     c.arrays = arrays;
     c.next_slot = next_slot;
     c.slots = slots;
+    c.str_slots = str_slots;
     let frame = match c.mode {
         ArmMode::Arm64 => (c.next_slot as u32 + 16) * 8,
         ArmMode::Arm32 => (c.next_slot as u32 + 16) * 4,
@@ -1693,6 +1802,7 @@ fn compile_native_function(
     }
     c.return_label = saved_return;
     c.slots = saved_slots;
+    c.str_slots = saved_str_slots;
     Ok(())
 }
 
