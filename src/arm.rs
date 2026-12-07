@@ -194,14 +194,35 @@ impl Compiler {
                 }
             }
             Expr::Call(name, args) => {
-                if self.arrays.contains_key(&name.to_ascii_uppercase()) {
+                let upper = name.to_ascii_uppercase();
+                if upper == "LEN" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: LEN takes 1 arg"));
+                    }
+                    match &args[0] {
+                        Expr::Str(s) => {
+                            self.emit_imm(reg, s.len() as i64)?;
+                            return Ok(());
+                        }
+                        Expr::Var(v) if v.ends_with('$') => {
+                            let slot = *self
+                                .str_slots
+                                .get(&v.to_ascii_uppercase())
+                                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+                            self.emit_load(reg, slot + 1)?;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(BasicError::new(
+                                "ARM compiler: LEN supports string var/literal",
+                            ))
+                        }
+                    }
+                }
+                if self.arrays.contains_key(&upper) {
                     return self.emit_array_load(name, args, reg);
                 }
-                let key = name
-                    .to_ascii_uppercase()
-                    .strip_prefix("FN")
-                    .unwrap_or(&name.to_ascii_uppercase())
-                    .replace('.', "_");
+                let key = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
                 let Some(label) = self.functions.get(&key).copied() else {
                     return Err(BasicError::new(format!(
                         "ARM compiler: unsupported call {name}"

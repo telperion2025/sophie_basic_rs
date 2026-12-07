@@ -23,6 +23,12 @@ cat > "$TMP/ret.bas" <<'BAS'
 70 END
 BAS
 
+cat > "$TMP/len.bas" <<'BAS'
+10 A$="HELLO"
+20 PRINT LEN(A$)
+30 END
+BAS
+
 run_one() {
   local arch="$1" flag="$2" qemu="$3"
   "$BIN" "$flag" "$TMP/hello.bas" "$TMP/hello.$arch"
@@ -41,6 +47,14 @@ run_one() {
   if [ "$out2" != $'42\n' ]; then
     echo "FAIL $arch return-param"
     printf 'got: [%s]\n' "$out2"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/len.bas" "$TMP/len.$arch"
+  chmod +x "$TMP/len.$arch"
+  out3="$("$qemu" "$TMP/len.$arch")"
+  if [ "$out3" != $'5\n' ]; then
+    echo "FAIL $arch len"
+    printf 'got: [%s]\n' "$out3"
     exit 1
   fi
   echo "ok $arch"

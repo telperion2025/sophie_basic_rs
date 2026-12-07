@@ -310,3 +310,27 @@ fn arm32_compiles_proc_return_param() {
     assert!(asm.contains("str r0, [r1]"));
     assert!(asm.contains("bl L"));
 }
+
+#[test]
+fn arm64_compiles_native_len() {
+    let code = sophie_basic::arm::compile_program(
+        "10 A$=\"HELLO\"\n20 PRINT LEN(A$)\n30 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldr x0, [sp")); // load len slot
+    assert!(asm.contains("udiv x1, x0, x3")); // print int
+}
+
+#[test]
+fn arm32_compiles_native_len() {
+    let code = sophie_basic::arm::compile_program(
+        "10 A$=\"HELLO\"\n20 PRINT LEN(A$)\n30 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldr r0, [sp"));
+    assert!(asm.contains("udiv r1, r0, r3"));
+}
