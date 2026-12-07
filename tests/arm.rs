@@ -376,3 +376,21 @@ fn arm32_compiles_native_chr_and_asc() {
     assert!(asm.contains("strb r0, [sp]"));
     assert!(asm.contains("svc #0"));
 }
+
+#[test]
+fn arm64_compiles_native_string_param_proc() {
+    let source = "10 DEF PROC P(S$)\n20 PRINT S$\n30 ENDPROC\n40 PROC P(\"HI\")\n50 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_compiles_native_string_param_proc() {
+    let source = "10 DEF PROC P(S$)\n20 PRINT S$\n30 ENDPROC\n40 PROC P(\"HI\")\n50 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("svc #0"));
+}

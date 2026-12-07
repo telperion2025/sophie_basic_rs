@@ -522,18 +522,48 @@ impl Compiler {
         if args.iter().any(contains_call) {
             let base = self.temp_cursor;
             for arg in args {
-                self.emit_expr(arg, 0)?;
-                let slot = self.temp_base + self.temp_cursor;
-                self.temp_cursor += 1;
-                self.emit_store(0, slot)?;
+                if self.is_string_expr(arg) {
+                    self.emit_string_value(arg)?; // ptr r1,len r2
+                    let pslot = self.temp_base + self.temp_cursor;
+                    self.temp_cursor += 1;
+                    self.emit_store(1, pslot)?;
+                    let lslot = self.temp_base + self.temp_cursor;
+                    self.temp_cursor += 1;
+                    self.emit_store(2, lslot)?;
+                } else {
+                    self.emit_expr(arg, 0)?;
+                    let slot = self.temp_base + self.temp_cursor;
+                    self.temp_cursor += 1;
+                    self.emit_store(0, slot)?;
+                }
             }
-            for index in 0..args.len() {
-                self.emit_load(index as u32, self.temp_base + base + index)?;
+            let mut reg = 0u32;
+            let mut si = 0usize;
+            for arg in args {
+                if self.is_string_expr(arg) {
+                    self.emit_load(reg, self.temp_base + base + si)?;
+                    reg += 1;
+                    si += 1;
+                    self.emit_load(reg, self.temp_base + base + si)?;
+                    reg += 1;
+                    si += 1;
+                } else {
+                    self.emit_load(reg, self.temp_base + base + si)?;
+                    reg += 1;
+                    si += 1;
+                }
             }
             self.temp_cursor = base;
         } else {
-            for (index, arg) in args.iter().enumerate() {
-                self.emit_expr(arg, index as u32)?;
+            let mut reg = 0u32;
+            for arg in args {
+                if self.is_string_expr(arg) {
+                    self.emit_string_value_to(arg, reg, reg + 1)?;
+                    reg += 2;
+                } else {
+                    self.emit_expr(arg, reg)?;
+                    reg += 1;
+                }
             }
         }
         Ok(())
@@ -922,13 +952,16 @@ impl Compiler {
     }
 
     fn emit_string_value(&mut self, expr: &Expr) -> Result<()> {
-        // result: ptr in reg1 (arm64 x1 / arm32 r1), len in reg2
+        self.emit_string_value_to(expr, 1, 2)
+    }
+
+    fn emit_string_value_to(&mut self, expr: &Expr, ptr_reg: u32, len_reg: u32) -> Result<()> {
         match expr {
             Expr::Str(text) => {
                 let offset = self.data.len();
                 self.data.extend_from_slice(text.as_bytes());
-                self.emit_adr(1, offset);
-                self.emit_imm(2, text.len() as i64)?;
+                self.emit_adr(ptr_reg, offset);
+                self.emit_imm(len_reg, text.len() as i64)?;
                 Ok(())
             }
             Expr::Var(name) if name.ends_with('$') => {
@@ -936,8 +969,8 @@ impl Compiler {
                     .str_slots
                     .get(&name.to_ascii_uppercase())
                     .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-                self.emit_load(1, slot)?;
-                self.emit_load(2, slot + 1)?;
+                self.emit_load(ptr_reg, slot)?;
+                self.emit_load(len_reg, slot + 1)?;
                 Ok(())
             }
             _ => Err(BasicError::new(
@@ -1793,31 +1826,13 @@ fn compile_native_range(
                     };
                     let has_ret = ret_args.iter().any(|v| v.is_some());
                     if has_ret {
-                        // For RETURN params: pass addresses of caller slots after normal args.
-                        // Evaluate normal args first.
-                        if args.iter().any(contains_call) {
-                            let base = c.temp_cursor;
-                            for arg in args {
-                                c.emit_expr(arg, 0)?;
-                                let slot = c.temp_base + c.temp_cursor;
-                                c.temp_cursor += 1;
-                                c.emit_store(0, slot)?;
-                            }
-                            for index in 0..args.len() {
-                                c.emit_load(index as u32, c.temp_base + base + index)?;
-                            }
-                            c.temp_cursor = base;
-                        } else {
-                            for (index, arg) in args.iter().enumerate() {
-                                c.emit_expr(arg, index as u32)?;
-                            }
+                        c.emit_call_args(args)?;
+                        let mut extra = 0u32;
+                        for a in args {
+                            extra += if c.is_string_expr(a) { 2 } else { 1 };
                         }
-                        let mut extra = args.len() as u32;
                         for ret in ret_args {
                             if ret.is_some() {
-                                // pass address of the arg slot corresponding to this param
-                                // The arg was evaluated into reg i; but we need callee to write to caller var.
-                                // Instead: pass pointer to caller variable in extra reg.
                                 let caller = ret.as_ref().unwrap();
                                 let slot = *c.slots.get(&caller.to_ascii_uppercase()).ok_or_else(
                                     || BasicError::new("ARM compiler: RETURN target var"),
@@ -1979,9 +1994,8 @@ fn compile_native_function(
     for param in params {
         let key = param.to_ascii_uppercase();
         if key.ends_with('$') {
-            return Err(BasicError::new(
-                "ARM compiler: string parameters not native yet",
-            ));
+            str_slots.insert(key, next_slot);
+            next_slot += 2;
         } else {
             slots.insert(key, next_slot);
             next_slot += 1;
@@ -2034,17 +2048,32 @@ fn compile_native_function(
             );
         }
     }
-    for (index, param) in params.iter().enumerate() {
-        let slot = *c.slots.get(&param.to_ascii_uppercase()).unwrap();
-        c.emit_store(index as u32, slot)?;
+    let mut reg = 0u32;
+    for param in params {
+        let key = param.to_ascii_uppercase();
+        if key.ends_with('$') {
+            let slot = *c.str_slots.get(&key).unwrap();
+            c.emit_store(reg, slot)?; // ptr
+            c.emit_store(reg + 1, slot + 1)?; // len
+            reg += 2;
+        } else {
+            let slot = *c.slots.get(&key).unwrap();
+            c.emit_store(reg, slot)?;
+            reg += 1;
+        }
     }
     // For RETURN params: caller passes addresses in regs after normal args.
     // Save those addresses into temp slots so we can write back on return.
     let mut ret_ptr_slots: Vec<(usize, usize)> = Vec::new(); // (param_slot, ptr_temp_slot)
-    let mut extra_reg = params.len() as u32;
+    let mut extra_reg = reg;
     for param in params {
         let key = param.to_ascii_uppercase();
         if ret_params.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
+            if key.ends_with('$') {
+                return Err(BasicError::new(
+                    "ARM compiler: string RETURN params not native yet",
+                ));
+            }
             let ptr_slot = c.temp_base + c.temp_cursor;
             c.temp_cursor += 1;
             c.emit_store(extra_reg, ptr_slot)?;
