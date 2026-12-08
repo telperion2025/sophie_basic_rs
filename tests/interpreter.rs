@@ -312,3 +312,25 @@ fn exit_loops_and_proc() {
 "#;
     assert_eq!(run(source), "         111\n");
 }
+
+#[test]
+fn array_element_swap_numeric_and_string() {
+    let source = r#"
+10 DIM A(1),B(1)
+20 A(1)=1
+30 B(1)=2
+40 SWAP A(1),B(1)
+50 DIM S$(1),T$(1)
+60 S$(1)="X"
+70 T$(1)="Y"
+80 SWAP S$(1),T$(1)
+90 PRINT A(1);B(1);S$(1);T$(1)
+100 END
+"#;
+    let out = run(source);
+    // Numeric first-field width pads output; inspect trimmed output.
+    assert!(out.contains("2") && out.contains("1"));
+    assert!(out.trim_end().ends_with("YX"), "{out:?}");
+    // Conditional numeric + string ordering: output contains numeric 2,1 then Y,X.
+    assert!(out.replace(' ', "").contains("21YX"), "{out:?}");
+}

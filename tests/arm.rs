@@ -218,7 +218,8 @@ fn arm32_compiles_native_string_print() {
     let code =
         sophie_basic::arm::compile_program("10 PRINT \"HELLO\"\n20 END\n", ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("add r1, pc"));
+    assert!(asm.contains("movw r1"));
+    assert!(asm.contains("movt r1"));
     assert!(asm.contains("svc #0"));
     assert!(code.bytes.ends_with(b"HELLO\n"));
 }
@@ -361,7 +362,7 @@ fn arm64_compiles_native_chr_and_asc() {
     )
     .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("strb w0, [sp]"));
+    assert!(asm.contains("strb w0, [x3]"));
     assert!(asm.contains("svc #0"));
 }
 
@@ -373,7 +374,7 @@ fn arm32_compiles_native_chr_and_asc() {
     )
     .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("strb r0, [sp]"));
+    assert!(asm.contains("strb r0, [r3]"));
     assert!(asm.contains("svc #0"));
 }
 
@@ -411,4 +412,420 @@ fn arm32_compiles_native_string_return_param() {
     let asm = code.asm.join("\n");
     assert!(asm.contains("str r0, [r1]"));
     assert!(asm.contains("bl L"));
+}
+
+#[test]
+fn arm64_compiles_native_str() {
+    let source = "10 X=-42\n20 PRINT STR$(X)\n30 A$=STR$(X+1)\n40 PRINT A$\n50 IF STR$(X)=\"-42\" THEN PRINT \"MATCH\"\n60 IF STR$(X)=STR$(X) THEN PRINT \"SAME\"\n70 DEF PROC P(S$)\n80 PRINT S$\n90 ENDPROC\n100 PROC P(STR$(X))\n110 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("udiv x1, x0, x3"));
+    assert!(asm.contains("msub x2, x1, x3, x0"));
+    assert!(asm.contains("cmp x9, x2"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_compiles_native_str() {
+    let source = "10 X=-42\n20 PRINT STR$(X)\n30 A$=STR$(X+1)\n40 PRINT A$\n50 IF STR$(X)=\"-42\" THEN PRINT \"MATCH\"\n60 IF STR$(X)=STR$(X) THEN PRINT \"SAME\"\n70 DEF PROC P(S$)\n80 PRINT S$\n90 ENDPROC\n100 PROC P(STR$(X))\n110 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("udiv r1, r0, r3"));
+    assert!(asm.contains("mls r2, r1, r3, r0"));
+    assert!(asm.contains("cmp r9, r2"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_reassignment_reuses_existing_slot() {
+    let code =
+        sophie_basic::arm::compile_program("10 X=1\n20 X=2\n30 PRINT X\n40 END\n", ArmMode::Arm32)
+            .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("str r0, [sp, #0]"));
+    assert!(!asm.contains("str r0, [sp, #4]"));
+}
+
+#[test]
+fn arm32_compiles_native_val() {
+    let source = "10 A$=\" -42 \"\n20 X=VAL(A$)\n30 PRINT X\n40 PRINT VAL(STR$(X))\n50 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldrb r3, [r1]"));
+    assert!(asm.contains("mul r5, r5, r6"));
+    assert!(asm.contains("rsb r5, r5, #0"));
+}
+
+#[test]
+fn arm64_compiles_native_val() {
+    let source = "10 A$=\" -42 \"\n20 X=VAL(A$)\n30 PRINT X\n40 PRINT VAL(STR$(X))\n50 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldrb w3, [x1]"));
+    assert!(asm.contains("mul x5, x5, x6"));
+    assert!(asm.contains("neg x5, x5"));
+}
+
+#[test]
+fn arm32_compiles_native_string_slices() {
+    let source = "10 A$=\"HELLO WORLD\"\n20 PRINT LEFT$(A$,5)\n30 PRINT RIGHT$(A$,5)\n40 PRINT MID$(A$,7,3)\n50 PRINT MID$(A$,7)\n60 B$=MID$(A$,7,3)\n70 PRINT B$\n80 PRINT LEN(LEFT$(A$,5))\n90 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp r3"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm64_compiles_native_string_slices() {
+    let source = "10 A$=\"HELLO WORLD\"\n20 PRINT LEFT$(A$,5)\n30 PRINT RIGHT$(A$,5)\n40 PRINT MID$(A$,7,3)\n50 PRINT MID$(A$,7)\n60 B$=MID$(A$,7,3)\n70 PRINT B$\n80 PRINT LEN(LEFT$(A$,5))\n90 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp x3"));
+    assert!(asm.contains("svc #0"));
+}
+
+#[test]
+fn arm32_compiles_native_string_concat() {
+    let source = "10 A$=\"HELLO\"\n20 B$=\" WORLD\"\n30 C$=A$+B$+\"!\"\n40 PRINT C$\n50 PRINT LEN(A$+B$)\n60 PRINT LEFT$(A$+B$,5)\n70 IF A$+B$=\"HELLO WORLD\" THEN PRINT \"OK\"\n80 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("movw r7")); // syscall register setup
+    assert!(asm.contains("strb r7, [r6]"));
+    assert!(asm.contains("cmp r4, #0"));
+}
+
+#[test]
+fn arm64_compiles_native_string_concat() {
+    let source = "10 A$=\"HELLO\"\n20 B$=\" WORLD\"\n30 C$=A$+B$+\"!\"\n40 PRINT C$\n50 PRINT LEN(A$+B$)\n60 PRINT LEFT$(A$+B$,5)\n70 IF A$+B$=\"HELLO WORLD\" THEN PRINT \"OK\"\n80 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("movz x8")); // syscall register setup
+    assert!(asm.contains("strb w7, [x6]"));
+    assert!(asm.contains("cmp x4, #0"));
+}
+
+#[test]
+fn arm32_compiles_native_string_fn_return() {
+    let source = "10 DEF FN GREET$(NAME$)\n20 =\"HELLO \"+NAME$+\"!\"\n30 ENDPROC\n40 X$=FN GREET$(\"WORLD\")\n50 PRINT X$\n60 PRINT FN GREET$(\"SOPHIE\")\n70 IF FN GREET$(\"X\")=\"HELLO X!\" THEN PRINT \"MATCH\"\n80 PRINT LEN(FN GREET$(\"AB\"))\n90 PRINT LEFT$(FN GREET$(\"ABC\"),6)\n100 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("strb r7")); // concat copy machinery
+    assert!(asm.contains("cmp r4, #0"));
+}
+
+#[test]
+fn arm64_compiles_native_string_fn_return() {
+    let source = "10 DEF FN GREET$(NAME$)\n20 =\"HELLO \"+NAME$+\"!\"\n30 ENDPROC\n40 X$=FN GREET$(\"WORLD\")\n50 PRINT X$\n60 PRINT FN GREET$(\"SOPHIE\")\n70 IF FN GREET$(\"X\")=\"HELLO X!\" THEN PRINT \"MATCH\"\n80 PRINT LEN(FN GREET$(\"AB\"))\n90 PRINT LEFT$(FN GREET$(\"ABC\"),6)\n100 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("bl L"));
+    assert!(asm.contains("strb w7")); // concat copy machinery
+    assert!(asm.contains("cmp x4, #0"));
+}
+
+#[test]
+fn arm32_compiles_inline_string_fn_return() {
+    let code = sophie_basic::arm::compile_program(
+        "10 DEF FNGREET$(X$)=\"HELLO \"+X$\n20 PRINT FNGREET$(\"W\")\n30 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("bl L"));
+}
+
+#[test]
+fn arm64_compiles_inline_string_fn_return() {
+    let code = sophie_basic::arm::compile_program(
+        "10 DEF FNGREET$(X$)=\"HELLO \"+X$\n20 PRINT FNGREET$(\"W\")\n30 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("bl L"));
+}
+
+#[test]
+fn arm32_compiles_inline_numeric_fn() {
+    let code = sophie_basic::arm::compile_program(
+        "10 DEF FNDOUBLE(X)=X*2\n20 PRINT FNDOUBLE(21)\n30 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("bl L"));
+}
+
+#[test]
+fn arm64_compiles_inline_numeric_fn() {
+    let code = sophie_basic::arm::compile_program(
+        "10 DEF FNDOUBLE(X)=X*2\n20 PRINT FNDOUBLE(21)\n30 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("bl L"));
+}
+
+#[test]
+fn arm32_compiles_chr_asc_on_string_expressions() {
+    let source = "10 A$=\"HELLO\"\n20 B$=CHR$(67)+A$\n30 PRINT B$\n40 PRINT CHR$(65)+\"B\"\n50 PRINT ASC(CHR$(66))\n60 PRINT ASC(LEFT$(A$,1))\n70 PRINT ASC(RIGHT$(A$,1))\n80 PRINT ASC(RIGHT$(A$,0))\n90 PRINT ASC(STR$(65))\n100 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb r0, [r3]"));
+    assert!(asm.contains("ldrb r0, [r1]"));
+}
+
+#[test]
+fn arm64_compiles_chr_asc_on_string_expressions() {
+    let source = "10 A$=\"HELLO\"\n20 B$=CHR$(67)+A$\n30 PRINT B$\n40 PRINT CHR$(65)+\"B\"\n50 PRINT ASC(CHR$(66))\n60 PRINT ASC(LEFT$(A$,1))\n70 PRINT ASC(RIGHT$(A$,1))\n80 PRINT ASC(RIGHT$(A$,0))\n90 PRINT ASC(STR$(65))\n100 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb w0, [x3]"));
+    assert!(asm.contains("ldrb w0, [x1]"));
+}
+
+#[test]
+fn arm32_compiles_native_instr() {
+    let source = "10 A$=\"HELLO WORLD\"\n20 PRINT INSTR(A$,\"WORLD\")\n30 PRINT INSTR(A$,\"L\",4)\n40 PRINT INSTR(A$,\"X\")\n50 PRINT INSTR(A$,\"\")\n60 PRINT INSTR(CHR$(65)+CHR$(66),\"AB\")\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldrb r11, [r10]"));
+    assert!(asm.contains("ldrb r2, [r10]"));
+    assert!(asm.contains("cmp r7"));
+}
+
+#[test]
+fn arm64_compiles_native_instr() {
+    let source = "10 A$=\"HELLO WORLD\"\n20 PRINT INSTR(A$,\"WORLD\")\n30 PRINT INSTR(A$,\"L\",4)\n40 PRINT INSTR(A$,\"X\")\n50 PRINT INSTR(A$,\"\")\n60 PRINT INSTR(CHR$(65)+CHR$(66),\"AB\")\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldrb w11, [x10]"));
+    assert!(asm.contains("ldrb w2, [x10]"));
+    assert!(asm.contains("cmp x7"));
+}
+
+#[test]
+fn arm32_compiles_native_string_repeat() {
+    let source = "10 PRINT STRING$(3,\"A\")\n20 PRINT STRING$(4,66)\n30 PRINT STRING$(4,CHR$(67))\n40 PRINT STRING$(5,LEFT$(\"HELLO\",1))\n50 PRINT STRING$(0,\"X\")\n60 PRINT STRING$(-1,\"X\")\n70 A$=STRING$(4,\"Z\")+\"!\"\n80 PRINT A$\n90 PRINT LEN(STRING$(5,\"Q\"))\n100 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb r3, [r5]"));
+    assert!(asm.contains("ldrb r3, [r1]"));
+}
+
+#[test]
+fn arm64_compiles_native_string_repeat() {
+    let source = "10 PRINT STRING$(3,\"A\")\n20 PRINT STRING$(4,66)\n30 PRINT STRING$(4,CHR$(67))\n40 PRINT STRING$(5,LEFT$(\"HELLO\",1))\n50 PRINT STRING$(0,\"X\")\n60 PRINT STRING$(-1,\"X\")\n70 A$=STRING$(4,\"Z\")+\"!\"\n80 PRINT A$\n90 PRINT LEN(STRING$(5,\"Q\"))\n100 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb w3, [x5]"));
+    assert!(asm.contains("ldrb w3, [x1]"));
+}
+
+#[test]
+fn arm32_reclaims_print_only_allocated_outputs() {
+    let code = sophie_basic::arm::compile_program(
+        "10 A$=\"A\"\n20 PRINT A$+\"B\"\n30 PRINT STRING$(4,\"X\")\n40 PRINT 1+1\n50 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp r11, #0"));
+}
+
+#[test]
+fn arm64_reclaims_print_only_allocated_outputs() {
+    let code = sophie_basic::arm::compile_program(
+        "10 A$=\"A\"\n20 PRINT A$+\"B\"\n30 PRINT STRING$(4,\"X\")\n40 PRINT 1+1\n50 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("cmp x11, #0"));
+}
+
+#[test]
+fn arm32_integer_min_str_uses_literal_without_negation_overflow() {
+    let code =
+        sophie_basic::arm::compile_program("10 PRINT STR$(-2147483648)\n20 END\n", ArmMode::Arm32)
+            .unwrap();
+    let needle = b"-2147483648";
+    assert!(code.bytes.windows(needle.len()).any(|w| w == needle));
+}
+
+#[test]
+fn arm64_integer_min_str_uses_literal_without_negation_overflow() {
+    let code = sophie_basic::arm::compile_program(
+        "10 PRINT STR$(-9223372036854775808)\n20 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    let needle = b"-9223372036854775808";
+    assert!(code.bytes.windows(needle.len()).any(|w| w == needle));
+}
+
+#[test]
+fn arm32_val_rejects_overflow_without_wrapping() {
+    let code = sophie_basic::arm::compile_program(
+        "10 PRINT VAL(\"2147483647\")\n20 PRINT VAL(\"2147483648\")\n30 PRINT VAL(\"-2147483648\")\n40 PRINT VAL(\"-2147483649\")\n50 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("cmp r5"));
+}
+
+#[test]
+fn arm64_val_rejects_overflow_without_wrapping() {
+    let code = sophie_basic::arm::compile_program(
+        "10 PRINT VAL(\"9223372036854775807\")\n20 PRINT VAL(\"9223372036854775808\")\n30 PRINT VAL(\"-9223372036854775808\")\n40 PRINT VAL(\"-9223372036854775809\")\n50 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("cmp x5"));
+}
+
+#[test]
+fn arm32_compiles_native_1d_2d_string_arrays() {
+    let source = "10 DIM A$(3)\n20 A$(1)=\"X\"\n30 PRINT A$(1)\n40 DIM B$(1,1)\n50 B$(1,1)=\"Y\"\n60 PRINT B$(1,1)\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    assert!(code.asm.join("\n").contains("ldr r1"));
+}
+
+#[test]
+fn arm64_compiles_native_1d_2d_string_arrays() {
+    let source = "10 DIM A$(3)\n20 A$(1)=\"X\"\n30 PRINT A$(1)\n40 DIM B$(1,1)\n50 B$(1,1)=\"Y\"\n60 PRINT B$(1,1)\n70 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    assert!(code.asm.join("\n").contains("ldr x1"));
+}
+
+#[test]
+fn arm32_compiles_native_swap_numeric_and_string() {
+    let code = sophie_basic::arm::compile_program(
+        "10 X=1\n20 Y=2\n30 SWAP X,Y\n40 A$=\"A\"\n50 B$=\"B\"\n60 SWAP A$,B$\n70 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("swap") || code.asm.join("\n").contains("ldr r0"));
+}
+
+#[test]
+fn arm64_compiles_native_swap_numeric_and_string() {
+    let code = sophie_basic::arm::compile_program(
+        "10 X=1\n20 Y=2\n30 SWAP X,Y\n40 A$=\"A\"\n50 B$=\"B\"\n60 SWAP A$,B$\n70 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    assert!(code.asm.join("\n").contains("ldr x0"));
+}
+
+#[test]
+fn arm32_compiles_constant_expression_dim() {
+    sophie_basic::arm::compile_program(
+        "10 DIM A(1+1), B$(1+1,2*2)\n20 A(1)=42\n30 B$(1,1)=\"X\"\n40 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm64_compiles_constant_expression_dim() {
+    sophie_basic::arm::compile_program(
+        "10 DIM A(1+1), B$(1+1,2*2)\n20 A(1)=42\n30 B$(1,1)=\"X\"\n40 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm32_compiles_string_ordering() {
+    let source = "10 IF \"A\"<\"B\" THEN PRINT \"OK\"\n20 IF \"A\">\"B\" THEN PRINT \"BAD\"\n30 IF \"A\"<=\"A\" THEN PRINT \"LE\"\n40 IF \"A\">=\"A\" THEN PRINT \"GE\"\n50 IF \"A\"<\"AA\" THEN PRINT \"PREFIX\"\n60 IF \"AA\">\"A\" THEN PRINT \"LONGER\"\n70 IF \"ABC\"<\"ABD\" THEN PRINT \"BYTE\"\n80 IF \"\"<\"A\" THEN PRINT \"EMPTY\"\n90 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_string_ordering() {
+    let source = "10 IF \"A\"<\"B\" THEN PRINT \"OK\"\n20 IF \"A\">\"B\" THEN PRINT \"BAD\"\n30 IF \"A\"<=\"A\" THEN PRINT \"LE\"\n40 IF \"A\">=\"A\" THEN PRINT \"GE\"\n50 IF \"A\"<\"AA\" THEN PRINT \"PREFIX\"\n60 IF \"AA\">\"A\" THEN PRINT \"LONGER\"\n70 IF \"ABC\"<\"ABD\" THEN PRINT \"BYTE\"\n80 IF \"\"<\"A\" THEN PRINT \"EMPTY\"\n90 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_native_local_declarations() {
+    sophie_basic::arm::compile_program(
+        "10 DEF PROC P\n20 LOCAL X\n30 LOCAL A$,B$\n40 X=1\n50 A$=\"A\"\n60 ENDPROC\n70 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm64_compiles_native_local_declarations() {
+    sophie_basic::arm::compile_program(
+        "10 DEF PROC P\n20 LOCAL X\n30 LOCAL A$,B$\n40 X=1\n50 A$=\"A\"\n60 ENDPROC\n70 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm32_compiles_native_private_numeric_scalar() {
+    let source = "10 DEF PROC COUNT\n20 PRIVATE X\n30 X=X+1\n40 PRINT X\n50 ENDPROC\n60 X=100\n70 PROC COUNT\n80 PROC COUNT\n90 PRINT X\n100 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_native_private_numeric_scalar() {
+    let source = "10 DEF PROC COUNT\n20 PRIVATE X\n30 X=X+1\n40 PRINT X\n50 ENDPROC\n60 X=100\n70 PROC COUNT\n80 PROC COUNT\n90 PRINT X\n100 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_native_private_string_scalar() {
+    let source = "10 DEF PROC P\n20 PRIVATE S$\n30 IF S$=\"\" THEN S$=\"HELLO\"\n40 PRINT S$\n50 S$=S$+\"!\"\n60 ENDPROC\n70 PROC P\n80 PROC P\n90 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_native_private_string_scalar() {
+    let source = "10 DEF PROC P\n20 PRIVATE S$\n30 IF S$=\"\" THEN S$=\"HELLO\"\n40 PRINT S$\n50 S$=S$+\"!\"\n60 ENDPROC\n70 PROC P\n80 PROC P\n90 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_swap_private_numeric_and_string() {
+    sophie_basic::arm::compile_program(
+        "10 DEF PROC P\n20 PRIVATE X\n30 PRIVATE Y\n40 PRIVATE A$\n50 PRIVATE B$\n60 SWAP X,Y\n70 SWAP A$,B$\n80 ENDPROC\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm64_compiles_swap_private_numeric_and_string() {
+    sophie_basic::arm::compile_program(
+        "10 DEF PROC P\n20 PRIVATE X\n30 PRIVATE S$\n40 X=1\n50 S$=\"A\"\n60 SWAP X,X\n70 SWAP S$,S$\n80 ENDPROC\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm32_compiles_whole_array_swap() {
+    let source = "10 DIM A(1),B(1)\n20 SWAP A,B\n30 DIM S$(1,1),T$(1,1)\n40 SWAP S$,T$\n50 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_whole_array_swap() {
+    let source = "10 DIM A(1),B(1)\n20 SWAP A,B\n30 DIM S$(1,1),T$(1,1)\n40 SWAP S$,T$\n50 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_array_element_swap_numeric_and_string() {
+    let source = "10 DIM A(1),B(1)\n20 SWAP A(1),B(1)\n30 DIM S$(1,1),T$(1,1)\n40 SWAP S$(1,1),T$(1,1)\n50 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_array_element_swap_numeric_and_string() {
+    let source = "10 DIM A(1),B(1)\n20 SWAP A(1),B(1)\n30 DIM S$(1,1),T$(1,1)\n40 SWAP S$(1,1),T$(1,1)\n50 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
 }

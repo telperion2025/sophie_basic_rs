@@ -119,6 +119,12 @@ pub enum Stmt {
         alias: String,
     },
     Swap(String, String),
+    SwapArray {
+        left_name: String,
+        left_indices: Vec<Expr>,
+        right_name: String,
+        right_indices: Vec<Expr>,
+    },
     Local(Vec<String>),
     Private(Vec<String>),
     OnError(Vec<Stmt>),

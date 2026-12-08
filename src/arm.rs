@@ -37,6 +37,9 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         fixups: Vec::new(),
         functions: HashMap::new(),
         procedures: HashMap::new(),
+        private_slots: HashMap::new(),
+        private_str_slots: HashMap::new(),
+        allocated_string_fns: std::collections::HashSet::new(),
         return_label: None,
         temp_base: 0,
         temp_cursor: 0,
@@ -71,6 +74,7 @@ enum FixupKind {
 struct ArraySlot {
     base: usize,
     stride: usize,
+    len: usize, // total reserved scalar slots per element-set; used for whole-array SWAP
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +95,9 @@ struct Compiler {
     fixups: Vec<Fixup>,
     functions: HashMap<String, usize>,
     procedures: HashMap<String, usize>,
+    private_slots: HashMap<String, usize>, // procedure-local persistent numeric storage in .data
+    private_str_slots: HashMap<String, usize>, // procedure-local persistent string ptr+len in .data
+    allocated_string_fns: std::collections::HashSet<String>,
     return_label: Option<usize>,
     temp_base: usize,
     temp_cursor: usize,
@@ -121,6 +128,21 @@ impl Compiler {
                 self.emit_imm(reg, *n as i64)?;
             }
             Expr::Unary(UnOp::Neg, inner) => {
+                if let Expr::Number(n) = inner.as_ref() {
+                    if n.fract() == 0.0 {
+                        match self.mode {
+                            ArmMode::Arm32 if *n == 2_147_483_648.0 => {
+                                self.emit_imm(reg, i32::MIN as i64)?;
+                                return Ok(());
+                            }
+                            ArmMode::Arm64 if *n == 9_223_372_036_854_775_808.0 => {
+                                self.emit_imm(reg, i64::MIN)?;
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 self.emit_expr(inner, reg)?;
                 match self.mode {
                     ArmMode::Arm64 => {
@@ -195,6 +217,20 @@ impl Compiler {
             }
             Expr::Call(name, args) => {
                 let upper = name.to_ascii_uppercase();
+                if upper == "VAL" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: VAL takes 1 arg"));
+                    }
+                    self.emit_val(&args[0], reg)?;
+                    return Ok(());
+                }
+                if upper == "INSTR" {
+                    if args.len() != 2 && args.len() != 3 {
+                        return Err(BasicError::new("ARM compiler: INSTR takes 2 or 3 args"));
+                    }
+                    self.emit_instr(args, reg)?;
+                    return Ok(());
+                }
                 if upper == "LEN" {
                     if args.len() != 1 {
                         return Err(BasicError::new("ARM compiler: LEN takes 1 arg"));
@@ -205,16 +241,32 @@ impl Compiler {
                             return Ok(());
                         }
                         Expr::Var(v) if v.ends_with('$') => {
-                            let slot = *self
-                                .str_slots
-                                .get(&v.to_ascii_uppercase())
-                                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-                            self.emit_load(reg, slot + 1)?;
+                            let key = v.to_ascii_uppercase();
+                            if let Some(offset) = self.private_str_slots.get(&key).copied() {
+                                // private ptr at offset, len at offset+word
+                                let addr = 3u32;
+                                let word = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+                                self.emit_adr(addr, offset + word);
+                                self.emit_load_base(reg, addr)?;
+                            } else {
+                                let slot = *self.str_slots.get(&key).ok_or_else(|| {
+                                    BasicError::new("ARM compiler: string variable")
+                                })?;
+                                self.emit_load(reg, slot + 1)?;
+                            }
+                            return Ok(());
+                        }
+                        other if self.is_string_expr(other) => {
+                            self.emit_string_value_to(other, 3, 4)?;
+                            self.emit_move(reg, 4)?;
+                            if self.is_allocated_string_expr(other) {
+                                self.emit_munmap_regs(3, 4, reg)?;
+                            }
                             return Ok(());
                         }
                         _ => {
                             return Err(BasicError::new(
-                                "ARM compiler: LEN supports string var/literal",
+                                "ARM compiler: LEN supports string expressions",
                             ))
                         }
                     }
@@ -230,26 +282,73 @@ impl Compiler {
                             return Ok(());
                         }
                         Expr::Var(v) if v.ends_with('$') => {
-                            let slot = *self
-                                .str_slots
-                                .get(&v.to_ascii_uppercase())
-                                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-                            self.emit_load(3, slot)?; // ptr
-                            match self.mode {
-                                ArmMode::Arm64 => self.emit_word(
-                                    0x3940_0060 | (3 << 5) | reg,
-                                    format!("ldrb w{}, [x3]", reg),
-                                ),
-                                ArmMode::Arm32 => self.emit_word(
-                                    0xE5D3_0000 | (reg << 12),
-                                    format!("ldrb r{}, [r3]", reg),
-                                ),
+                            let key = v.to_ascii_uppercase();
+                            if let Some(offset) = self.private_str_slots.get(&key).copied() {
+                                self.emit_adr(3, offset); // address of private ptr
+                                self.emit_load_base(6, 3)?; // source ptr
+                                match self.mode {
+                                    ArmMode::Arm64 => self.emit_word(
+                                        0x3940_0000 | (6 << 5) | reg,
+                                        format!("ldrb w{}, [x6]", reg),
+                                    ),
+                                    ArmMode::Arm32 => self.emit_word(
+                                        0xE5D6_0000 | (reg << 12),
+                                        format!("ldrb r{}, [r6]", reg),
+                                    ),
+                                }
+                            } else {
+                                let slot = *self.str_slots.get(&key).ok_or_else(|| {
+                                    BasicError::new("ARM compiler: string variable")
+                                })?;
+                                self.emit_load(3, slot)?; // ptr
+                                match self.mode {
+                                    ArmMode::Arm64 => self.emit_word(
+                                        0x3940_0060 | (3 << 5) | reg,
+                                        format!("ldrb w{}, [x3]", reg),
+                                    ),
+                                    ArmMode::Arm32 => self.emit_word(
+                                        0xE5D3_0000 | (reg << 12),
+                                        format!("ldrb r{}, [r3]", reg),
+                                    ),
+                                }
                             }
+                            return Ok(());
+                        }
+
+                        other if self.is_string_expr(other) => {
+                            let read_byte = self.new_label();
+                            let invalid = self.new_label();
+                            let done = self.new_label();
+                            self.emit_string_value_to(other, 1, 2)?;
+                            self.emit_cmp_imm(2, 0);
+                            self.emit_bcond_label(0, invalid); // eq
+                            self.place_label(read_byte);
+                            match self.mode {
+                                ArmMode::Arm64 => {
+                                    self.emit_word(
+                                        0x3940_0020 | reg,
+                                        format!("ldrb w{}, [x1]", reg),
+                                    );
+                                }
+                                ArmMode::Arm32 => {
+                                    self.emit_word(
+                                        0xE5D1_0000 | (reg << 12),
+                                        format!("ldrb r{}, [r1]", reg),
+                                    );
+                                }
+                            }
+                            if self.is_allocated_string_expr(other) {
+                                self.emit_munmap_regs(1, 2, reg)?;
+                            }
+                            self.emit_branch(done);
+                            self.place_label(invalid);
+                            self.emit_imm(reg, 0)?;
+                            self.place_label(done);
                             return Ok(());
                         }
                         _ => {
                             return Err(BasicError::new(
-                                "ARM compiler: ASC supports string var/literal",
+                                "ARM compiler: ASC supports string expressions",
                             ))
                         }
                     }
@@ -267,17 +366,27 @@ impl Compiler {
                 if args.len() > max {
                     return Err(BasicError::new("ARM compiler: too many call arguments"));
                 }
-                self.emit_call_args(args)?;
+                let allocated_inputs = self.emit_call_args(args)?;
                 self.emit_call(label);
+                if !allocated_inputs.is_empty() {
+                    self.emit_move(11, 0)?; // preserve numeric FN result
+                    self.emit_reclaim_call_args(allocated_inputs)?;
+                    self.emit_move(0, 11)?;
+                }
                 if reg != 0 {
                     self.emit_move(reg, 0)?;
                 }
             }
             Expr::Var(name) => {
-                let slot = *self.slots.get(&name.to_ascii_uppercase()).ok_or_else(|| {
-                    BasicError::new(format!("ARM compiler: unknown variable {name}"))
-                })?;
-                self.emit_load(reg, slot)?;
+                let key = name.to_ascii_uppercase();
+                if let Some(offset) = self.private_slots.get(&key).copied() {
+                    self.emit_load_private_num(reg, offset)?;
+                } else {
+                    let slot = *self.slots.get(&key).ok_or_else(|| {
+                        BasicError::new(format!("ARM compiler: unknown variable {name}"))
+                    })?;
+                    self.emit_load(reg, slot)?;
+                }
             }
             _ => {
                 return Err(BasicError::new(
@@ -434,9 +543,171 @@ impl Compiler {
             self.emit_add_regs(0, 0, 0);
         }
         let base_offset = (array.base * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
-        self.emit_add_imm(2, 31, base_offset)?;
+        self.emit_add_imm(2, self.stack_pointer_reg(), base_offset)?;
         self.emit_add_regs(2, 2, 0);
         self.emit_load_base(reg, 2)?;
+        Ok(())
+    }
+
+    fn emit_array_element_address(
+        &mut self,
+        name: &str,
+        indices: &[Expr],
+        addr_reg: u32,
+    ) -> Result<()> {
+        if indices.is_empty() || indices.len() > 2 {
+            return Err(BasicError::new(
+                "ARM compiler: array requires 1-D/2-D index",
+            ));
+        }
+        let key = name.to_ascii_uppercase();
+        let array = *self
+            .arrays
+            .get(&key)
+            .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let base_offset = (array.base * slot_size) as u32;
+
+        self.emit_expr(&indices[0], 0)?;
+        if indices.len() == 2 {
+            self.emit_expr(&indices[1], 1)?;
+            self.emit_imm(2, array.stride as i64)?;
+            self.emit_binop(BinOp::Mul, 0, 2)?;
+            self.emit_add_regs(0, 0, 1);
+        }
+        let numeric_shifts = if self.mode == ArmMode::Arm64 { 3 } else { 2 };
+        let shifts = numeric_shifts + usize::from(key.ends_with('$'));
+        for _ in 0..shifts {
+            self.emit_add_regs(0, 0, 0);
+        }
+        self.emit_add_imm(addr_reg, self.stack_pointer_reg(), base_offset)?;
+        self.emit_add_regs(addr_reg, addr_reg, 0);
+        Ok(())
+    }
+
+    fn emit_array_load_string(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        ptr_reg: u32,
+        len_reg: u32,
+    ) -> Result<()> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(BasicError::new(
+                "ARM compiler: string array requires 1-D/2-D index",
+            ));
+        }
+        let array = *self
+            .arrays
+            .get(&name.to_ascii_uppercase())
+            .ok_or_else(|| BasicError::new("ARM compiler: string array"))?;
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let base_offset = (array.base * slot_size) as u32;
+        let addr = 12u32;
+
+        self.emit_expr(&args[0], 0)?; // first index
+        if args.len() == 2 {
+            self.emit_expr(&args[1], 1)?;
+            self.emit_imm(2, array.stride as i64)?;
+            self.emit_binop(BinOp::Mul, 0, 2)?;
+            self.emit_add_regs(0, 0, 1);
+        }
+        // byte offset = element_index * (2 * slot_size)
+        let shifts = if self.mode == ArmMode::Arm64 { 3 } else { 2 } + 1;
+        for _ in 0..shifts {
+            self.emit_add_regs(0, 0, 0);
+        }
+        self.emit_add_imm(addr, self.stack_pointer_reg(), base_offset)?;
+        self.emit_add_regs(addr, addr, 0);
+        self.emit_load_base(ptr_reg, addr)?;
+        self.emit_add_imm(addr, addr, slot_size as u32)?;
+        self.emit_load_base(len_reg, addr)?;
+        Ok(())
+    }
+
+    fn emit_array_store_string(
+        &mut self,
+        name: &str,
+        indices: &[Expr],
+        value: &Expr,
+    ) -> Result<()> {
+        if indices.is_empty() || indices.len() > 2 {
+            return Err(BasicError::new(
+                "ARM compiler: string array requires 1-D/2-D index",
+            ));
+        }
+        let array = *self
+            .arrays
+            .get(&name.to_ascii_uppercase())
+            .ok_or_else(|| BasicError::new("ARM compiler: string array"))?;
+        let saved_cursor = self.temp_cursor;
+        let src_ptr_slot = self.temp_base + self.temp_cursor;
+        let src_len_slot = src_ptr_slot + 1;
+        self.temp_cursor += 2;
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let base_offset = (array.base * slot_size) as u32;
+        let addr = 12u32;
+
+        self.emit_string_value_to(value, 1, 2)?;
+        self.emit_store(1, src_ptr_slot)?;
+        self.emit_store(2, src_len_slot)?;
+        self.emit_expr(&indices[0], 0)?; // first index
+        if indices.len() == 2 {
+            self.emit_expr(&indices[1], 1)?;
+            self.emit_imm(2, array.stride as i64)?;
+            self.emit_binop(BinOp::Mul, 0, 2)?;
+            self.emit_add_regs(0, 0, 1);
+        }
+        let shifts = if self.mode == ArmMode::Arm64 { 3 } else { 2 } + 1;
+        for _ in 0..shifts {
+            self.emit_add_regs(0, 0, 0);
+        }
+        self.emit_add_imm(addr, self.stack_pointer_reg(), base_offset)?;
+        self.emit_add_regs(addr, addr, 0);
+        self.emit_load(1, src_ptr_slot)?;
+        self.emit_store_base(1, addr)?;
+        self.emit_add_imm(addr, addr, slot_size as u32)?;
+        self.emit_load(2, src_len_slot)?;
+        self.emit_store_base(2, addr)?;
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_array_swap(
+        &mut self,
+        left_name: &str,
+        left_indices: &[Expr],
+        right_name: &str,
+        right_indices: &[Expr],
+    ) -> Result<()> {
+        let left_key = left_name.to_ascii_uppercase();
+        let right_key = right_name.to_ascii_uppercase();
+        if left_key.ends_with('$') != right_key.ends_with('$') {
+            return Err(BasicError::new("ARM compiler: SWAP type mismatch"));
+        }
+        let saved_cursor = self.temp_cursor;
+        let temp_slot = self.temp_base + self.temp_cursor;
+        self.temp_cursor += 1;
+
+        self.emit_array_element_address(left_name, left_indices, 12)?;
+        self.emit_store(12, temp_slot)?;
+        self.emit_array_element_address(right_name, right_indices, 12)?;
+        self.emit_load(3, temp_slot)?; // left address
+                                       // right address in 12 -> reg4; output regs3/4 hold left/right addresses.
+        self.emit_move(4, 12)?;
+        let word_count = if left_key.ends_with('$') { 2 } else { 1 };
+        let off = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        for _ in 0..word_count {
+            self.emit_load_base(0, 3)?;
+            self.emit_load_base(1, 4)?;
+            self.emit_store_base(1, 3)?;
+            self.emit_store_base(0, 4)?;
+            if word_count > 1 {
+                self.emit_add_imm(3, 3, off as u32)?;
+                self.emit_add_imm(4, 4, off as u32)?;
+            }
+        }
+        self.temp_cursor = saved_cursor;
         Ok(())
     }
 
@@ -457,7 +728,7 @@ impl Compiler {
             self.emit_add_regs(1, 1, 1);
         }
         let base_offset = (array.base * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
-        self.emit_add_imm(2, 31, base_offset)?;
+        self.emit_add_imm(2, self.stack_pointer_reg(), base_offset)?;
         self.emit_add_regs(2, 2, 1);
         self.emit_store_base(0, 2)?;
         Ok(())
@@ -518,8 +789,11 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_call_args(&mut self, args: &[Expr]) -> Result<()> {
-        if args.iter().any(contains_call) {
+    fn emit_call_args(&mut self, args: &[Expr]) -> Result<Vec<(usize, usize)>> {
+        let mut allocated_string_slots = Vec::new();
+        let has_calls = args.iter().any(contains_call);
+        let has_allocated_strings = args.iter().any(|arg| self.is_allocated_string_expr(arg));
+        if has_calls || has_allocated_strings {
             let base = self.temp_cursor;
             for arg in args {
                 if self.is_string_expr(arg) {
@@ -530,6 +804,9 @@ impl Compiler {
                     let lslot = self.temp_base + self.temp_cursor;
                     self.temp_cursor += 1;
                     self.emit_store(2, lslot)?;
+                    if self.is_allocated_string_expr(arg) {
+                        allocated_string_slots.push((pslot, lslot));
+                    }
                 } else {
                     self.emit_expr(arg, 0)?;
                     let slot = self.temp_base + self.temp_cursor;
@@ -566,12 +843,26 @@ impl Compiler {
                 }
             }
         }
+        Ok(allocated_string_slots)
+    }
+
+    fn emit_reclaim_call_args(&mut self, slots: Vec<(usize, usize)>) -> Result<()> {
+        for (ptr_slot, len_slot) in slots {
+            self.emit_munmap_slots(ptr_slot, len_slot)?;
+        }
         Ok(())
     }
 
     fn emit_slot_addr(&mut self, dst: u32, slot: usize) -> Result<()> {
         let offset = (slot * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
-        self.emit_add_imm(dst, 31, offset)
+        self.emit_add_imm(dst, self.stack_pointer_reg(), offset)
+    }
+
+    fn stack_pointer_reg(&self) -> u32 {
+        match self.mode {
+            ArmMode::Arm64 => 31,
+            ArmMode::Arm32 => 13,
+        }
     }
 
     fn emit_move(&mut self, dst: u32, src: u32) -> Result<()> {
@@ -598,13 +889,45 @@ impl Compiler {
                 );
             }
             ArmMode::Arm32 => {
-                self.emit_word(
-                    0xE28F_0000 | (reg << 12),
-                    format!("add r{}, pc, data+{}", reg, data_offset),
-                );
+                self.emit_word(0xE300_0000 | (reg << 12), format!("movw r{}, #0", reg));
+                self.emit_word(0xE340_0000 | (reg << 12), format!("movt r{}, #0", reg));
             }
         }
         self.data_fixups.push((at, data_offset, reg));
+    }
+
+    fn emit_load_private_pair(&mut self, ptr_reg: u32, len_reg: u32, offset: usize) -> Result<()> {
+        let addr = 12u32;
+        let word = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        self.emit_adr(addr, offset);
+        self.emit_load_base(ptr_reg, addr)?;
+        self.emit_add_imm(addr, addr, word as u32)?;
+        self.emit_load_base(len_reg, addr)?;
+        Ok(())
+    }
+
+    fn emit_store_private_pair(&mut self, ptr_reg: u32, len_reg: u32, offset: usize) -> Result<()> {
+        let addr = 12u32;
+        let word = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        self.emit_adr(addr, offset);
+        self.emit_store_base(ptr_reg, addr)?;
+        self.emit_add_imm(addr, addr, word as u32)?;
+        self.emit_store_base(len_reg, addr)?;
+        Ok(())
+    }
+
+    fn emit_store_string_var(&mut self, name: &str, ptr_reg: u32, len_reg: u32) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_str_slots.get(&key).copied() {
+            self.emit_store_private_pair(ptr_reg, len_reg, offset)?;
+        } else {
+            let slot = *self
+                .str_slots
+                .get(&key)
+                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+            self.emit_store_pair_slot(ptr_reg, len_reg, slot)?;
+        }
+        Ok(())
     }
 
     fn emit_store_pair_slot(&mut self, ptr_reg: u32, len_reg: u32, slot: usize) -> Result<()> {
@@ -613,34 +936,19 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_load_pair_slot(&mut self, ptr_reg: u32, len_reg: u32, slot: usize) -> Result<()> {
-        self.emit_load(ptr_reg, slot)?;
-        self.emit_load(len_reg, slot + 1)?;
-        Ok(())
-    }
-
     fn write_string_var(&mut self, name: &str) -> Result<()> {
-        let slot = *self
-            .str_slots
-            .get(&name.to_ascii_uppercase())
-            .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-        match self.mode {
-            ArmMode::Arm64 => {
-                self.emit_load(1, slot)?; // ptr
-                self.emit_load(2, slot + 1)?; // len
-                self.emit_imm(0, 1)?;
-                self.emit_imm(8, 64)?;
-                self.emit_word(0xD400_0001, "svc #0");
-            }
-            ArmMode::Arm32 => {
-                self.emit_load(1, slot)?;
-                self.emit_load(2, slot + 1)?;
-                self.emit_imm(0, 1)?;
-                self.emit_imm(7, 4)?;
-                self.emit_word(0xEF00_0000, "svc #0");
-            }
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_str_slots.get(&key).copied() {
+            self.emit_load_private_pair(1, 2, offset)?;
+        } else {
+            let slot = *self
+                .str_slots
+                .get(&key)
+                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+            self.emit_load(1, slot)?; // ptr
+            self.emit_load(2, slot + 1)?; // len
         }
-        Ok(())
+        self.emit_write()
     }
 
     fn patch_data(&mut self) -> Result<()> {
@@ -661,14 +969,20 @@ impl Compiler {
                     self.write_word(at, word)?;
                 }
                 ArmMode::Arm32 => {
-                    let d = target as isize - (at as isize + 8);
-                    if !(0..=4095).contains(&d) {
-                        return Err(BasicError::new("ARM compiler: string data out of range"));
-                    }
-                    let word = 0xE28F_0000
-                        | ((self.bytes[at + 2] as u32 & 0xF) << 12)
-                        | (d as u32 & 0xFFF);
-                    self.write_word(at, word)?;
+                    // ARM32 data-processing immediates cannot encode arbitrary PC-relative
+                    // byte offsets. Generated Linux ELFs are linked at 0x400000; use
+                    // absolute addresses in MOVW/MOVT pairs instead.
+                    const ELF_BASE: usize = 0x400_000;
+                    const HEADER_LEN: usize = 52 + 32;
+                    let runtime_target = ELF_BASE + HEADER_LEN + target;
+                    let low = (runtime_target & 0xFFFF) as u32;
+                    let high = ((runtime_target >> 16) & 0xFFFF) as u32;
+                    let movw =
+                        0xE300_0000 | (((low >> 12) & 0xF) << 16) | (reg << 12) | (low & 0xFFF);
+                    let movt =
+                        0xE340_0000 | (((high >> 12) & 0xF) << 16) | (reg << 12) | (high & 0xFFF);
+                    self.write_word(at, movw)?;
+                    self.write_word(at + 4, movt)?;
                 }
             }
         }
@@ -679,11 +993,20 @@ impl Compiler {
 
     fn emit_print(&mut self, items: &[PrintItem], newline: bool) -> Result<()> {
         for item in items {
-            if item.sep == PrintSep::Comma {
-                return Err(BasicError::new(
-                    "ARM compiler: comma PRINT is not native yet",
-                ));
-            }
+            let root_allocated_output = self.is_allocated_string_expr(&item.expr);
+            match &item.expr {
+                Expr::Binary(BinOp::Add, left, right)
+                    if self.is_string_expr(left) || self.is_string_expr(right) =>
+                {
+                    true
+                }
+                Expr::Call(name, args)
+                    if name.eq_ignore_ascii_case("STRING$") && args.len() == 2 =>
+                {
+                    true
+                }
+                _ => false,
+            };
             match &item.expr {
                 Expr::Str(text) => self.write_string(text)?,
                 Expr::Var(name) if name.ends_with('$') => self.write_string_var(name)?,
@@ -691,10 +1014,20 @@ impl Compiler {
                     self.emit_expr(&args[0], 0)?;
                     self.emit_print_chr()?;
                 }
+                expr if self.is_string_expr(expr) => {
+                    self.emit_string_value(expr)?; // ptr in 1, len in 2
+                    self.emit_write()?;
+                }
                 expr => {
                     self.emit_expr(expr, 0)?;
                     self.emit_print_int()?;
                 }
+            }
+            if root_allocated_output {
+                self.emit_munmap_output()?;
+            }
+            if item.sep == PrintSep::Comma {
+                self.emit_pad_to_zone()?;
             }
         }
         if newline {
@@ -706,22 +1039,183 @@ impl Compiler {
     fn write_string(&mut self, text: &str) -> Result<()> {
         let offset = self.data.len();
         self.data.extend_from_slice(text.as_bytes());
+        self.emit_adr(1, offset);
+        self.emit_imm(2, text.len() as i64)?;
+        self.emit_write()
+    }
+
+    fn emit_munmap_regs(&mut self, ptr_reg: u32, len_reg: u32, result_reg: u32) -> Result<()> {
+        let skip = self.new_label();
+        let done = self.new_label();
+        // Preserve result_reg (usually already contains output length) across munmap.
+        self.emit_move(11, result_reg)?;
+        self.emit_cmp_imm(len_reg, 0);
+        self.emit_bcond_label(0, skip); // len==0 output is not heap allocated
+        self.emit_move(0, ptr_reg)?;
+        self.emit_move(1, len_reg)?;
         match self.mode {
             ArmMode::Arm64 => {
-                self.emit_imm(0, 1)?;
-                self.emit_adr(1, offset);
-                self.emit_imm(2, text.len() as i64)?;
+                self.emit_imm(8, 215)?;
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(7, 91)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_branch(done);
+        self.place_label(skip);
+        self.place_label(done);
+        self.emit_move(result_reg, 11)?;
+        Ok(())
+    }
+
+    fn emit_munmap_slots(&mut self, ptr_slot: usize, len_slot: usize) -> Result<()> {
+        let skip = self.new_label();
+        let done = self.new_label();
+        self.emit_load(0, ptr_slot)?;
+        self.emit_load(1, len_slot)?;
+        self.emit_cmp_imm(1, 0);
+        self.emit_bcond_label(0, skip); // len==0 output is not heap allocated
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(8, 215)?; // __NR_munmap
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(7, 91)?; // __NR_munmap
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_branch(done);
+        self.place_label(skip);
+        self.place_label(done);
+        Ok(())
+    }
+
+    fn emit_munmap_output(&mut self) -> Result<()> {
+        // regs10/11 hold original output ptr/len saved by emit_write.
+        let skip = self.new_label();
+        let done = self.new_label();
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xF100_017F, "cmp x11, #0"),
+            ArmMode::Arm32 => self.emit_word(0xE35B_0000, "cmp r11, #0"),
+        }
+        self.emit_bcond_label(0, skip); // len==0 output is not heap allocated
+        self.emit_move(0, 10)?;
+        self.emit_move(1, 11)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(8, 215)?; // __NR_munmap
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(7, 91)?; // __NR_munmap
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_branch(done);
+        self.place_label(skip);
+        self.place_label(done);
+        Ok(())
+    }
+
+    fn emit_pad_to_zone(&mut self) -> Result<()> {
+        let spaces_ready = self.new_label();
+        let space_emit = self.new_label();
+        let space_done = self.new_label();
+        let space_offset = self.data.len();
+        self.data.push(b' ');
+
+        // spaces = 8 - (current_column %8); current_column is kept modulo 8.
+        self.emit_adr(3, 0); // output-column reserved byte
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0066, "ldrb w6, [x3]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D3_6000, "ldrb r6, [r3]"),
+        }
+        self.emit_imm(12, 8)?; // spaces in reg12
+        self.emit_cmp_imm(6, 0);
+        self.emit_bcond_label(0, spaces_ready); // eq
+        self.emit_sub_regs(12, 12, 6);
+        self.place_label(spaces_ready);
+        self.place_label(space_emit);
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0, space_done);
+        self.emit_adr(1, space_offset);
+        self.emit_imm(2, 1)?;
+        self.emit_write()?;
+        self.emit_sub_imm(12, 12, 1)?;
+        self.emit_branch(space_emit);
+        self.place_label(space_done);
+        Ok(())
+    }
+
+    fn emit_write(&mut self) -> Result<()> {
+        // input regs1/2 = ptr/len. Track output column modulo 8 for PRINT commas.
+        let scan = self.new_label();
+        let scan_done = self.new_label();
+        let check_newline = self.new_label();
+        let increment = self.new_label();
+        let not_wrapped = self.new_label();
+        let advance = self.new_label();
+        let output_column_offset = 0usize;
+
+        self.emit_move(10, 1)?;
+        self.emit_move(11, 2)?; // preserve output ptr/len
+        self.emit_imm(0, 1)?; // fd
+        match self.mode {
+            ArmMode::Arm64 => {
                 self.emit_imm(8, 64)?;
                 self.emit_word(0xD400_0001, "svc #0");
             }
             ArmMode::Arm32 => {
-                self.emit_imm(0, 1)?;
-                self.emit_adr(1, offset);
-                self.emit_imm(2, text.len() as i64)?;
                 self.emit_imm(7, 4)?;
                 self.emit_word(0xEF00_0000, "svc #0");
             }
         }
+
+        self.emit_move(1, 10)?;
+        self.emit_move(2, 11)?;
+        self.emit_adr(4, output_column_offset); // reserved output-column byte
+        self.place_label(scan);
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0, scan_done);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0023, "ldrb w3, [x1]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D1_3000, "ldrb r3, [r1]"),
+        }
+        self.emit_cmp_imm(3, 10); // '\n'
+        self.emit_bcond_label(1, check_newline); // ne
+                                                 // newline resets output column to zero
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3900_009F, "strb wzr, [x4]"),
+            ArmMode::Arm32 => {
+                self.emit_word(0xE3A0_5000, "mov r5, #0");
+                self.emit_word(0xE5C4_5000, "strb r5, [r4]");
+            }
+        }
+        self.emit_branch(advance);
+        self.place_label(check_newline);
+        self.emit_branch(increment);
+        self.place_label(increment);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0085, "ldrb w5, [x4]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D4_5000, "ldrb r5, [r4]"),
+        }
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_cmp_imm(5, 8);
+        self.emit_bcond_label(1, not_wrapped); // ne
+        self.emit_imm(5, 0)?;
+        self.place_label(not_wrapped);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3900_0085, "strb w5, [x4]"),
+            ArmMode::Arm32 => self.emit_word(0xE5C4_5000, "strb r5, [r4]"),
+        }
+        self.place_label(advance);
+        self.emit_add_imm(1, 1, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_branch(scan);
+        self.place_label(scan_done);
         Ok(())
     }
 
@@ -733,129 +1227,383 @@ impl Compiler {
     }
 
     fn emit_print_int_arm64(&mut self) -> Result<()> {
-        // input: x0 = value. clobbers x1-x6,x8.
-        // Build decimal string at [sp .. sp+40), write via syscall.
-        let is_neg = self.new_label();
-        let digits = self.new_label();
-        let loop_div = self.new_label();
-        let done = self.new_label();
-        let write_it = self.new_label();
-        let not_zero = self.new_label();
-        let has_digits = self.new_label();
-        let no_minus = self.new_label();
-        // x6=end ptr, x5=cur ptr
-        self.emit_add_imm(6, 31, 40)?; // x6 = sp + 40
-        self.emit_word(0xAA06_03E5, "mov x5, x6"); // mov x5, x6
-        self.emit_imm(4, 0)?; // x4 = sign
-        self.emit_word(0xF100_001F, "cmp x0, #0");
-        self.emit_bcond_label(0xB, is_neg); // lt
-        self.emit_branch(digits);
-        self.place_label(is_neg);
-        self.emit_imm(4, 1)?;
-        self.emit_word(0xCB00_03E0, "neg x0, x0");
-        self.emit_branch(digits);
-        self.place_label(digits);
-        // if x0 == 0
-        self.emit_word(0xF100_001F, "cmp x0, #0");
-        self.emit_bcond_label(1, not_zero); // ne
-                                            // if no digits yet emit '0'
-        self.emit_word(0xEB06_00BF, "cmp x5, x6");
-        self.emit_bcond_label(1, has_digits); // ne => has digits
-        self.emit_sub_imm(5, 5, 1)?;
-        self.emit_imm(2, b'0' as i64)?;
-        self.emit_word(0x3900_00A2, "strb w2, [x5]");
-        self.emit_branch(has_digits);
-        self.place_label(not_zero);
-        self.place_label(loop_div);
-        self.emit_word(0xF100_001F, "cmp x0, #0");
-        self.emit_bcond_label(0, done); // eq
-        self.emit_imm(3, 10)?;
-        self.emit_word(0x9AC3_0C01, "udiv x1, x0, x3"); // x1 = x0/10
-        self.emit_word(0x9B03_0822, "msub x2, x1, x3, x0"); // rem
-        self.emit_add_imm(2, 2, b'0' as u32)?;
-        self.emit_sub_imm(5, 5, 1)?;
-        self.emit_word(0x3900_00A2, "strb w2, [x5]");
-        self.emit_word(0xAA01_03E0, "mov x0, x1");
-        self.emit_branch(loop_div);
-        self.place_label(done);
-        self.place_label(has_digits);
-        // minus?
-        self.emit_word(0xF100_009F, "cmp x4, #0");
-        self.emit_bcond_label(0, no_minus); // eq
-        self.emit_sub_imm(5, 5, 1)?;
-        self.emit_imm(2, b'-' as i64)?;
-        self.emit_word(0x3900_00A2, "strb w2, [x5]");
-        self.place_label(no_minus);
-        self.place_label(write_it);
-        // write(1, x5, x6-x5)
-        self.emit_word(0xCB05_00C2, "sub x2, x6, x5");
-        self.emit_word(0xAA05_03E1, "mov x1, x5");
-        self.emit_imm(0, 1)?;
-        self.emit_imm(8, 64)?;
-        self.emit_word(0xD400_0001, "svc #0");
-        Ok(())
+        self.emit_int_to_string()?; // ptr in 1, len in 2
+        self.emit_write()
     }
 
     fn emit_print_int_arm32(&mut self) -> Result<()> {
-        // input r0=value. clobbers r1-r7.
-        let is_neg = self.new_label();
-        let digits = self.new_label();
-        let loop_div = self.new_label();
-        let done = self.new_label();
-        let not_zero = self.new_label();
-        let has_digits = self.new_label();
-        let no_minus = self.new_label();
-        let write_it = self.new_label();
-        // r6=end ptr = sp+40, r5=cur
-        self.emit_add_imm(6, 13, 40)?; // add r6, sp, #40
-        self.emit_word(0xE1A0_5006, "mov r5, r6");
-        self.emit_imm(4, 0)?; // sign flag
-        self.emit_word(0xE350_0000, "cmp r0, #0");
-        self.emit_bcond_label(0xB, is_neg); // lt
-        self.emit_branch(digits);
-        self.place_label(is_neg);
-        self.emit_imm(4, 1)?;
-        self.emit_word(0xE260_0000, "rsb r0, r0, #0"); // neg
-        self.emit_branch(digits);
-        self.place_label(digits);
-        self.emit_word(0xE350_0000, "cmp r0, #0");
-        self.emit_bcond_label(1, not_zero); // ne
-        self.emit_word(0xE155_0006, "cmp r5, r6");
-        self.emit_bcond_label(1, has_digits); // ne
-        self.emit_sub_imm(5, 5, 1)?;
-        self.emit_imm(2, b'0' as i64)?;
-        self.emit_word(0xE5C5_2000, "strb r2, [r5]"); // strb r2,[r5]
-        self.emit_branch(has_digits);
-        self.place_label(not_zero);
-        self.place_label(loop_div);
-        self.emit_word(0xE350_0000, "cmp r0, #0");
-        self.emit_bcond_label(0, done); // eq
-        self.emit_imm(3, 10)?;
-        // r1 = r0 / 10 (unsigned ok for positive)
-        self.emit_word(0xE730_F310, "udiv r1, r0, r3");
-        // r2 = r0 - r1*r3 (remainder)
-        self.emit_word(0xE060_2391, "mls r2, r1, r3, r0");
-        self.emit_add_imm(2, 2, b'0' as u32)?;
-        self.emit_sub_imm(5, 5, 1)?;
-        self.emit_word(0xE5C5_2000, "strb r2, [r5]");
-        self.emit_word(0xE1A0_0001, "mov r0, r1");
-        self.emit_branch(loop_div);
-        self.place_label(done);
-        self.place_label(has_digits);
-        self.emit_word(0xE354_0000, "cmp r4, #0");
-        self.emit_bcond_label(0, no_minus); // eq
-        self.emit_sub_imm(5, 5, 1)?;
-        self.emit_imm(2, b'-' as i64)?;
-        self.emit_word(0xE5C5_2000, "strb r2, [r5]");
-        self.place_label(no_minus);
-        self.place_label(write_it);
-        // r2 = r6-r5, r1=r5, r0=1, r7=4, svc
-        self.emit_word(0xE046_2005, "sub r2, r6, r5");
-        self.emit_word(0xE1A0_1005, "mov r1, r5");
-        self.emit_imm(0, 1)?;
-        self.emit_imm(7, 4)?;
-        self.emit_word(0xEF00_0000, "svc #0");
+        self.emit_int_to_string()?;
+        self.emit_write()
+    }
+
+    fn emit_int_to_string(&mut self) -> Result<()> {
+        // input: x0/r0 = value. output: ptr in 1, len in 2. clobbers 0,3,4,5,6.
+        let data_offset = self.data.len();
+        self.data.extend_from_slice(&[0; 40]);
+        let min_literal_offset = self.data.len();
+        let min_literal = match self.mode {
+            ArmMode::Arm32 => i32::MIN.to_string(),
+            ArmMode::Arm64 => i64::MIN.to_string(),
+        };
+        self.data.extend_from_slice(min_literal.as_bytes());
+        let min_value = match self.mode {
+            ArmMode::Arm32 => i32::MIN as i64,
+            ArmMode::Arm64 => i64::MIN,
+        };
+        match self.mode {
+            ArmMode::Arm64 => {
+                let is_neg = self.new_label();
+                let digits = self.new_label();
+                let loop_div = self.new_label();
+                let done = self.new_label();
+                let not_zero = self.new_label();
+                let has_digits = self.new_label();
+                let no_minus = self.new_label();
+                let write_it = self.new_label();
+                let min_literal_label = self.new_label();
+                let write_it_done = self.new_label();
+                // Handle integer minimum before negation; negating it would overflow.
+                self.emit_imm(3, min_value)?;
+                self.emit_cmp_reg(0, 3);
+                self.emit_bcond_label(0, min_literal_label); // eq
+                self.emit_adr(6, data_offset + 40); // end
+                self.emit_move(5, 6)?;
+                self.emit_imm(4, 0)?;
+                self.emit_word(0xF100_001F, "cmp x0, #0");
+                self.emit_bcond_label(0xB, is_neg);
+                self.emit_branch(digits);
+                self.place_label(is_neg);
+                self.emit_imm(4, 1)?;
+                self.emit_word(0xCB00_03E0, "neg x0, x0");
+                self.emit_branch(digits);
+                self.place_label(digits);
+                self.emit_word(0xF100_001F, "cmp x0, #0");
+                self.emit_bcond_label(1, not_zero);
+                self.emit_word(0xEB06_00BF, "cmp x5, x6");
+                self.emit_bcond_label(1, has_digits);
+                self.emit_sub_imm(5, 5, 1)?;
+                self.emit_imm(2, b'0' as i64)?;
+                self.emit_word(0x3900_00A2, "strb w2, [x5]");
+                self.emit_branch(has_digits);
+                self.place_label(not_zero);
+                self.place_label(loop_div);
+                self.emit_word(0xF100_001F, "cmp x0, #0");
+                self.emit_bcond_label(0, done);
+                self.emit_imm(3, 10)?;
+                self.emit_word(0x9AC3_0801, "udiv x1, x0, x3");
+                self.emit_word(0x9B03_8022, "msub x2, x1, x3, x0");
+                self.emit_add_imm(2, 2, b'0' as u32)?;
+                self.emit_sub_imm(5, 5, 1)?;
+                self.emit_word(0x3900_00A2, "strb w2, [x5]");
+                self.emit_word(0xAA01_03E0, "mov x0, x1");
+                self.emit_branch(loop_div);
+                self.place_label(done);
+                self.place_label(has_digits);
+                self.emit_word(0xF100_009F, "cmp x4, #0");
+                self.emit_bcond_label(0, no_minus);
+                self.emit_sub_imm(5, 5, 1)?;
+                self.emit_imm(2, b'-' as i64)?;
+                self.emit_word(0x3900_00A2, "strb w2, [x5]");
+                self.place_label(no_minus);
+                self.place_label(write_it);
+                // ptr=x5, len=x6-x5
+                self.emit_word(0xCB05_00C2, "sub x2, x6, x5");
+                self.emit_word(0xAA05_03E1, "mov x1, x5");
+                self.emit_branch(write_it_done);
+                self.place_label(min_literal_label);
+                self.emit_adr(1, min_literal_offset);
+                self.emit_imm(2, min_literal.len() as i64)?;
+                self.place_label(write_it_done);
+            }
+            ArmMode::Arm32 => {
+                let is_neg = self.new_label();
+                let digits = self.new_label();
+                let loop_div = self.new_label();
+                let done = self.new_label();
+                let not_zero = self.new_label();
+                let has_digits = self.new_label();
+                let no_minus = self.new_label();
+                let write_it = self.new_label();
+                let min_literal_label = self.new_label();
+                let write_it_done = self.new_label();
+                self.emit_imm(3, min_value)?;
+                self.emit_cmp_reg(0, 3);
+                self.emit_bcond_label(0, min_literal_label); // eq
+                self.emit_adr(6, data_offset + 40); // end
+                self.emit_move(5, 6)?;
+                self.emit_imm(4, 0)?;
+                self.emit_word(0xE350_0000, "cmp r0, #0");
+                self.emit_bcond_label(0xB, is_neg);
+                self.emit_branch(digits);
+                self.place_label(is_neg);
+                self.emit_imm(4, 1)?;
+                self.emit_word(0xE260_0000, "rsb r0, r0, #0");
+                self.emit_branch(digits);
+                self.place_label(digits);
+                self.emit_word(0xE350_0000, "cmp r0, #0");
+                self.emit_bcond_label(1, not_zero);
+                self.emit_word(0xE155_0006, "cmp r5, r6");
+                self.emit_bcond_label(1, has_digits);
+                self.emit_sub_imm(5, 5, 1)?;
+                self.emit_imm(2, b'0' as i64)?;
+                self.emit_word(0xE5C5_2000, "strb r2, [r5]");
+                self.emit_branch(has_digits);
+                self.place_label(not_zero);
+                self.place_label(loop_div);
+                self.emit_word(0xE350_0000, "cmp r0, #0");
+                self.emit_bcond_label(0, done);
+                self.emit_imm(3, 10)?;
+                self.emit_word(0xE731_F310, "udiv r1, r0, r3");
+                self.emit_word(0xE062_0391, "mls r2, r1, r3, r0");
+                self.emit_add_imm(2, 2, b'0' as u32)?;
+                self.emit_sub_imm(5, 5, 1)?;
+                self.emit_word(0xE5C5_2000, "strb r2, [r5]");
+                self.emit_word(0xE1A0_0001, "mov r0, r1");
+                self.emit_branch(loop_div);
+                self.place_label(done);
+                self.place_label(has_digits);
+                self.emit_word(0xE354_0000, "cmp r4, #0");
+                self.emit_bcond_label(0, no_minus);
+                self.emit_sub_imm(5, 5, 1)?;
+                self.emit_imm(2, b'-' as i64)?;
+                self.emit_word(0xE5C5_2000, "strb r2, [r5]");
+                self.place_label(no_minus);
+                self.place_label(write_it);
+                self.emit_word(0xE046_2005, "sub r2, r6, r5");
+                self.emit_word(0xE1A0_1005, "mov r1, r5");
+                self.emit_branch(write_it_done);
+                self.place_label(min_literal_label);
+                self.emit_adr(1, min_literal_offset);
+                self.emit_imm(2, min_literal.len() as i64)?;
+                self.place_label(write_it_done);
+            }
+        }
         Ok(())
+    }
+
+    fn emit_cmp_imm(&mut self, reg: u32, imm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xF100_0000 | (imm << 10) | (reg << 5) | 31,
+                format!("cmp x{}, #{}", reg, imm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE350_0000 | (reg << 16) | imm,
+                format!("cmp r{}, #{}", reg, imm),
+            ),
+        }
+    }
+
+    fn emit_val(&mut self, source: &Expr, reg: u32) -> Result<()> {
+        // Native integer VAL: optional leading/trailing spaces, optional +/- sign,
+        // and one or more decimal digits. Invalid input returns zero. Parsing is
+        // bounded by the supplied string length; no NUL terminator is required.
+        let leading = self.new_label();
+        let check_sign = self.new_label();
+        let consume_plus = self.new_label();
+        let consume_minus = self.new_label();
+        let digits_start = self.new_label();
+        let digit = self.new_label();
+        let digits_done = self.new_label();
+        let trailing = self.new_label();
+        let valid = self.new_label();
+        let no_neg = self.new_label();
+        let invalid = self.new_label();
+        let done = self.new_label();
+        let source_is_allocated = self.is_allocated_string_expr(source);
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let source_ptr_slot = base;
+        let source_len_slot = base + 1;
+        if source_is_allocated {
+            self.temp_cursor += 2;
+        }
+
+        self.emit_string_value_to(source, 1, 2)?; // ptr=1, len=2
+        if source_is_allocated {
+            self.emit_store(1, source_ptr_slot)?;
+            self.emit_store(2, source_len_slot)?;
+        }
+        self.emit_imm(3, 0)?; // scratch byte
+        self.emit_imm(4, 0)?; // seen_digits
+        self.emit_imm(5, 0)?; // accumulated value
+        self.emit_imm(7, 0)?; // negative flag
+
+        self.place_label(leading);
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0, invalid); // empty / no input
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0023, "ldrb w3, [x1]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D1_3000, "ldrb r3, [r1]"),
+        }
+        self.emit_cmp_imm(3, 32); // space
+        self.emit_bcond_label(1, check_sign); // ne
+        self.emit_add_imm(1, 1, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_branch(leading);
+
+        self.place_label(check_sign);
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0, invalid);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0023, "ldrb w3, [x1]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D1_3000, "ldrb r3, [r1]"),
+        }
+        self.emit_cmp_imm(3, 43); // +
+        self.emit_bcond_label(0, consume_plus); // eq
+        self.emit_cmp_imm(3, 45); // -
+        self.emit_bcond_label(0, consume_minus); // eq
+        self.emit_branch(digits_start);
+
+        self.place_label(consume_plus);
+        self.emit_add_imm(1, 1, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_branch(digits_start);
+
+        self.place_label(consume_minus);
+        self.emit_add_imm(1, 1, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_imm(7, 1)?;
+        self.emit_branch(digits_start);
+
+        self.place_label(digits_start);
+        self.place_label(digit);
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0, digits_done); // no more bytes
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0023, "ldrb w3, [x1]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D1_3000, "ldrb r3, [r1]"),
+        }
+        self.emit_cmp_imm(3, 48); // '0'
+        self.emit_bcond_label(0xB, digits_done); // lt
+        self.emit_cmp_imm(3, 57); // '9'
+        self.emit_bcond_label(0xC, digits_done); // gt
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xD100_C063, "sub x3, x3, #48"),
+            ArmMode::Arm32 => self.emit_word(0xE243_3030, "sub r3, r3, #48"),
+        }
+        // Checked accumulation: reject overflow instead of wrapping.
+        // Accumulate magnitude; negative output may permit one extra
+        // (for integer MIN). Compare magnitude with unsigned conditions.
+        let max_value = match self.mode {
+            ArmMode::Arm32 => i32::MAX as i64,
+            ArmMode::Arm64 => i64::MAX,
+        };
+        let check_positive_overflow = self.new_label();
+        let check_negative_overflow = self.new_label();
+        let value_checked = self.new_label();
+        self.emit_cmp_imm(7, 0); // negative sign?
+        self.emit_bcond_label(1, check_negative_overflow); // ne
+        self.emit_branch(check_positive_overflow);
+
+        self.place_label(check_positive_overflow);
+        let positive_div10 = (max_value as u64 / 10) as i64;
+        let positive_mod10 = (max_value as u64 % 10) as u32;
+        self.emit_imm(8, positive_div10)?;
+        self.emit_cmp_reg(5, 8);
+        self.emit_bcond_label(8, invalid); // unsigned hi
+        self.emit_bcond_label(1, value_checked); // ne => below boundary
+        self.emit_cmp_imm(3, positive_mod10);
+        self.emit_bcond_label(8, invalid); // unsigned hi
+        self.emit_branch(value_checked);
+
+        self.place_label(check_negative_overflow);
+        let negative_limit = max_value as u64 + 1;
+        let negative_div10 = (negative_limit / 10) as i64;
+        let negative_mod10 = (negative_limit % 10) as u32;
+        self.emit_imm(8, negative_div10)?;
+        self.emit_cmp_reg(5, 8);
+        self.emit_bcond_label(8, invalid); // unsigned hi
+        let check_negative_last_digit = self.new_label();
+        let _ = check_negative_last_digit; // no separate label needed; equality falls through
+                                           // If accumulated == boundary/10, check boundary%10; otherwise proceed.
+        self.emit_bcond_label(1, value_checked); // ne => below boundary
+        self.emit_cmp_imm(3, negative_mod10);
+        self.emit_bcond_label(8, invalid); // unsigned hi
+        self.emit_branch(value_checked);
+
+        self.place_label(value_checked);
+
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(6, 10)?;
+                self.emit_word(0x9B06_7CA5, "mul x5, x5, x6");
+                self.emit_word(0x8B03_00A5, "add x5, x5, x3");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(6, 10)?;
+                self.emit_word(0xE005_0695, "mul r5, r5, r6");
+                self.emit_word(0xE085_5003, "add r5, r5, r3");
+            }
+        }
+
+        self.emit_imm(4, 1)?; // seen_digits
+        self.emit_add_imm(1, 1, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_branch(digit);
+
+        self.place_label(digits_done);
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, invalid); // no digits
+
+        self.place_label(trailing);
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0, valid); // reached end
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0023, "ldrb w3, [x1]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D1_3000, "ldrb r3, [r1]"),
+        }
+        self.emit_cmp_imm(3, 32); // space
+        self.emit_bcond_label(1, invalid); // ne
+        self.emit_add_imm(1, 1, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_branch(trailing);
+
+        self.place_label(valid);
+        self.emit_cmp_imm(7, 0);
+        self.emit_bcond_label(0, no_neg); // eq
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xCB05_03E5, "neg x5, x5"),
+            ArmMode::Arm32 => self.emit_word(0xE265_5000, "rsb r5, r5, #0"),
+        }
+        self.place_label(no_neg);
+        if reg != 5 {
+            self.emit_move(reg, 5)?;
+        }
+        self.emit_branch(done);
+
+        self.place_label(invalid);
+        self.emit_imm(reg, 0)?;
+        self.place_label(done);
+
+        if source_is_allocated {
+            self.emit_move(11, reg)?; // preserve numeric result
+            self.emit_munmap_slots(source_ptr_slot, source_len_slot)?;
+            self.emit_move(reg, 11)?;
+        }
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_print_chr(&mut self) -> Result<()> {
+        // input: r0/x0 = char code. write 1 byte from reserved data.
+        let data_offset = self.data.len();
+        self.data.push(0);
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_adr(3, data_offset);
+                self.emit_word(0x3900_0060, "strb w0, [x3]");
+                self.emit_move(1, 3)?; // buf
+                self.emit_imm(2, 1)?; // len
+            }
+            ArmMode::Arm32 => {
+                self.emit_adr(3, data_offset);
+                self.emit_word(0xE5C3_0000, "strb r0, [r3]");
+                self.emit_move(1, 3)?;
+                self.emit_imm(2, 1)?;
+            }
+        }
+        self.emit_write()
     }
 
     fn emit_bcond_label(&mut self, cond: u32, label: usize) {
@@ -880,30 +1628,6 @@ impl Compiler {
             kind: FixupKind::Cond(cond),
             reg: 0,
         });
-    }
-
-    fn emit_print_chr(&mut self) -> Result<()> {
-        // input: r0/x0 = char code. write 1 byte from stack.
-        match self.mode {
-            ArmMode::Arm64 => {
-                // store byte at [sp]
-                self.emit_word(0x3900_03E0, "strb w0, [sp]");
-                self.emit_imm(0, 1)?; // fd
-                self.emit_word(0x9100_03E1, "mov x1, sp"); // buf
-                self.emit_imm(2, 1)?; // len
-                self.emit_imm(8, 64)?; // write
-                self.emit_word(0xD400_0001, "svc #0");
-            }
-            ArmMode::Arm32 => {
-                self.emit_word(0xE5CD_0000, "strb r0, [sp]");
-                self.emit_imm(0, 1)?;
-                self.emit_word(0xE1A0_100D, "mov r1, sp");
-                self.emit_imm(2, 1)?;
-                self.emit_imm(7, 4)?;
-                self.emit_word(0xEF00_0000, "svc #0");
-            }
-        }
-        Ok(())
     }
 
     fn emit_sub_imm(&mut self, dst: u32, src: u32, imm: u32) -> Result<()> {
@@ -947,12 +1671,651 @@ impl Compiler {
         }
     }
 
+    fn string_fn_key(name: &str) -> String {
+        let upper = name.to_ascii_uppercase();
+        upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_")
+    }
+
+    fn is_string_fn(&self, name: &str) -> bool {
+        let key = Self::string_fn_key(name);
+        key.ends_with('$') && self.functions.contains_key(&key)
+    }
+
     fn is_string_expr(&self, expr: &Expr) -> bool {
-        matches!(expr, Expr::Str(_)) || matches!(expr, Expr::Var(n) if n.ends_with('$'))
+        matches!(expr, Expr::Str(_))
+            || matches!(expr, Expr::Var(n) if n.ends_with('$'))
+            || matches!(expr, Expr::Call(name, _) if self.is_string_fn(name))
+            || matches!(
+                expr,
+                Expr::Call(name, args)
+                    if name.ends_with('$')
+                        && self.arrays.contains_key(&name.to_ascii_uppercase())
+                        && (args.len() == 1 || args.len() == 2)
+            )
+            || matches!(
+                expr,
+                Expr::Binary(BinOp::Add, left, right)
+                    if self.is_string_expr(left) || self.is_string_expr(right)
+            )
+            || matches!(expr, Expr::Call(name, args) if name.eq_ignore_ascii_case("STR$") && args.len() == 1)
+            || matches!(expr, Expr::Call(name, args) if name.eq_ignore_ascii_case("CHR$") && args.len() == 1)
+            || matches!(expr, Expr::Call(name, args) if name.eq_ignore_ascii_case("STRING$") && args.len() == 2)
+            || matches!(
+                expr,
+                Expr::Call(name, args)
+                    if (name.eq_ignore_ascii_case("LEFT$") && args.len() == 2)
+                        || (name.eq_ignore_ascii_case("RIGHT$") && args.len() == 2)
+                        || (name.eq_ignore_ascii_case("MID$")
+                            && (args.len() == 2 || args.len() == 3))
+            )
+    }
+
+    fn is_allocated_string_expr(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Call(name, _) if self.is_allocated_string_fn(name))
+            || matches!(
+                expr,
+                Expr::Binary(BinOp::Add, left, right)
+                    if self.is_string_expr(left) || self.is_string_expr(right)
+            )
+            || matches!(
+                expr,
+                Expr::Call(name, args)
+                    if name.eq_ignore_ascii_case("STRING$") && args.len() == 2
+            )
+            || matches!(
+                expr,
+                Expr::Call(name, args)
+                    if (name.eq_ignore_ascii_case("LEFT$")
+                        && args.len() == 2
+                        && self.is_allocated_string_expr(&args[0]))
+                        || (name.eq_ignore_ascii_case("RIGHT$")
+                            && args.len() == 2
+                            && self.is_allocated_string_expr(&args[0]))
+                        || (name.eq_ignore_ascii_case("MID$")
+                            && (args.len() == 2 || args.len() == 3)
+                            && self.is_allocated_string_expr(&args[0]))
+            )
+    }
+
+    fn is_allocated_string_fn(&self, name: &str) -> bool {
+        let key = Self::string_fn_key(name);
+        key.ends_with('$') && self.allocated_string_fns.contains(&key)
+    }
+
+    fn emit_cmp_reg(&mut self, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xEB00_001F | (rm << 16) | (rn << 5),
+                format!("cmp x{}, x{}", rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE150_0000 | (rn << 16) | rm,
+                format!("cmp r{}, r{}", rn, rm),
+            ),
+        }
+    }
+
+    fn emit_sub_regs(&mut self, dst: u32, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xCB00_0000 | (rm << 16) | (rn << 5) | dst,
+                format!("sub x{}, x{}, x{}", dst, rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE040_0000 | (rn << 16) | (dst << 12) | rm,
+                format!("sub r{}, r{}, r{}", dst, rn, rm),
+            ),
+        }
     }
 
     fn emit_string_value(&mut self, expr: &Expr) -> Result<()> {
         self.emit_string_value_to(expr, 1, 2)
+    }
+
+    fn emit_concat(&mut self, left: &Expr, right: &Expr) -> Result<()> {
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let left_ptr_slot = base;
+        let left_len_slot = base + 1;
+        let right_ptr_slot = base + 2;
+        let right_len_slot = base + 3;
+        let total_len_slot = base + 4;
+        self.temp_cursor += 5;
+
+        self.emit_string_value_to(left, 1, 2)?;
+        self.emit_store(1, left_ptr_slot)?;
+        self.emit_store(2, left_len_slot)?;
+        self.emit_string_value_to(right, 1, 2)?;
+        self.emit_store(1, right_ptr_slot)?;
+        self.emit_store(2, right_len_slot)?;
+
+        // total output length in scratch reg6, preserved on stack
+        self.emit_load(6, left_len_slot)?;
+        self.emit_load(7, right_len_slot)?;
+        self.emit_add_regs(6, 6, 7);
+        self.emit_store(6, total_len_slot)?;
+
+        let alloc_done = self.new_label();
+        let empty_done = self.new_label();
+        self.emit_cmp_imm(6, 0);
+        self.emit_bcond_label(0, empty_done); // eq: empty output
+                                              // allocate output_len bytes with Linux anonymous mmap.
+        self.emit_imm(0, 0)?; // address hint
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_load(1, total_len_slot)?; // length
+                self.emit_imm(2, 3)?; // PROT_READ | PROT_WRITE
+                self.emit_imm(3, 0x22)?; // MAP_PRIVATE | MAP_ANONYMOUS
+                self.emit_imm(4, -1)?;
+                self.emit_imm(5, 0)?; // offset
+                self.emit_imm(8, 222)?; // __NR_mmap
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_load(1, total_len_slot)?; // length
+                self.emit_imm(2, 3)?; // PROT_READ | PROT_WRITE
+                self.emit_imm(3, 0x22)?; // MAP_PRIVATE | MAP_ANONYMOUS
+                self.emit_imm(4, -1)?;
+                self.emit_imm(5, 0)?; // page offset
+                self.emit_imm(7, 192)?; // __NR_mmap2
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_move(1, 0)?; // output ptr
+        self.emit_branch(alloc_done);
+        self.place_label(empty_done);
+        let empty_offset = self.data.len();
+        self.data.push(0);
+        self.emit_adr(1, empty_offset);
+        self.place_label(alloc_done);
+
+        // output ptr remains in reg1; copy destination is reg6.
+        self.emit_move(6, 1)?;
+        // copy left bytes
+        self.emit_load(3, left_ptr_slot)?;
+        self.emit_load(4, left_len_slot)?;
+        let left_copy = self.new_label();
+        let left_done = self.new_label();
+        self.place_label(left_copy);
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, left_done);
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0x3940_0067, "ldrb w7, [x3]");
+                self.emit_word(0x3900_00C7, "strb w7, [x6]");
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE5D3_7000, "ldrb r7, [r3]");
+                self.emit_word(0xE5C6_7000, "strb r7, [r6]");
+            }
+        }
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_add_imm(6, 6, 1)?;
+        self.emit_sub_imm(4, 4, 1)?;
+        self.emit_branch(left_copy);
+        self.place_label(left_done);
+        if self.is_allocated_string_expr(left) {
+            self.emit_move(11, 1)?; // preserve output ptr
+            self.emit_munmap_slots(left_ptr_slot, left_len_slot)?;
+            self.emit_move(1, 11)?;
+        }
+
+        // copy right bytes after left in output buffer
+        self.emit_load(3, right_ptr_slot)?;
+        self.emit_load(4, right_len_slot)?;
+        let right_copy = self.new_label();
+        let right_done = self.new_label();
+        self.place_label(right_copy);
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, right_done);
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0x3940_0067, "ldrb w7, [x3]");
+                self.emit_word(0x3900_00C7, "strb w7, [x6]");
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE5D3_7000, "ldrb r7, [r3]");
+                self.emit_word(0xE5C6_7000, "strb r7, [r6]");
+            }
+        }
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_add_imm(6, 6, 1)?;
+        self.emit_sub_imm(4, 4, 1)?;
+        self.emit_branch(right_copy);
+        self.place_label(right_done);
+        if self.is_allocated_string_expr(right) {
+            self.emit_move(11, 1)?; // preserve output ptr
+            self.emit_munmap_slots(right_ptr_slot, right_len_slot)?;
+            self.emit_move(1, 11)?;
+        }
+
+        self.emit_load(2, total_len_slot)?; // output len
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_slice(&mut self, name: &str, args: &[Expr]) -> Result<()> {
+        let source = &args[0];
+        let numeric_args = &args[1..];
+        let source_is_allocated = self.is_allocated_string_expr(source);
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let src_ptr_slot = base;
+        let src_len_slot = base + 1;
+        let numeric_base = base + 2;
+        self.temp_cursor += 2 + numeric_args.len();
+
+        self.emit_string_value_to(source, 1, 2)?;
+        self.emit_store(1, src_ptr_slot)?;
+        self.emit_store(2, src_len_slot)?;
+        for (index, arg) in numeric_args.iter().enumerate() {
+            self.emit_expr(arg, 0)?;
+            self.emit_store(0, numeric_base + index)?;
+        }
+
+        self.emit_load(8, src_ptr_slot)?; // source ptr
+        self.emit_load(9, src_len_slot)?; // source len
+        let upper = name.to_ascii_uppercase();
+        if upper == "LEFT$" {
+            self.emit_load(3, numeric_base)?; // requested count
+            let clamp_zero = self.new_label();
+            let clamp_len = self.new_label();
+            let done = self.new_label();
+            self.emit_move(1, 8)?; // output ptr
+            self.emit_cmp_imm(3, 0);
+            self.emit_bcond_label(0xB, clamp_zero); // lt
+            self.emit_cmp_reg(3, 9); // count > source len?
+            self.emit_bcond_label(0xC, clamp_len); // gt
+            self.emit_move(2, 3)?; // output len = count
+            self.emit_branch(done);
+            self.place_label(clamp_zero);
+            self.emit_imm(3, 0)?;
+            self.emit_move(2, 3)?;
+            self.emit_branch(done);
+            self.place_label(clamp_len);
+            self.emit_move(3, 9)?;
+            self.emit_move(2, 3)?;
+            self.place_label(done);
+        } else if upper == "RIGHT$" {
+            self.emit_load(3, numeric_base)?; // requested count
+            let clamp_zero = self.new_label();
+            let clamp_len = self.new_label();
+            let done = self.new_label();
+            self.emit_cmp_imm(3, 0);
+            self.emit_bcond_label(0xB, clamp_zero); // lt
+            self.emit_cmp_reg(3, 9); // count > source len?
+            self.emit_bcond_label(0xC, clamp_len); // gt
+            self.emit_branch(done);
+            self.place_label(clamp_zero);
+            self.emit_imm(3, 0)?;
+            self.emit_branch(done);
+            self.place_label(clamp_len);
+            self.emit_move(3, 9)?;
+            self.place_label(done);
+            self.emit_move(2, 3)?; // output len
+            self.emit_sub_regs(4, 9, 2); // source len - output len
+            self.emit_add_regs(1, 8, 4); // output ptr
+        } else if upper == "MID$" {
+            self.emit_load(3, numeric_base)?; // 1-based start
+            let clamp_start = self.new_label();
+            let begin_clamped = self.new_label();
+            let begin_ok = self.new_label();
+            let clamp_len_zero = self.new_label();
+            let clamp_len_max = self.new_label();
+            let len_done = self.new_label();
+
+            self.emit_cmp_imm(3, 1);
+            self.emit_bcond_label(0xB, clamp_start); // lt
+            self.emit_branch(begin_clamped);
+            self.place_label(clamp_start);
+            self.emit_imm(3, 1)?;
+            self.place_label(begin_clamped);
+            self.emit_sub_imm(4, 3, 1)?; // zero-based begin
+            self.emit_cmp_reg(4, 9); // begin > source len?
+            self.emit_bcond_label(0xD, begin_ok); // le
+            self.emit_move(4, 9)?;
+            self.place_label(begin_ok);
+            self.emit_sub_regs(5, 9, 4); // remaining = source len - begin
+            self.emit_add_regs(1, 8, 4); // output ptr
+            if numeric_args.len() == 2 {
+                self.emit_load(6, numeric_base + 1)?; // requested output len
+                self.emit_cmp_imm(6, 0);
+                self.emit_bcond_label(0xB, clamp_len_zero); // lt
+                self.emit_cmp_reg(6, 5); // requested len > remaining?
+                self.emit_bcond_label(0xC, clamp_len_max); // gt
+                self.emit_branch(len_done);
+                self.place_label(clamp_len_zero);
+                self.emit_imm(6, 0)?;
+                self.emit_branch(len_done);
+                self.place_label(clamp_len_max);
+                self.emit_move(6, 5)?;
+                self.place_label(len_done);
+                self.emit_move(2, 6)?;
+            } else {
+                self.emit_move(2, 5)?;
+            }
+        } else {
+            return Err(BasicError::new("ARM compiler: bad string slice"));
+        }
+
+        if source_is_allocated {
+            // Slices normally return views. When source output is temporary,
+            // copy selected bytes to an independently owned output and release source.
+            let empty_done = self.new_label();
+            let copy = self.new_label();
+            let copy_done = self.new_label();
+            let valid_done = self.new_label();
+            let empty_offset = self.data.len();
+            self.data.push(0);
+
+            self.emit_move(10, 1)?; // original output-view ptr
+            self.emit_move(11, 2)?; // output len
+            self.emit_cmp_imm(11, 0);
+            self.emit_bcond_label(0, empty_done); // eq
+                                                  // allocate independent output
+            self.emit_imm(0, 0)?;
+            self.emit_move(1, 11)?;
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_imm(2, 3)?;
+                    self.emit_imm(3, 0x22)?;
+                    self.emit_imm(4, -1)?;
+                    self.emit_imm(5, 0)?;
+                    self.emit_imm(8, 222)?;
+                    self.emit_word(0xD400_0001, "svc #0");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_imm(2, 3)?;
+                    self.emit_imm(3, 0x22)?;
+                    self.emit_imm(4, -1)?;
+                    self.emit_imm(5, 0)?;
+                    self.emit_imm(7, 192)?;
+                    self.emit_word(0xEF00_0000, "svc #0");
+                }
+            }
+            self.emit_move(1, 0)?; // new output ptr
+            self.emit_move(2, 11)?; // output len
+            self.emit_move(3, 10)?; // source view ptr
+            self.emit_move(4, 11)?; // remaining
+            self.emit_move(5, 1)?; // dest
+            self.place_label(copy);
+            self.emit_cmp_imm(4, 0);
+            self.emit_bcond_label(0, copy_done);
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_word(0x3940_0066, "ldrb w6, [x3]");
+                    self.emit_word(0x3900_00A6, "strb w6, [x5]");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_word(0xE5D3_6000, "ldrb r6, [r3]");
+                    self.emit_word(0xE5C5_6000, "strb r6, [r5]");
+                }
+            }
+            self.emit_add_imm(3, 3, 1)?;
+            self.emit_add_imm(5, 5, 1)?;
+            self.emit_sub_imm(4, 4, 1)?;
+            self.emit_branch(copy);
+            self.place_label(copy_done);
+            self.emit_branch(valid_done);
+
+            self.place_label(empty_done);
+            self.emit_adr(1, empty_offset);
+            self.emit_imm(2, 0)?;
+            self.place_label(valid_done);
+
+            // release allocated source after selected bytes have been read/copied.
+            let output_ptr_saved = self.new_label(); // no stack; use reg11 for ptr if len0?
+            let _ = output_ptr_saved;
+            // preserve output ptr in scratch; output len remains in reg2
+            let output_ptr_reg = 12u32;
+            self.emit_move(output_ptr_reg, 1)?;
+            self.emit_munmap_slots(src_ptr_slot, src_len_slot)?; // would clobber output reg1; restore
+                                                                 // emit_munmap_slots uses reg1; preserve output ptr in reg12.
+                                                                 // (reg12 is not used by emit_munmap_slots.)
+                                                                 // restore output ptr
+            self.emit_move(1, output_ptr_reg)?;
+            // output len in reg2 was not modified by emit_munmap_slots
+        }
+
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_string_repeat(&mut self, args: &[Expr]) -> Result<()> {
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let n_slot = base;
+        let source_ptr_slot = base + 1;
+        let source_len_slot = base + 2;
+        let source_is_string = self.is_string_expr(&args[1]);
+        let source_is_allocated = self.is_allocated_string_expr(&args[1]);
+        self.temp_cursor += if source_is_string { 3 } else { 1 };
+
+        let source_offset = self.data.len();
+        self.data.push(0); // selected source byte
+        let empty_offset = self.data.len();
+        self.data.push(0); // empty output target
+        let invalid = self.new_label();
+
+        // repeat count
+        self.emit_expr(&args[0], 0)?;
+        self.emit_store(0, n_slot)?;
+        self.emit_load(4, n_slot)?;
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0xB, invalid); // lt
+        self.emit_bcond_label(0, invalid); // eq
+
+        if source_is_string {
+            self.emit_string_value_to(&args[1], 1, 2)?;
+            self.emit_store(1, source_ptr_slot)?;
+            self.emit_store(2, source_len_slot)?;
+            self.emit_cmp_imm(2, 0);
+            self.emit_bcond_label(0, invalid); // empty source
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3940_0023, "ldrb w3, [x1]"),
+                ArmMode::Arm32 => self.emit_word(0xE5D1_3000, "ldrb r3, [r1]"),
+            }
+            if source_is_allocated {
+                self.emit_munmap_slots(source_ptr_slot, source_len_slot)?;
+            }
+        } else {
+            self.emit_expr(&args[1], 0)?;
+        }
+
+        // selected byte -> reserved source byte. Numeric values truncate to low byte.
+        self.emit_adr(6, source_offset);
+        match self.mode {
+            ArmMode::Arm64 => {
+                if source_is_string {
+                    self.emit_word(0x3900_00C3, "strb w3, [x6]");
+                } else {
+                    self.emit_word(0x3900_00C0, "strb w0, [x6]");
+                }
+            }
+            ArmMode::Arm32 => {
+                if source_is_string {
+                    self.emit_word(0xE5C6_3000, "strb r3, [r6]");
+                } else {
+                    self.emit_word(0xE5C6_0000, "strb r0, [r6]");
+                }
+            }
+        }
+
+        let valid_done = self.new_label();
+        self.emit_imm(0, 0)?; // mmap address hint
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_load(1, n_slot)?; // output length
+                self.emit_imm(2, 3)?;
+                self.emit_imm(3, 0x22)?;
+                self.emit_imm(4, -1)?;
+                self.emit_imm(5, 0)?;
+                self.emit_imm(8, 222)?;
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_load(1, n_slot)?;
+                self.emit_imm(2, 3)?;
+                self.emit_imm(3, 0x22)?;
+                self.emit_imm(4, -1)?;
+                self.emit_imm(5, 0)?;
+                self.emit_imm(7, 192)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_move(1, 0)?; // output ptr
+        self.emit_load(2, n_slot)?; // output len
+        self.emit_move(5, 1)?; // destination
+        self.emit_load(4, n_slot)?; // remaining
+
+        // reserved source byte
+        self.emit_adr(6, source_offset);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_00C3, "ldrb w3, [x6]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D6_3000, "ldrb r3, [r6]"),
+        }
+
+        let copy = self.new_label();
+        let copy_done = self.new_label();
+        self.place_label(copy);
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, copy_done);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3900_00A3, "strb w3, [x5]"),
+            ArmMode::Arm32 => self.emit_word(0xE5C5_3000, "strb r3, [r5]"),
+        }
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_sub_imm(4, 4, 1)?;
+        self.emit_branch(copy);
+        self.place_label(copy_done);
+        self.emit_branch(valid_done);
+
+        self.place_label(invalid);
+        self.emit_adr(1, empty_offset);
+        self.emit_imm(2, 0)?;
+        self.place_label(valid_done);
+
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_instr(&mut self, args: &[Expr], reg: u32) -> Result<()> {
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let hay_ptr_slot = base;
+        let hay_len_slot = base + 1;
+        let needle_ptr_slot = base + 2;
+        let needle_len_slot = base + 3;
+        let start_slot = base + 4;
+        let hay_is_allocated = self.is_allocated_string_expr(&args[0]);
+        let needle_is_allocated = self.is_allocated_string_expr(&args[1]);
+        self.temp_cursor += 5;
+
+        self.emit_string_value_to(&args[0], 1, 2)?;
+        self.emit_store(1, hay_ptr_slot)?;
+        self.emit_store(2, hay_len_slot)?;
+        self.emit_string_value_to(&args[1], 1, 2)?;
+        self.emit_store(1, needle_ptr_slot)?;
+        self.emit_store(2, needle_len_slot)?;
+        if args.len() == 3 {
+            self.emit_expr(&args[2], 0)?;
+            self.emit_store(0, start_slot)?;
+        }
+
+        let outer = self.new_label();
+        let inner = self.new_label();
+        let no_match = self.new_label();
+        let match_found = self.new_label();
+        let invalid = self.new_label();
+        let done = self.new_label();
+        let clamp_start = self.new_label();
+        let begin_ready = self.new_label();
+
+        // regs: 1 hay ptr, 2 hay len reused as remaining? use 4 hay len.
+        self.emit_load(1, hay_ptr_slot)?; // hay start ptr
+        self.emit_load(4, hay_len_slot)?; // hay len
+        self.emit_load(3, needle_ptr_slot)?; // needle ptr
+        self.emit_load(5, needle_len_slot)?; // needle len
+        let needle_ptr_reg = 3u32;
+        let hay_ptr_reg = 1u32;
+        let hay_len_reg = 4u32;
+        let needle_len_reg = 5u32;
+        let i_reg = 7u32;
+        let j_reg = 8u32;
+        let addr_reg = 10u32;
+        let byte_reg = 11u32;
+        let byte2_reg = 2u32; // reuse len reg after source loaded
+                              // i = clamped start -1
+        if args.len() == 3 {
+            self.emit_load(6, start_slot)?;
+            self.emit_cmp_imm(6, 1);
+            self.emit_bcond_label(0xB, clamp_start); // lt
+            self.emit_branch(begin_ready);
+            self.place_label(clamp_start);
+            self.emit_imm(6, 1)?;
+            self.place_label(begin_ready);
+            self.emit_sub_imm(7, 6, 1)?;
+        } else {
+            self.emit_imm(7, 0)?;
+        }
+
+        self.place_label(outer);
+        self.emit_cmp_imm(needle_len_reg, 0);
+        self.emit_bcond_label(0, invalid); // empty needle
+                                           // if i > hay_len - needle_len -> no match
+        self.emit_move(6, hay_len_reg)?;
+        self.emit_sub_regs(6, 6, needle_len_reg);
+        self.emit_cmp_reg(i_reg, 6);
+        self.emit_bcond_label(0xC, invalid); // i > max_start
+        self.emit_imm(j_reg, 0)?;
+
+        self.place_label(inner);
+        self.emit_cmp_reg(j_reg, needle_len_reg);
+        self.emit_bcond_label(0, match_found); // all bytes matched
+                                               // address hay_start + i + j; load byte
+        self.emit_move(addr_reg, hay_ptr_reg)?;
+        self.emit_add_regs(addr_reg, addr_reg, i_reg);
+        self.emit_add_regs(addr_reg, addr_reg, j_reg);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_014B, "ldrb w11, [x10]"),
+            ArmMode::Arm32 => self.emit_word(0xE5DA_B000, "ldrb r11, [r10]"),
+        }
+        // address needle + j; load byte into reg2 (len no longer needed)
+        self.emit_move(addr_reg, needle_ptr_reg)?;
+        self.emit_add_regs(addr_reg, addr_reg, j_reg);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0142, "ldrb w2, [x10]"),
+            ArmMode::Arm32 => self.emit_word(0xE5DA_2000, "ldrb r2, [r10]"),
+        }
+        self.emit_cmp_reg(byte_reg, byte2_reg);
+        self.emit_bcond_label(1, no_match); // ne
+        self.emit_add_imm(j_reg, j_reg, 1)?;
+        self.emit_branch(inner);
+
+        self.place_label(no_match);
+        self.emit_add_imm(i_reg, i_reg, 1)?;
+        self.emit_branch(outer);
+
+        self.place_label(match_found);
+        self.emit_add_imm(reg, i_reg, 1)?;
+        self.emit_branch(done);
+        self.place_label(invalid);
+        self.emit_imm(reg, 0)?;
+        self.place_label(done);
+
+        if hay_is_allocated || needle_is_allocated {
+            self.emit_move(11, reg)?; // preserve result across munmap
+            if hay_is_allocated {
+                self.emit_munmap_slots(hay_ptr_slot, hay_len_slot)?;
+            }
+            if needle_is_allocated {
+                self.emit_munmap_slots(needle_ptr_slot, needle_len_slot)?;
+            }
+            self.emit_move(reg, 11)?;
+        }
+
+        self.temp_cursor = saved_cursor;
+        Ok(())
     }
 
     fn emit_string_value_to(&mut self, expr: &Expr, ptr_reg: u32, len_reg: u32) -> Result<()> {
@@ -965,12 +2328,122 @@ impl Compiler {
                 Ok(())
             }
             Expr::Var(name) if name.ends_with('$') => {
-                let slot = *self
-                    .str_slots
-                    .get(&name.to_ascii_uppercase())
-                    .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-                self.emit_load(ptr_reg, slot)?;
-                self.emit_load(len_reg, slot + 1)?;
+                let key = name.to_ascii_uppercase();
+                if let Some(offset) = self.private_str_slots.get(&key).copied() {
+                    self.emit_load_private_pair(ptr_reg, len_reg, offset)?;
+                } else {
+                    let slot = *self
+                        .str_slots
+                        .get(&key)
+                        .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+                    self.emit_load(ptr_reg, slot)?;
+                    self.emit_load(len_reg, slot + 1)?;
+                }
+                Ok(())
+            }
+            Expr::Call(name, args)
+                if (name.eq_ignore_ascii_case("LEFT$") && args.len() == 2)
+                    || (name.eq_ignore_ascii_case("RIGHT$") && args.len() == 2)
+                    || (name.eq_ignore_ascii_case("MID$")
+                        && (args.len() == 2 || args.len() == 3)) =>
+            {
+                self.emit_slice(name, args)?;
+                if ptr_reg != 1 {
+                    self.emit_move(ptr_reg, 1)?;
+                }
+                if len_reg != 2 {
+                    self.emit_move(len_reg, 2)?;
+                }
+                Ok(())
+            }
+            Expr::Call(name, args)
+                if name.ends_with('$') && self.arrays.contains_key(&name.to_ascii_uppercase()) =>
+            {
+                self.emit_array_load_string(name, args, ptr_reg, len_reg)?;
+                Ok(())
+            }
+            Expr::Call(name, args) if self.is_string_fn(name) => {
+                let key = Self::string_fn_key(name);
+                let Some(label) = self.functions.get(&key).copied() else {
+                    return Err(BasicError::new(format!(
+                        "ARM compiler: unsupported call {name}"
+                    )));
+                };
+                let max = if self.mode == ArmMode::Arm32 { 4 } else { 8 };
+                // Callee returns ptr/len in regs1/2; no extra output-pointer argument.
+                if args.len() > max {
+                    return Err(BasicError::new("ARM compiler: too many call arguments"));
+                }
+                let allocated_inputs = self.emit_call_args(args)?;
+                self.emit_call(label);
+                if !allocated_inputs.is_empty() {
+                    // Preserve string FN result ptr/len across input reclamation.
+                    self.emit_move(10, 1)?;
+                    self.emit_move(11, 2)?;
+                    self.emit_reclaim_call_args(allocated_inputs)?;
+                    self.emit_move(1, 10)?;
+                    self.emit_move(2, 11)?;
+                }
+                if ptr_reg != 1 {
+                    self.emit_move(ptr_reg, 1)?;
+                }
+                if len_reg != 2 {
+                    self.emit_move(len_reg, 2)?;
+                }
+                Ok(())
+            }
+            Expr::Binary(BinOp::Add, left, right)
+                if self.is_string_expr(left) || self.is_string_expr(right) =>
+            {
+                self.emit_concat(left, right)?;
+                if ptr_reg != 1 {
+                    self.emit_move(ptr_reg, 1)?;
+                }
+                if len_reg != 2 {
+                    self.emit_move(len_reg, 2)?;
+                }
+                Ok(())
+            }
+            Expr::Call(name, args) if name.eq_ignore_ascii_case("STRING$") && args.len() == 2 => {
+                self.emit_string_repeat(args)?;
+                // emit_string_repeat returns ptr/len in regs1/2
+                if ptr_reg != 1 {
+                    self.emit_move(ptr_reg, 1)?;
+                }
+                if len_reg != 2 {
+                    self.emit_move(len_reg, 2)?;
+                }
+                Ok(())
+            }
+            Expr::Call(name, args) if name.eq_ignore_ascii_case("CHR$") && args.len() == 1 => {
+                self.emit_expr(&args[0], 0)?;
+                let data_offset = self.data.len();
+                self.data.push(0);
+                match self.mode {
+                    ArmMode::Arm64 => {
+                        self.emit_adr(3, data_offset);
+                        self.emit_word(0x3900_0060, "strb w0, [x3]");
+                    }
+                    ArmMode::Arm32 => {
+                        self.emit_adr(3, data_offset);
+                        self.emit_word(0xE5C3_0000, "strb r0, [r3]");
+                    }
+                }
+                if ptr_reg != 3 {
+                    self.emit_move(ptr_reg, 3)?;
+                }
+                self.emit_imm(len_reg, 1)?;
+                Ok(())
+            }
+            Expr::Call(name, args) if name.eq_ignore_ascii_case("STR$") && args.len() == 1 => {
+                self.emit_expr(&args[0], 0)?;
+                self.emit_int_to_string()?; // ptr in 1, len in 2
+                if ptr_reg != 1 {
+                    self.emit_move(ptr_reg, 1)?;
+                }
+                if len_reg != 2 {
+                    self.emit_move(len_reg, 2)?;
+                }
                 Ok(())
             }
             _ => Err(BasicError::new(
@@ -990,62 +2463,88 @@ impl Compiler {
         if !matches!(op, BinOp::Eq | BinOp::Ne) {
             return Err(BasicError::new("ARM compiler: only string = <> supported"));
         }
-        // load left to x1/x2, save to x4/x5; load right to x1/x2 => compare (x4,x5) vs (x1,x2)
-        self.emit_string_value(left)?;
-        // move left ptr/len to r4/r5
-        match self.mode {
-            ArmMode::Arm64 => {
-                self.emit_word(0xAA01_03E4, "mov x4, x1");
-                self.emit_word(0xAA02_03E5, "mov x5, x2");
-            }
-            ArmMode::Arm32 => {
-                self.emit_word(0xE1A0_4001, "mov r4, r1");
-                self.emit_word(0xE1A0_5002, "mov r5, r2");
-            }
+        let left_is_allocated = self.is_allocated_string_expr(left);
+        let right_is_allocated = self.is_allocated_string_expr(right);
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let scan_left_ptr_slot = base;
+        let scan_left_len_slot = base + 1;
+        let left_ptr_slot = base + 2;
+        let left_len_slot = base + 3;
+        let right_ptr_slot = base + 4;
+        let right_len_slot = base + 5;
+        self.temp_cursor += 2;
+        if left_is_allocated || right_is_allocated {
+            self.temp_cursor += 4;
         }
+
+        // load left to 1/2, save to 8/9; load right to 1/2 => compare (8,9) vs (1,2)
+        self.emit_string_value(left)?;
+        if left_is_allocated {
+            self.emit_store(1, left_ptr_slot)?;
+            self.emit_store(2, left_len_slot)?;
+        }
+        self.emit_move(8, 1)?; // left ptr
+        self.emit_move(9, 2)?; // left len
+        self.emit_store(8, scan_left_ptr_slot)?;
+        self.emit_store(9, scan_left_len_slot)?;
         self.emit_string_value(right)?; // right in 1,2
+        if right_is_allocated {
+            self.emit_store(1, right_ptr_slot)?;
+            self.emit_store(2, right_len_slot)?;
+        }
+        self.emit_load(8, scan_left_ptr_slot)?;
+        self.emit_load(9, scan_left_len_slot)?;
         let len_ne = self.new_label();
         let loop_lbl = self.new_label();
         let eq_lbl = self.new_label();
         let done_lbl = self.new_label();
         // if lengths differ -> not equal
         match self.mode {
-            ArmMode::Arm64 => self.emit_word(0xEB02_00BF, "cmp x5, x2"),
-            ArmMode::Arm32 => self.emit_word(0xE155_0002, "cmp r5, r2"),
+            ArmMode::Arm64 => self.emit_word(0xEB02_013F, "cmp x9, x2"),
+            ArmMode::Arm32 => self.emit_word(0xE159_0002, "cmp r9, r2"),
         }
         self.emit_bcond_label(1, len_ne); // ne
                                           // compare bytes
         self.place_label(loop_lbl);
         match self.mode {
             ArmMode::Arm64 => {
-                self.emit_word(0xF100_00BF, "cmp x5, #0"); // cmp x5,#0
+                self.emit_word(0xF100_013F, "cmp x9, #0");
             }
             ArmMode::Arm32 => {
-                self.emit_word(0xE355_0000, "cmp r5, #0");
+                self.emit_word(0xE359_0000, "cmp r9, #0");
             }
         }
         self.emit_bcond_label(0, eq_lbl); // eq -> all matched
                                           // load bytes
         match self.mode {
             ArmMode::Arm64 => {
-                self.emit_word(0x3840_1486, "ldrb w6, [x4], #1");
+                self.emit_word(0x3840_1506, "ldrb w6, [x8], #1");
                 self.emit_word(0x3840_1427, "ldrb w7, [x1], #1");
                 self.emit_word(0x6B07_00DF, "cmp w6, w7");
             }
             ArmMode::Arm32 => {
-                self.emit_word(0xE4D4_6001, "ldrb r6, [r4], #1");
+                self.emit_word(0xE4D8_6001, "ldrb r6, [r8], #1");
                 self.emit_word(0xE4D1_7001, "ldrb r7, [r1], #1");
                 self.emit_word(0xE156_0007, "cmp r6, r7");
             }
         }
         self.emit_bcond_label(1, len_ne); // ne
                                           // dec len and loop
-        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_sub_imm(9, 9, 1)?;
         self.emit_branch(loop_lbl);
         self.place_label(eq_lbl);
         // equal: if op==Eq and branch_if_true -> branch label; if op==Ne and !branch_if_true -> branch label
         let want_eq = (matches!(op, BinOp::Eq) && branch_if_true)
             || (matches!(op, BinOp::Ne) && !branch_if_true);
+        self.emit_reclaim_compare_sources(
+            left_is_allocated,
+            right_is_allocated,
+            left_ptr_slot,
+            left_len_slot,
+            right_ptr_slot,
+            right_len_slot,
+        )?;
         if want_eq {
             self.emit_branch(label);
         }
@@ -1053,10 +2552,175 @@ impl Compiler {
         self.place_label(len_ne);
         let want_ne = (matches!(op, BinOp::Ne) && branch_if_true)
             || (matches!(op, BinOp::Eq) && !branch_if_true);
+        self.emit_reclaim_compare_sources(
+            left_is_allocated,
+            right_is_allocated,
+            left_ptr_slot,
+            left_len_slot,
+            right_ptr_slot,
+            right_len_slot,
+        )?;
         if want_ne {
             self.emit_branch(label);
         }
         self.place_label(done_lbl);
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_string_order_compare_branch(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        label: usize,
+        branch_if_true: bool,
+    ) -> Result<()> {
+        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return Err(BasicError::new("ARM compiler: bad string ordering"));
+        }
+        let left_is_allocated = self.is_allocated_string_expr(left);
+        let right_is_allocated = self.is_allocated_string_expr(right);
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let left_scan_ptr_slot = base;
+        let left_scan_len_slot = base + 1;
+        let right_scan_ptr_slot = base + 2;
+        let right_scan_len_slot = base + 3;
+        let left_cleanup_ptr_slot = base + 4;
+        let left_cleanup_len_slot = base + 5;
+        let right_cleanup_ptr_slot = base + 6;
+        let right_cleanup_len_slot = base + 7;
+        self.temp_cursor += 4;
+        if left_is_allocated || right_is_allocated {
+            self.temp_cursor += 4;
+        }
+
+        // scan left/right ptr+len; preserve across nested expression evaluation.
+        self.emit_string_value(left)?;
+        if left_is_allocated {
+            self.emit_store(1, left_cleanup_ptr_slot)?;
+            self.emit_store(2, left_cleanup_len_slot)?;
+        }
+        self.emit_move(8, 1)?;
+        self.emit_move(9, 2)?;
+        self.emit_store(8, left_scan_ptr_slot)?;
+        self.emit_store(9, left_scan_len_slot)?;
+        self.emit_string_value(right)?;
+        if right_is_allocated {
+            self.emit_store(1, right_cleanup_ptr_slot)?;
+            self.emit_store(2, right_cleanup_len_slot)?;
+        }
+        self.emit_store(1, right_scan_ptr_slot)?;
+        self.emit_store(2, right_scan_len_slot)?;
+
+        let scan = self.new_label();
+        let byte_diff = self.new_label();
+        let length_decision = self.new_label();
+        let done = self.new_label();
+        let min_ready = self.new_label();
+
+        // restore scan regs and set reg3=min(left_len,right_len), reg4=i=0
+        self.emit_load(8, left_scan_ptr_slot)?;
+        self.emit_load(9, left_scan_len_slot)?;
+        self.emit_load(1, right_scan_ptr_slot)?;
+        self.emit_load(2, right_scan_len_slot)?;
+        self.emit_move(3, 9)?; // min = left len
+        self.emit_cmp_reg(9, 2); // left len < right len?
+        self.emit_bcond_label(0xD, min_ready); // le => left min
+        self.emit_move(3, 2)?; // right shorter
+        self.place_label(min_ready);
+        self.emit_imm(4, 0)?;
+
+        self.place_label(scan);
+        self.emit_cmp_reg(4, 3); // common-prefix scan complete?
+        self.emit_bcond_label(0, length_decision); // eq
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_move(6, 8)?;
+                self.emit_add_regs(6, 6, 4);
+                self.emit_word(0x3940_00C5, "ldrb w5, [x6]");
+                self.emit_move(6, 1)?;
+                self.emit_add_regs(6, 6, 4);
+                self.emit_word(0x3940_00C7, "ldrb w7, [x6]");
+                self.emit_word(0x6B07_00BF, "cmp w5, w7");
+            }
+            ArmMode::Arm32 => {
+                self.emit_move(6, 8)?;
+                self.emit_add_regs(6, 6, 4);
+                self.emit_word(0xE5D6_5000, "ldrb r5, [r6]");
+                self.emit_move(6, 1)?;
+                self.emit_add_regs(6, 6, 4);
+                self.emit_word(0xE5D6_7000, "ldrb r7, [r6]");
+                self.emit_word(0xE155_0007, "cmp r5, r7");
+            }
+        }
+        self.emit_bcond_label(1, byte_diff); // ne
+        self.emit_add_imm(4, 4, 1)?;
+        self.emit_branch(scan);
+
+        self.place_label(byte_diff);
+        let byte_order_cond = match op {
+            BinOp::Lt | BinOp::Le => 0xB, // left byte < right byte
+            BinOp::Gt | BinOp::Ge => 0xC, // left byte > right byte
+            _ => unreachable!(),
+        };
+        let byte_cond = if branch_if_true {
+            byte_order_cond
+        } else {
+            byte_order_cond ^ 1
+        };
+        self.emit_bcond_label(byte_cond, label);
+        self.emit_branch(done);
+
+        self.place_label(length_decision);
+        let len_cond = match op {
+            BinOp::Lt => 0xB,
+            BinOp::Le => 0xD,
+            BinOp::Gt => 0xC,
+            BinOp::Ge => 0xA,
+            _ => unreachable!(),
+        };
+        let len_cond = if branch_if_true {
+            len_cond
+        } else {
+            len_cond ^ 1
+        };
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xEB02_013F, "cmp x9, x2"),
+            ArmMode::Arm32 => self.emit_word(0xE159_0002, "cmp r9, r2"),
+        }
+        self.emit_bcond_label(len_cond, label);
+        self.emit_branch(done);
+
+        self.place_label(done);
+        self.emit_reclaim_compare_sources(
+            left_is_allocated,
+            right_is_allocated,
+            left_cleanup_ptr_slot,
+            left_cleanup_len_slot,
+            right_cleanup_ptr_slot,
+            right_cleanup_len_slot,
+        )?;
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_reclaim_compare_sources(
+        &mut self,
+        left_is_allocated: bool,
+        right_is_allocated: bool,
+        left_ptr_slot: usize,
+        left_len_slot: usize,
+        right_ptr_slot: usize,
+        right_len_slot: usize,
+    ) -> Result<()> {
+        if left_is_allocated {
+            self.emit_munmap_slots(left_ptr_slot, left_len_slot)?;
+        }
+        if right_is_allocated {
+            self.emit_munmap_slots(right_ptr_slot, right_len_slot)?;
+        }
         Ok(())
     }
 
@@ -1069,7 +2733,10 @@ impl Compiler {
         branch_if_true: bool,
     ) -> Result<()> {
         if self.is_string_expr(left) || self.is_string_expr(right) {
-            return self.emit_string_compare_branch(op, left, right, label, branch_if_true);
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                return self.emit_string_compare_branch(op, left, right, label, branch_if_true);
+            }
+            return self.emit_string_order_compare_branch(op, left, right, label, branch_if_true);
         }
         self.emit_expr(left, 0)?;
         self.emit_expr(right, 1)?;
@@ -1215,6 +2882,18 @@ impl Compiler {
         }
         self.bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
         Ok(())
+    }
+
+    fn emit_load_private_num(&mut self, reg: u32, data_offset: usize) -> Result<()> {
+        let addr = 12u32;
+        self.emit_adr(addr, data_offset);
+        self.emit_load_base(reg, addr)
+    }
+
+    fn emit_store_private_num(&mut self, reg: u32, data_offset: usize) -> Result<()> {
+        let addr = 12u32;
+        self.emit_adr(addr, data_offset);
+        self.emit_store_base(reg, addr)
     }
 
     fn emit_load(&mut self, reg: u32, slot: usize) -> Result<()> {
@@ -1422,12 +3101,15 @@ fn compile_native_program_inner(
         fixups: Vec::new(),
         functions: HashMap::new(),
         procedures: HashMap::new(),
+        private_slots: HashMap::new(),
+        private_str_slots: HashMap::new(),
+        allocated_string_fns: std::collections::HashSet::new(),
         return_label: None,
         temp_base: slots_len,
         temp_cursor: 0,
         arrays,
         next_slot: slots_len,
-        data: Vec::new(),
+        data: vec![0],
         data_fixups: Vec::new(),
         str_slots: c_str_slots,
     };
@@ -1447,6 +3129,69 @@ fn compile_native_program_inner(
         ),
     }
 
+    // Record string FNs whose returned value is newly allocated.
+    let mut allocated_return_candidates: Vec<(String, Vec<Expr>)> = Vec::new();
+    let mut scan = 0usize;
+    while scan < program.lines.len() {
+        let line = &program.lines[scan];
+        let mut skip_to = None;
+        for stmt in &line.statements {
+            if let Stmt::Def {
+                name,
+                is_fn: true,
+                inline,
+                ..
+            } = stmt
+            {
+                let end = find_native_def_end(program, scan);
+                let key = Compiler::string_fn_key(name);
+                if key.ends_with('$') {
+                    // Make string-FN names visible while analyzing recursive return graphs.
+                    c.functions.entry(key.clone()).or_insert(0);
+                    let return_exprs = if let Some(expr) = inline {
+                        vec![expr.clone()]
+                    } else {
+                        let mut return_exprs = Vec::new();
+                        for return_line in program
+                            .lines
+                            .iter()
+                            .take(end.min(program.lines.len()))
+                            .skip(scan + 1)
+                        {
+                            collect_native_return_values(
+                                &return_line.statements,
+                                &mut return_exprs,
+                            );
+                        }
+                        return_exprs
+                    };
+                    if !return_exprs.is_empty() {
+                        allocated_return_candidates.push((key, return_exprs));
+                    }
+                }
+                skip_to = Some(end + 1);
+                break;
+            }
+        }
+        scan = skip_to.unwrap_or(scan + 1);
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (key, return_exprs) in &allocated_return_candidates {
+            if !c.allocated_string_fns.contains(key)
+                && !return_exprs.is_empty()
+                && return_exprs
+                    .iter()
+                    .all(|expr| c.is_allocated_string_expr(expr))
+            {
+                c.allocated_string_fns.insert(key.clone());
+                changed = true;
+            }
+        }
+    }
+
     let mut definitions = Vec::new();
     for (index, line) in program.lines.iter().enumerate() {
         for stmt in &line.statements {
@@ -1454,13 +3199,9 @@ fn compile_native_program_inner(
                 name,
                 params,
                 is_fn,
-                inline,
                 ..
             } = stmt
             {
-                if inline.is_some() {
-                    continue;
-                }
                 let end = find_native_def_end(program, index);
                 let label = c.new_label();
                 if *is_fn {
@@ -1540,44 +3281,16 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             indices,
             value,
         } if indices.is_empty() && !name.ends_with('$') => {
-            let slot = *c
-                .slots
-                .get(&name.to_ascii_uppercase())
-                .ok_or_else(|| BasicError::new("ARM compiler: variable"))?;
+            let key = name.to_ascii_uppercase();
             c.emit_expr(value, 0)?;
-            c.emit_store(0, slot)?;
-            Ok(())
-        }
-        Stmt::Assign {
-            name,
-            indices,
-            value,
-        } if indices.is_empty() && name.ends_with('$') => {
-            let slot = *c
-                .str_slots
-                .get(&name.to_ascii_uppercase())
-                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-            match value {
-                Expr::Str(text) => {
-                    let offset = c.data.len();
-                    c.data.extend_from_slice(text.as_bytes());
-                    c.emit_adr(1, offset);
-                    c.emit_imm(2, text.len() as i64)?;
-                    c.emit_store_pair_slot(1, 2, slot)?;
-                }
-                Expr::Var(src) if src.ends_with('$') => {
-                    let src_slot = *c
-                        .str_slots
-                        .get(&src.to_ascii_uppercase())
-                        .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-                    c.emit_load_pair_slot(1, 2, src_slot)?;
-                    c.emit_store_pair_slot(1, 2, slot)?;
-                }
-                _ => {
-                    return Err(BasicError::new(
-                        "ARM compiler: unsupported string assignment",
-                    ))
-                }
+            if let Some(offset) = c.private_slots.get(&key).copied() {
+                c.emit_store_private_num(0, offset)?;
+            } else {
+                let slot = *c
+                    .slots
+                    .get(&key)
+                    .ok_or_else(|| BasicError::new("ARM compiler: variable"))?;
+                c.emit_store(0, slot)?;
             }
             Ok(())
         }
@@ -1585,14 +3298,136 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             name,
             indices,
             value,
+        } if indices.is_empty() && name.ends_with('$') => {
+            let key = name.to_ascii_uppercase();
+            let _ = key;
+            c.emit_string_value_to(value, 1, 2)?;
+            c.emit_store_string_var(name, 1, 2)?;
+            Ok(())
+        }
+        Stmt::Assign {
+            name,
+            indices,
+            value,
         } if !indices.is_empty() && indices.len() <= 2 => {
-            c.emit_array_store(name, indices, value)?;
+            if name.ends_with('$') {
+                c.emit_array_store_string(name, indices, value)?;
+            } else {
+                c.emit_array_store(name, indices, value)?;
+            }
             Ok(())
         }
         Stmt::Print { items, newline } => {
             c.emit_print(items, *newline)?;
             Ok(())
         }
+        Stmt::Local(_) | Stmt::Private(_) => Ok(()),
+        Stmt::SwapArray {
+            left_name,
+            left_indices,
+            right_name,
+            right_indices,
+        } => {
+            c.emit_array_swap(left_name, left_indices, right_name, right_indices)?;
+            Ok(())
+        }
+        Stmt::Swap(left, right) => {
+            let left_key = left.to_ascii_uppercase();
+            let right_key = right.to_ascii_uppercase();
+            if left_key.ends_with('$') != right_key.ends_with('$') {
+                return Err(BasicError::new("ARM compiler: SWAP type mismatch"));
+            }
+            let left_is_array = c.arrays.contains_key(&left_key);
+            let right_is_array = c.arrays.contains_key(&right_key);
+            if left_is_array || right_is_array {
+                if !left_is_array || !right_is_array {
+                    return Err(BasicError::new("ARM compiler: SWAP array type mismatch"));
+                }
+                let a = *c.arrays.get(&left_key).unwrap();
+                let b = *c.arrays.get(&right_key).unwrap();
+                if a.len != b.len {
+                    return Err(BasicError::new("ARM compiler: SWAP array size mismatch"));
+                }
+                // Unroll scalar-slot swaps; elementwise in-place swaps need no extra array.
+                for offset in 0..a.len {
+                    c.emit_load(0, a.base + offset)?;
+                    c.emit_load(1, b.base + offset)?;
+                    c.emit_store(1, a.base + offset)?;
+                    c.emit_store(0, b.base + offset)?;
+                }
+                return Ok(());
+            }
+            if left_key.ends_with('$') {
+                enum StringSlot {
+                    Frame(usize),
+                    Private(usize),
+                }
+                let find_slot = |key: &str| -> Result<StringSlot> {
+                    if let Some(offset) = c.private_str_slots.get(key).copied() {
+                        Ok(StringSlot::Private(offset))
+                    } else if let Some(slot) = c.str_slots.get(key).copied() {
+                        Ok(StringSlot::Frame(slot))
+                    } else {
+                        Err(BasicError::new("ARM compiler: SWAP string var"))
+                    }
+                };
+                let load_pair = |c: &mut Compiler, slot: &StringSlot, ptr: u32, len: u32| match slot
+                {
+                    StringSlot::Frame(slot) => {
+                        c.emit_load(ptr, *slot)?;
+                        c.emit_load(len, *slot + 1)?;
+                        Ok(())
+                    }
+                    StringSlot::Private(offset) => c.emit_load_private_pair(ptr, len, *offset),
+                };
+                let store_pair =
+                    |c: &mut Compiler, slot: &StringSlot, ptr: u32, len: u32| match slot {
+                        StringSlot::Frame(slot) => {
+                            c.emit_store(ptr, *slot)?;
+                            c.emit_store(len, *slot + 1)?;
+                            Ok(())
+                        }
+                        StringSlot::Private(offset) => c.emit_store_private_pair(ptr, len, *offset),
+                    };
+                let a = find_slot(&left_key)?;
+                let b = find_slot(&right_key)?;
+                load_pair(c, &a, 0, 1)?;
+                load_pair(c, &b, 2, 3)?;
+                store_pair(c, &a, 2, 3)?;
+                store_pair(c, &b, 0, 1)?;
+            } else {
+                enum NumericSlot {
+                    Frame(usize),
+                    Private(usize),
+                }
+                let find_slot = |key: &str| -> Result<NumericSlot> {
+                    if let Some(offset) = c.private_slots.get(key).copied() {
+                        Ok(NumericSlot::Private(offset))
+                    } else if let Some(slot) = c.slots.get(key).copied() {
+                        Ok(NumericSlot::Frame(slot))
+                    } else {
+                        Err(BasicError::new("ARM compiler: SWAP numeric var"))
+                    }
+                };
+                let load_num = |c: &mut Compiler, slot: &NumericSlot, reg: u32| match slot {
+                    NumericSlot::Frame(slot) => c.emit_load(reg, *slot),
+                    NumericSlot::Private(offset) => c.emit_load_private_num(reg, *offset),
+                };
+                let store_num = |c: &mut Compiler, slot: &NumericSlot, reg: u32| match slot {
+                    NumericSlot::Frame(slot) => c.emit_store(reg, *slot),
+                    NumericSlot::Private(offset) => c.emit_store_private_num(reg, *offset),
+                };
+                let a = find_slot(&left_key)?;
+                let b = find_slot(&right_key)?;
+                load_num(c, &a, 0)?;
+                load_num(c, &b, 1)?;
+                store_num(c, &b, 0)?; // store swapped left -> b uses output from a in reg0
+                store_num(c, &a, 1)?;
+                // The two stores above intentionally mirror frame swap; verify private reg preservation below.
+            }
+            Ok(())
+        }
+
         Stmt::Dim(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
         Stmt::If {
             cond,
@@ -1633,11 +3468,12 @@ fn collect_native_slots(
             indices,
             value,
         } if indices.is_empty() && !name.ends_with('$') => {
-            let next = *next_slot;
-            if slots.insert(name.to_ascii_uppercase(), next).is_none() {
+            let key = name.to_ascii_uppercase();
+            if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key.clone()) {
+                e.insert(*next_slot);
                 *next_slot += 1;
             }
-            *last_numeric = Some(name.to_ascii_uppercase());
+            *last_numeric = Some(key);
             if !matches!(
                 value,
                 Expr::Number(_)
@@ -1662,7 +3498,19 @@ fn collect_native_slots(
                 e.insert(base);
                 *next_slot += 2; // ptr, len
             }
-            if !matches!(value, Expr::Str(_) | Expr::Var(_)) {
+            let supported_string_assign = matches!(value, Expr::Str(_) | Expr::Var(_))
+                || matches!(
+                    value,
+                    Expr::Call(name, args)
+                        if (name.eq_ignore_ascii_case("STR$") && args.len() == 1)
+                            || (name.eq_ignore_ascii_case("LEFT$") && args.len() == 2)
+                            || (name.eq_ignore_ascii_case("RIGHT$") && args.len() == 2)
+                            || (name.eq_ignore_ascii_case("MID$")
+                                && (args.len() == 2 || args.len() == 3))
+                )
+                || matches!(value, Expr::Binary(BinOp::Add, _, _))
+                || matches!(value, Expr::Call(name, _) if name.ends_with('$'));
+            if !supported_string_assign {
                 return Err(BasicError::new(
                     "ARM compiler: only simple string assignment supported",
                 ));
@@ -1682,13 +3530,46 @@ fn collect_native_slots(
             slots.entry(var.to_ascii_uppercase()).or_insert(next);
             *next_slot += 1;
         }
+        Stmt::Local(names) => {
+            for name in names {
+                let key = name.to_ascii_uppercase();
+                if key.ends_with('$') {
+                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                        let base = *next_slot;
+                        e.insert(base);
+                        *next_slot += 2;
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    e.insert(*next_slot);
+                    *next_slot += 1;
+                }
+            }
+        }
+        Stmt::Swap(left, right) => {
+            for name in [left, right] {
+                let key = name.to_ascii_uppercase();
+                if key.ends_with('$') {
+                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                        let base = *next_slot;
+                        e.insert(base);
+                        *next_slot += 2;
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    e.insert(*next_slot);
+                    *next_slot += 1;
+                }
+            }
+        }
         Stmt::Dim(defs) => {
             for (name, dims) in defs {
                 let sizes: Vec<usize> = dims
                     .iter()
-                    .map(|dim| match dim {
-                        Expr::Number(n) if *n >= 0.0 => Ok(*n as usize + 1),
-                        _ => Err(BasicError::new("ARM compiler: DIM must be constant")),
+                    .map(|dim| {
+                        let value = native_dim_const(dim)?;
+                        if value < 0 {
+                            return Err(BasicError::new("ARM compiler: DIM must be constant"));
+                        }
+                        Ok(value as usize + 1)
                     })
                     .collect::<Result<_>>()?;
                 let (size, stride) = match sizes.as_slice() {
@@ -1696,14 +3577,17 @@ fn collect_native_slots(
                     [rows, cols] => (rows * cols, *cols),
                     _ => return Err(BasicError::new("ARM compiler: only 1-D/2-D arrays native")),
                 };
+                let key = name.to_ascii_uppercase();
+                let is_string = key.ends_with('$');
                 arrays.insert(
-                    name.to_ascii_uppercase(),
+                    key,
                     ArraySlot {
                         base: *next_slot,
                         stride,
+                        len: size * if is_string { 2 } else { 1 },
                     },
                 );
-                *next_slot += size;
+                *next_slot += size * if is_string { 2 } else { 1 };
             }
         }
         _ => {}
@@ -1806,7 +3690,11 @@ fn compile_native_range(
                     break;
                 }
                 Stmt::ReturnValue(expr) => {
-                    c.emit_expr(expr, 0)?;
+                    if c.is_string_expr(expr) {
+                        c.emit_string_value_to(expr, 1, 2)?;
+                    } else {
+                        c.emit_expr(expr, 0)?;
+                    }
                     if let Some(label) = c.return_label {
                         c.emit_branch(label);
                     } else {
@@ -1826,9 +3714,20 @@ fn compile_native_range(
                     };
                     let has_ret = ret_args.iter().any(|v| v.is_some());
                     if has_ret {
-                        c.emit_call_args(args)?;
+                        let mut call_args = args.clone();
+                        for (index, ret) in ret_args.iter().enumerate() {
+                            if let Some(caller) = ret {
+                                // The parser inserts a numeric zero placeholder for RETURN-only
+                                // outputs. BASIC passes the current output-target value as the
+                                // incoming value, then appends a caller-slot output pointer.
+                                if matches!(call_args[index], Expr::Number(n) if n == 0.0) {
+                                    call_args[index] = Expr::Var(caller.clone());
+                                }
+                            }
+                        }
+                        let allocated_inputs = c.emit_call_args(&call_args)?;
                         let mut extra = 0u32;
-                        for a in args {
+                        for a in &call_args {
                             extra += if c.is_string_expr(a) { 2 } else { 1 };
                         }
                         for (i, ret) in ret_args.iter().enumerate() {
@@ -1853,9 +3752,11 @@ fn compile_native_range(
                             }
                         }
                         c.emit_call(label);
+                        c.emit_reclaim_call_args(allocated_inputs)?;
                     } else {
-                        c.emit_call_args(args)?;
+                        let allocated_inputs = c.emit_call_args(args)?;
                         c.emit_call(label);
+                        c.emit_reclaim_call_args(allocated_inputs)?;
                     }
                 }
                 Stmt::Return => {
@@ -1997,6 +3898,8 @@ fn compile_native_function(
 ) -> Result<()> {
     let saved_slots = std::mem::take(&mut c.slots);
     let saved_str_slots = std::mem::take(&mut c.str_slots);
+    let saved_private_slots = std::mem::take(&mut c.private_slots);
+    let saved_private_str_slots = std::mem::take(&mut c.private_str_slots);
     let saved_return = c.return_label;
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
@@ -2093,9 +3996,65 @@ fn compile_native_function(
             extra_reg += 1;
         }
     }
+    // PRIVATE numeric scalars: persistent per-PROC/FN storage in emitted .data.
+    let slot_size = if c.mode == ArmMode::Arm64 { 8 } else { 4 };
+    let mut private_names = Vec::new();
+    for private_line in program
+        .lines
+        .iter()
+        .take(end.min(program.lines.len()))
+        .skip(start + 1)
+    {
+        for nested in &private_line.statements {
+            if let Stmt::Private(names) = nested {
+                private_names.extend(names.clone());
+            }
+        }
+    }
+    for name in private_names {
+        let key = name.to_ascii_uppercase();
+        // Remove any shadowing frame slot reserved while scanning; private storage
+        // replaces it. BASIC PRIVATE is localized to this definition.
+        let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+        c.data.extend_from_slice(&vec![0; pad]);
+        let offset = c.data.len();
+        if key.ends_with('$') {
+            c.str_slots.remove(&key);
+            if !c.private_str_slots.contains_key(&key) {
+                c.data.extend_from_slice(&vec![0; slot_size * 2]); // ptr + len
+                c.private_str_slots.insert(key, offset);
+            }
+        } else {
+            c.slots.remove(&key);
+            if !c.private_slots.contains_key(&key) {
+                c.data.extend_from_slice(&vec![0; slot_size]);
+                c.private_slots.insert(key, offset);
+            }
+        }
+    }
+
     let return_label = c.new_label();
     c.return_label = Some(return_label);
-    compile_native_range(c, program, start + 1, end)?;
+    let inline_expr = program.lines.get(start).and_then(|line| {
+        line.statements.iter().find_map(|stmt| match stmt {
+            Stmt::Def { inline, .. } => inline.clone(),
+            _ => None,
+        })
+    });
+    if let Some(expr) = inline_expr {
+        if c.is_string_expr(&expr) {
+            c.emit_string_value_to(&expr, 1, 2)?;
+        } else {
+            c.emit_expr(&expr, 0)?;
+        }
+        if let Some(label) = c.return_label {
+            c.emit_branch(label);
+        } else {
+            return Err(BasicError::new("ARM compiler: return outside function"));
+        }
+    } else {
+        compile_native_range(c, program, start + 1, end)?;
+    }
     c.emit_imm(0, 0)?;
     c.place_label(return_label);
     // write back RETURN params
@@ -2133,10 +4092,62 @@ fn compile_native_function(
     c.return_label = saved_return;
     c.slots = saved_slots;
     c.str_slots = saved_str_slots;
+    c.private_slots = saved_private_slots;
+    c.private_str_slots = saved_private_str_slots;
     Ok(())
 }
 
+fn native_dim_const(expr: &Expr) -> Result<i64> {
+    match expr {
+        Expr::Number(n) if n.fract() == 0.0 => Ok(*n as i64),
+        Expr::Unary(UnOp::Neg, inner) => Ok(-native_dim_const(inner)?),
+        Expr::Binary(op, left, right) => {
+            let a = native_dim_const(left)?;
+            let b = native_dim_const(right)?;
+            match op {
+                BinOp::Add => Ok(a + b),
+                BinOp::Sub => Ok(a - b),
+                BinOp::Mul => Ok(a * b),
+                BinOp::Mod if b != 0 => Ok(a % b),
+                BinOp::IDiv if b != 0 => Ok(a / b),
+                _ => Err(BasicError::new("ARM compiler: DIM must be constant")),
+            }
+        }
+        _ => Err(BasicError::new("ARM compiler: DIM must be constant")),
+    }
+}
+
+fn collect_native_return_values(stmts: &[Stmt], out: &mut Vec<Expr>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::ReturnValue(expr) => out.push(expr.clone()),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_native_return_values(then_body, out);
+                collect_native_return_values(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn find_native_def_end(program: &Program, start: usize) -> usize {
+    if start < program.lines.len()
+        && program.lines[start].statements.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Def {
+                    inline: Some(_),
+                    ..
+                }
+            )
+        })
+    {
+        return start;
+    }
     let mut depth = 0i32;
     for (index, line) in program.lines.iter().enumerate().skip(start) {
         for stmt in &line.statements {

@@ -534,17 +534,46 @@ fn parse_case_tests(tokens: &[Token]) -> Result<Vec<CaseTest>> {
 }
 
 fn parse_swap(tokens: &[Token]) -> Result<Stmt> {
+    fn target(parser: &mut Parser) -> Result<(String, Option<Vec<Expr>>)> {
+        let name = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        if parser.accept_sym('(') {
+            let mut indices = Vec::new();
+            if !parser.accept_sym(')') {
+                loop {
+                    indices.push(parser.parse_expr()?);
+                    if parser.accept_sym(',') {
+                        continue;
+                    }
+                    parser.expect_sym(')')?;
+                    break;
+                }
+            }
+            if indices.is_empty() {
+                return Err(BasicError::new("Mistake"));
+            }
+            Ok((name, Some(indices)))
+        } else {
+            Ok((name, None))
+        }
+    }
+
     let mut parser = Parser::new(&tokens[1..]);
-    let a = parser
-        .next_ident()
-        .ok_or_else(|| BasicError::new("Mistake"))?
-        .to_ascii_uppercase();
+    let (a, a_indices) = target(&mut parser)?;
     parser.expect_sym(',')?;
-    let b = parser
-        .next_ident()
-        .ok_or_else(|| BasicError::new("Mistake"))?
-        .to_ascii_uppercase();
-    Ok(Stmt::Swap(a, b))
+    let (b, b_indices) = target(&mut parser)?;
+    match (a_indices, b_indices) {
+        (None, None) => Ok(Stmt::Swap(a, b)),
+        (Some(left_indices), Some(right_indices)) => Ok(Stmt::SwapArray {
+            left_name: a,
+            left_indices,
+            right_name: b,
+            right_indices,
+        }),
+        _ => Err(BasicError::new("Mistake")),
+    }
 }
 
 fn parse_local(tokens: &[Token], private: bool) -> Result<Stmt> {

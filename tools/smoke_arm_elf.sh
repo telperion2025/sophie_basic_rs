@@ -38,7 +38,12 @@ BAS
 cat > "$TMP/chr.bas" <<'BAS'
 10 PRINT CHR$(65)
 20 PRINT ASC("B")
-30 END
+30 PRINT CHR$(67)+"D"
+40 PRINT ASC(CHR$(66))
+50 PRINT ASC(LEFT$("HELLO",1))
+60 PRINT ASC(RIGHT$("HELLO",1))
+70 PRINT ASC(RIGHT$("HELLO",0))
+80 END
 BAS
 
 cat > "$TMP/sproc.bas" <<'BAS'
@@ -59,11 +64,153 @@ cat > "$TMP/sret.bas" <<'BAS'
 70 END
 BAS
 
+cat > "$TMP/str.bas" <<'BAS'
+10 X=-42
+20 PRINT STR$(X)
+30 PRINT STR$(X+1)
+40 A$=STR$(X)
+50 PRINT A$
+60 IF STR$(X)="-42" THEN PRINT "MATCH"
+70 IF STR$(X)=STR$(X) THEN PRINT "SAME"
+80 END
+BAS
+
+cat > "$TMP/val.bas" <<'BAS'
+10 PRINT VAL(" -42 ")
+20 PRINT VAL("+123")
+30 PRINT VAL("00042")
+40 PRINT VAL("X")
+50 PRINT VAL(STR$(99))
+60 PRINT VAL("-")
+70 END
+BAS
+
+cat > "$TMP/slices.bas" <<'BAS'
+10 A$="HELLO WORLD"
+20 PRINT LEFT$(A$,5)
+30 PRINT RIGHT$(A$,5)
+40 PRINT MID$(A$,7,3)
+50 PRINT MID$(A$,7)
+60 PRINT LEFT$(A$,99)
+70 PRINT RIGHT$(A$,99)
+80 PRINT LEFT$(A$,-1)
+90 PRINT MID$(A$,99,3)
+100 PRINT MID$(A$,7,0)
+110 B$=MID$(A$,7,3)
+120 PRINT B$
+130 END
+BAS
+
+cat > "$TMP/concat.bas" <<'BAS'
+10 A$="HELLO"
+20 B$=" WORLD"
+30 PRINT A$+B$
+40 PRINT A$+" "+B$
+50 PRINT LEFT$(A$+B$,5)
+60 PRINT RIGHT$(A$+B$,5)
+70 PRINT MID$(A$+B$,6,2)
+80 PRINT LEN(A$+B$)
+90 C$=A$+B$+"!"
+100 PRINT C$
+110 IF A$+B$="HELLO WORLD" THEN PRINT "MATCH"
+130 END
+BAS
+
+cat > "$TMP/comma.bas" <<'BAS'
+10 PRINT "A", "B", "C"
+20 PRINT "HELLO", "X"
+30 PRINT 1, 22, 333, 4
+40 PRINT "ABCDEFGH", "X"
+50 PRINT "ABCDEFG", "X"
+60 PRINT "ABCDEFGHI", "X"
+70 PRINT LEFT$("HELLO", 3), MID$("WORLD", 2, 3)
+80 PRINT STR$(123), STR$(-45)
+90 PRINT "A",
+100 PRINT "B",
+110 END
+BAS
+
+cat > "$TMP/sfn.bas" <<'BAS'
+10 DEF FN GREET$(NAME$)
+20 = "HELLO " + NAME$ + "!"
+30 ENDPROC
+40 X$=FN GREET$("WORLD")
+50 PRINT X$
+60 PRINT FN GREET$("SOPHIE")
+70 IF FN GREET$("X")="HELLO X!" THEN PRINT "MATCH"
+80 PRINT LEN(FN GREET$("AB"))
+90 PRINT LEFT$(FN GREET$("ABC"),6)
+100 DEF FNDOUBLE(X)=X*2
+110 PRINT FNDOUBLE(21)
+120 END
+BAS
+
+cat > "$TMP/instr.bas" <<'BAS'
+10 A$="HELLO WORLD"
+20 PRINT INSTR(A$,"WORLD")
+30 PRINT INSTR(A$,"HELLO")
+40 PRINT INSTR(A$,"L")
+50 PRINT INSTR(A$,"L",4)
+60 PRINT INSTR(A$,"L",5)
+70 PRINT INSTR(A$,"X")
+80 PRINT INSTR(A$,"")
+90 PRINT INSTR("","X")
+100 PRINT INSTR(A$,"WORLD",1)
+110 PRINT INSTR(A$,"WORLD",7)
+120 PRINT INSTR(A$,"WORLD",8)
+130 PRINT INSTR(A$,"WORLD",0)
+140 PRINT INSTR(A$,"WORLD",99)
+150 PRINT INSTR(CHR$(65)+CHR$(66),"AB")
+160 PRINT INSTR(LEFT$(A$,5)+RIGHT$(A$,5),"WORLD")
+170 END
+BAS
+
+cat > "$TMP/stringrep.bas" <<'BAS'
+10 PRINT STRING$(3, "A")
+20 PRINT STRING$(4, 66)
+30 PRINT STRING$(4, CHR$(67))
+40 PRINT STRING$(5, LEFT$("HELLO",1))
+50 PRINT STRING$(0, "X")
+60 PRINT STRING$(-1, "X")
+70 PRINT STRING$(1, "X")
+80 A$=STRING$(4, "Z") + "!"
+90 PRINT A$
+100 PRINT LEN(STRING$(5, "Q"))
+110 PRINT STRING$(3, STR$(65))
+120 END
+BAS
+
+cat > "$TMP/strarray.bas" <<'BAS'
+10 DIM A$(3)
+20 A$(0)="ZERO"
+30 A$(1)="HELLO"
+40 A$(2)="WORLD"
+50 A$(3)=A$(1)+" "+A$(2)
+60 PRINT A$(0); A$(1); A$(2); A$(3)
+70 DIM B$(1,1)
+80 B$(0,0)="A"
+90 B$(0,1)="B"
+100 B$(1,0)="C"
+110 B$(1,1)="D"
+120 PRINT B$(0,0); B$(0,1); B$(1,0); B$(1,1)
+130 B$(1,1)=B$(0,0)+B$(0,1)
+140 PRINT B$(1,1)
+150 END
+BAS
+
+
+capture() {
+  local qemu="$1" bin="$2"
+  "$qemu" "$bin"
+  printf '__SOPHIE_CAPTURE_END__'
+}
+
 run_one() {
   local arch="$1" flag="$2" qemu="$3"
   "$BIN" "$flag" "$TMP/hello.bas" "$TMP/hello.$arch"
   chmod +x "$TMP/hello.$arch"
-  out="$("$qemu" "$TMP/hello.$arch")"
+  out="$(capture "$qemu" "$TMP/hello.$arch")"
+  out="${out%__SOPHIE_CAPTURE_END__}"
   expected=$'HELLO\n42\n'
   if [ "$out" != "$expected" ]; then
     echo "FAIL $arch"
@@ -73,7 +220,8 @@ run_one() {
   fi
   "$BIN" "$flag" "$TMP/ret.bas" "$TMP/ret.$arch"
   chmod +x "$TMP/ret.$arch"
-  out2="$("$qemu" "$TMP/ret.$arch")"
+  out2="$(capture "$qemu" "$TMP/ret.$arch")"
+  out2="${out2%__SOPHIE_CAPTURE_END__}"
   if [ "$out2" != $'42\n' ]; then
     echo "FAIL $arch return-param"
     printf 'got: [%s]\n' "$out2"
@@ -81,7 +229,8 @@ run_one() {
   fi
   "$BIN" "$flag" "$TMP/len.bas" "$TMP/len.$arch"
   chmod +x "$TMP/len.$arch"
-  out3="$("$qemu" "$TMP/len.$arch")"
+  out3="$(capture "$qemu" "$TMP/len.$arch")"
+  out3="${out3%__SOPHIE_CAPTURE_END__}"
   if [ "$out3" != $'5\n' ]; then
     echo "FAIL $arch len"
     printf 'got: [%s]\n' "$out3"
@@ -89,7 +238,8 @@ run_one() {
   fi
   "$BIN" "$flag" "$TMP/cmp.bas" "$TMP/cmp.$arch"
   chmod +x "$TMP/cmp.$arch"
-  out4="$("$qemu" "$TMP/cmp.$arch")"
+  out4="$(capture "$qemu" "$TMP/cmp.$arch")"
+  out4="${out4%__SOPHIE_CAPTURE_END__}"
   if [ "$out4" != $'OK\n' ]; then
     echo "FAIL $arch strcmp"
     printf 'got: [%s]\n' "$out4"
@@ -97,15 +247,17 @@ run_one() {
   fi
   "$BIN" "$flag" "$TMP/chr.bas" "$TMP/chr.$arch"
   chmod +x "$TMP/chr.$arch"
-  out5="$("$qemu" "$TMP/chr.$arch")"
-  if [ "$out5" != $'A\n66\n' ]; then
+  out5="$(capture "$qemu" "$TMP/chr.$arch")"
+  out5="${out5%__SOPHIE_CAPTURE_END__}"
+  if [ "$out5" != $'A\n66\nCD\n66\n72\n79\n0\n' ]; then
     echo "FAIL $arch chr/asc"
     printf 'got: [%s]\n' "$out5"
     exit 1
   fi
   "$BIN" "$flag" "$TMP/sproc.bas" "$TMP/sproc.$arch"
   chmod +x "$TMP/sproc.$arch"
-  out6="$("$qemu" "$TMP/sproc.$arch")"
+  out6="$(capture "$qemu" "$TMP/sproc.$arch")"
+  out6="${out6%__SOPHIE_CAPTURE_END__}"
   if [ "$out6" != $'HI\n' ]; then
     echo "FAIL $arch string-proc"
     printf 'got: [%s]\n' "$out6"
@@ -113,10 +265,92 @@ run_one() {
   fi
   "$BIN" "$flag" "$TMP/sret.bas" "$TMP/sret.$arch"
   chmod +x "$TMP/sret.$arch"
-  out7="$("$qemu" "$TMP/sret.$arch")"
+  out7="$(capture "$qemu" "$TMP/sret.$arch")"
+  out7="${out7%__SOPHIE_CAPTURE_END__}"
   if [ "$out7" != $'OK\n' ]; then
     echo "FAIL $arch string-return"
     printf 'got: [%s]\n' "$out7"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/str.bas" "$TMP/str.$arch"
+  chmod +x "$TMP/str.$arch"
+  out8="$(capture "$qemu" "$TMP/str.$arch")"
+  out8="${out8%__SOPHIE_CAPTURE_END__}"
+  if [ "$out8" != $'-42\n-41\n-42\nMATCH\nSAME\n' ]; then
+    echo "FAIL $arch str$"
+    printf 'got: [%s]\n' "$out8"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/val.bas" "$TMP/val.$arch"
+  chmod +x "$TMP/val.$arch"
+  out9="$(capture "$qemu" "$TMP/val.$arch")"
+  out9="${out9%__SOPHIE_CAPTURE_END__}"
+  if [ "$out9" != $'-42\n123\n42\n0\n99\n0\n' ]; then
+    echo "FAIL $arch val"
+    printf 'got: [%s]\n' "$out9"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/slices.bas" "$TMP/slices.$arch"
+  chmod +x "$TMP/slices.$arch"
+  out10="$(capture "$qemu" "$TMP/slices.$arch")"
+  out10="${out10%__SOPHIE_CAPTURE_END__}"
+  if [ "$out10" != $'HELLO\nWORLD\nWOR\nWORLD\nHELLO WORLD\nHELLO WORLD\n\n\n\nWOR\n' ]; then
+    echo "FAIL $arch string-slices"
+    printf 'got: [%s]\n' "$out10"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/concat.bas" "$TMP/concat.$arch"
+  chmod +x "$TMP/concat.$arch"
+  out11="$(capture "$qemu" "$TMP/concat.$arch")"
+  out11="${out11%__SOPHIE_CAPTURE_END__}"
+  if [ "$out11" != $'HELLO WORLD\nHELLO  WORLD\nHELLO\nWORLD\n W\n11\nHELLO WORLD!\nMATCH\n' ]; then
+    echo "FAIL $arch string-concat"
+    printf 'got: [%s]\n' "$out11"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/comma.bas" "$TMP/comma.$arch"
+  chmod +x "$TMP/comma.$arch"
+  out12="$(capture "$qemu" "$TMP/comma.$arch")"
+  out12="${out12%__SOPHIE_CAPTURE_END__}"
+  if [ "$out12" != $'A       B       C\nHELLO   X\n1       22      333     4\nABCDEFGH        X\nABCDEFG X\nABCDEFGHI       X\nHEL     ORL\n123     -45\nA       B       ' ]; then
+    echo "FAIL $arch comma-print"
+    printf 'got: [%s]\n' "$out12"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/sfn.bas" "$TMP/sfn.$arch"
+  chmod +x "$TMP/sfn.$arch"
+  out13="$(capture "$qemu" "$TMP/sfn.$arch")"
+  out13="${out13%__SOPHIE_CAPTURE_END__}"
+  if [ "$out13" != $'HELLO WORLD!\nHELLO SOPHIE!\nMATCH\n9\nHELLO \n42\n' ]; then
+    echo "FAIL $arch string-fn-return"
+    printf 'got: [%s]\n' "$out13"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/instr.bas" "$TMP/instr.$arch"
+  chmod +x "$TMP/instr.$arch"
+  out14="$(capture "$qemu" "$TMP/instr.$arch")"
+  out14="${out14%__SOPHIE_CAPTURE_END__}"
+  if [ "$out14" != $'7\n1\n3\n4\n10\n0\n0\n0\n7\n7\n0\n7\n0\n1\n6\n' ]; then
+    echo "FAIL $arch instr"
+    printf 'got: [%s]\n' "$out14"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/stringrep.bas" "$TMP/stringrep.$arch"
+  chmod +x "$TMP/stringrep.$arch"
+  out15="$(capture "$qemu" "$TMP/stringrep.$arch")"
+  out15="${out15%__SOPHIE_CAPTURE_END__}"
+  if [ "$out15" != $'AAA\nBBBB\nCCCC\nHHHHH\n\n\nX\nZZZZ!\n5\n666\n' ]; then
+    echo "FAIL $arch string-repeat"
+    printf 'got: [%s]\n' "$out15"
+    exit 1
+  fi
+  "$BIN" "$flag" "$TMP/strarray.bas" "$TMP/strarray.$arch"
+  chmod +x "$TMP/strarray.$arch"
+  out16="$(capture "$qemu" "$TMP/strarray.$arch")"
+  out16="${out16%__SOPHIE_CAPTURE_END__}"
+  if [ "$out16" != $'ZEROHELLOWORLDHELLO WORLD\nABCD\nAB\n' ]; then
+    echo "FAIL $arch string-arrays"
+    printf 'got: [%s]\n' "$out16"
     exit 1
   fi
   echo "ok $arch"

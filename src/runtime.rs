@@ -351,6 +351,36 @@ impl<'a> Runtime<'a> {
                 self.set_var(b, av)?;
                 Ok(Flow::Next)
             }
+            Stmt::SwapArray {
+                left_name,
+                left_indices,
+                right_name,
+                right_indices,
+            } => {
+                let left_indices = self.eval_indices(left_indices)?;
+                let right_indices = self.eval_indices(right_indices)?;
+                let left_key = left_name.to_ascii_uppercase();
+                let right_key = right_name.to_ascii_uppercase();
+                let left_value = self
+                    .arrays
+                    .get(&left_key)
+                    .ok_or_else(|| BasicError::new("No such array"))?
+                    .get(&left_indices)?;
+                let right_value = self
+                    .arrays
+                    .get(&right_key)
+                    .ok_or_else(|| BasicError::new("No such array"))?
+                    .get(&right_indices)?;
+                self.arrays
+                    .get_mut(&left_key)
+                    .ok_or_else(|| BasicError::new("No such array"))?
+                    .set(&left_indices, right_value)?;
+                self.arrays
+                    .get_mut(&right_key)
+                    .ok_or_else(|| BasicError::new("No such array"))?
+                    .set(&right_indices, left_value)?;
+                Ok(Flow::Next)
+            }
             Stmt::Local(names) | Stmt::Private(names) => {
                 self.localize_names(names)?;
                 Ok(Flow::Next)

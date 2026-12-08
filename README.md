@@ -61,7 +61,7 @@ Not yet implemented:
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
 - full native ARM ABI: string params/ops, more output-parameter forms, and `CALL`
-- native string concat/slices/len, comma `PRINT` zones, float formatting
+- float formatting
 - CPU cabinet / emulation backends
 - inline assembler
 - SOPHIE libraries
@@ -114,6 +114,13 @@ src/main.rs     CLI
 The native ARM path is intentionally a genuine compiler: it emits ARM/AArch64
 machine code rather than emulating an ARM CPU. Non-ARM CPU targets will use
 emulation backends.
+
+The current native ARM string subset includes literal/variable printing, `LEN`,
+string equality/inequality + lexicographic ordering, `CHR$`, `ASC`, integer `STR$`, integer `VAL`,
+`LEFT$`, `RIGHT$`, `MID$`, `INSTR`, `STRING$`, string concatenation,
+comma `PRINT` zones, 1-D/2-D string arrays, numeric/string `SWAP`, whole-array `SWAP`, `LOCAL`,
+numeric + string scalar `PRIVATE`, string procedure parameters, scalar string return outputs,
+string `FN` returns (block and inline), and simple string assignment.
 
 The core is deliberately free of third-party crates. It uses `std` for the
 hosted first milestone, but the module split is intended to make the language
