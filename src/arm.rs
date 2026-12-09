@@ -3888,10 +3888,11 @@ fn compile_native_range_with_exits(
                         "FOR" => exits.for_label,
                         "WHILE" => exits.while_label,
                         "REPEAT" => exits.repeat_label,
+                        "PROC" | "FN" => c.return_label,
                         _ => None,
                     }
                     .ok_or_else(|| {
-                        BasicError::new(format!("ARM compiler: EXIT {upper} outside loop"))
+                        BasicError::new(format!("ARM compiler: EXIT {upper} outside context"))
                     })?;
                     c.emit_branch(label);
                 }

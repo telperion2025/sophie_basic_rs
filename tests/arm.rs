@@ -912,3 +912,14 @@ fn arm32_compiles_exit_for_while_repeat() {
     let source = "10 FOR I=1 TO 10\n20 EXIT FOR\n30 NEXT\n40 J=0\n50 WHILE J<10\n60 J=J+1\n70 EXIT WHILE\n80 ENDWHILE\n90 REPEAT\n100 EXIT REPEAT\n110 UNTIL 0\n120 PRINT I;J\n130 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+#[test]
+fn arm64_compiles_exit_proc_and_fn() {
+    let source = "10 PROCfoo\n20 PRINT FNbar(2)\n30 END\n40 DEF PROCfoo\n50 PRINT 1\n60 EXIT PROC\n70 PRINT 9\n80 ENDPROC\n90 DEF FNbar(X)\n100 EXIT FN\n110 =X+100\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_exit_proc_and_fn() {
+    let source = "10 PROCfoo\n20 PRINT FNbar(2)\n30 END\n40 DEF PROCfoo\n50 PRINT 1\n60 EXIT PROC\n70 PRINT 9\n80 ENDPROC\n90 DEF FNbar(X)\n100 EXIT FN\n110 =X+100\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
