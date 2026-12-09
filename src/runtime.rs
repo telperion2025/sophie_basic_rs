@@ -90,6 +90,9 @@ pub struct Runtime<'a> {
     data_pos: usize,
     return_value: Option<Value>,
     frames: Vec<Vec<(String, Option<Value>)>>,
+    private_store: HashMap<(bool, String), HashMap<String, Value>>,
+    call_stack: Vec<(bool, String)>,
+    private_calls: Vec<Vec<String>>,
     on_error: Option<Vec<Stmt>>,
     error_active: bool,
     err: i64,
@@ -114,6 +117,9 @@ impl<'a> Runtime<'a> {
             data_pos: 0,
             return_value: None,
             frames: Vec::new(),
+            private_store: HashMap::new(),
+            call_stack: Vec::new(),
+            private_calls: Vec::new(),
             on_error: None,
             error_active: false,
             err: 0,
@@ -381,8 +387,12 @@ impl<'a> Runtime<'a> {
                     .set(&right_indices, left_value)?;
                 Ok(Flow::Next)
             }
-            Stmt::Local(names) | Stmt::Private(names) => {
+            Stmt::Local(names) => {
                 self.localize_names(names)?;
+                Ok(Flow::Next)
+            }
+            Stmt::Private(names) => {
+                self.localize_private(names)?;
                 Ok(Flow::Next)
             }
             Stmt::OnError(handler) => {
@@ -673,9 +683,91 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    fn localize_private(&mut self, names: &[String]) -> Result<()> {
+        // Persistent per-definition PRIVATE storage (mirrors SOPHIE's
+        // private_store): values survive across calls and are restored into
+        // the variable map on entry; the overwritten globals are saved in the
+        // current frame and restored on exit, when current values are written
+        // back to the persistent store.
+        if self.frames.is_empty() {
+            return Err(BasicError::new("Mistake"));
+        }
+        let Some(key) = self.call_stack.last().cloned() else {
+            return Err(BasicError::new("Mistake"));
+        };
+        let recursive_activation = self.call_stack[..self.call_stack.len() - 1]
+            .iter()
+            .any(|active| active == &key);
+        for name in names {
+            let var_key = name.to_ascii_uppercase();
+            if self
+                .private_calls
+                .last()
+                .is_some_and(|active| active.contains(&var_key))
+            {
+                continue;
+            }
+            let existed = self
+                .private_store
+                .get(&key)
+                .is_some_and(|store| store.contains_key(&var_key));
+            if existed && recursive_activation {
+                // Sync the enclosing activation's current value into the
+                // shared store before loading it for this activation.
+                if let Some(current) = self.vars.get(&var_key).cloned() {
+                    self.private_store
+                        .get_mut(&key)
+                        .unwrap()
+                        .insert(var_key.clone(), current);
+                }
+            }
+            let saved_value = self.vars.get(&var_key).cloned();
+            self.frames
+                .last_mut()
+                .unwrap()
+                .push((var_key.clone(), saved_value));
+            self.private_calls.last_mut().unwrap().push(var_key.clone());
+            let store = self.private_store.entry(key.clone()).or_default();
+            let value = store
+                .entry(var_key.clone())
+                .or_insert_with(|| Value::default_for_name(name))
+                .clone();
+            self.vars.insert(var_key, value);
+        }
+        Ok(())
+    }
+
     fn restore_frame(&mut self) {
+        // Write back this activation's PRIVATE values to the persistent
+        // per-definition store before saved globals are restored below.
+        let private_names = self.private_calls.last().cloned().unwrap_or_default();
+        let recursive_activation = self.call_stack.last().is_some_and(|key| {
+            self.call_stack[..self.call_stack.len() - 1]
+                .iter()
+                .any(|active| active == key)
+        });
+        if let (Some(key), Some(names)) = (
+            self.call_stack.last().cloned(),
+            self.private_calls.last().cloned(),
+        ) {
+            if let Some(store) = self.private_store.get_mut(&key) {
+                for name in &names {
+                    if let Some(value) = self.vars.get(name).cloned() {
+                        store.insert(name.clone(), value);
+                    }
+                }
+            }
+        }
+        self.private_calls.pop();
         if let Some(frame) = self.frames.pop() {
             for (name, old) in frame.into_iter().rev() {
+                // A recursive PRIVATE activation shares the per-definition
+                // store with its caller: leave the shared current value in
+                // place on exit instead of restoring the entry snapshot.
+                // The outermost activation restores the global as usual.
+                if recursive_activation && private_names.contains(&name) {
+                    continue;
+                }
                 match old {
                     Some(value) => {
                         self.vars.insert(name, value);
@@ -779,6 +871,8 @@ impl<'a> Runtime<'a> {
         }
         let saved = self.bind_params(&def.params, values)?;
         self.frames.push(Vec::new());
+        self.call_stack.push((false, lookup.clone()));
+        self.private_calls.push(Vec::new());
         let result = self.exec_lines(def.start + 1, def.end, true);
         let mut out_values = Vec::with_capacity(outputs.len());
         for (index, caller) in &outputs {
@@ -791,6 +885,7 @@ impl<'a> Runtime<'a> {
             out_values.push((caller.clone(), value));
         }
         self.restore_frame();
+        self.call_stack.pop();
         self.restore_params(saved);
         for (caller, value) in out_values {
             self.set_var(&caller, value)?;
@@ -815,6 +910,8 @@ impl<'a> Runtime<'a> {
         let values = self.eval_args(args)?;
         let saved = self.bind_params(&def.params, values)?;
         self.frames.push(Vec::new());
+        self.call_stack.push((true, lookup.clone()));
+        self.private_calls.push(Vec::new());
         let result = if let Some(inline) = &def.inline {
             self.eval(inline)
         } else {
@@ -830,6 +927,7 @@ impl<'a> Runtime<'a> {
             }
         };
         self.restore_frame();
+        self.call_stack.pop();
         self.restore_params(saved);
         result
     }

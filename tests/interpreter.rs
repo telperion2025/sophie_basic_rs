@@ -107,6 +107,100 @@ fn input_values() {
 }
 
 #[test]
+fn private_counter_persists_across_calls() {
+    let source = r#"
+10 DEF PROC COUNT
+20 PRIVATE X
+30 X=X+1
+40 PRINT X
+50 ENDPROC
+60 X=100
+70 PROC COUNT
+80 PROC COUNT
+90 PRINT X
+100 END
+"#;
+    assert_eq!(run(source), "         1\n         2\n       100\n");
+}
+
+#[test]
+fn private_string_persists_across_calls() {
+    let source = r#"
+10 DEF PROC P
+20 PRIVATE S$
+30 IF S$="" THEN S$="HELLO"
+40 PRINT S$
+50 S$=S$+"!"
+60 ENDPROC
+70 PROC P
+80 PROC P
+90 END
+"#;
+    assert_eq!(run(source), "HELLO\nHELLO!\n");
+}
+
+#[test]
+fn local_resets_each_call() {
+    let source = r#"
+10 X=100
+20 PROCp
+30 PROCp
+40 PRINT "[";X;"]"
+50 END
+60 DEF PROCp
+70 LOCAL X
+80 X=X+1
+90 PRINT X;
+100 ENDPROC
+"#;
+    assert_eq!(run(source), "         1         1[100]\n");
+}
+
+#[test]
+fn private_recursive_activation_shares_store() {
+    let source = r#"
+10 X=100
+20 PROCp(2)
+30 PROCp(0)
+40 PRINT "[";X;"]"
+50 END
+60 DEF PROCp(V)
+70 PRIVATE X
+80 X=X+1
+90 PRINT X;
+100 IF V>0 THEN
+110 PROCp(V-1)
+120 ENDIF
+130 ENDPROC
+"#;
+    assert_eq!(
+        run(source),
+        "         1         2         3         4[100]\n"
+    );
+}
+
+#[test]
+fn private_stores_are_per_definition() {
+    let source = r#"
+10 X=5
+20 PROCa
+30 PROCb
+40 PRINT "[";X;"]"
+50 END
+60 DEF PROCa
+70 PRIVATE X
+80 X=11
+90 ENDPROC
+100 DEF PROCb
+110 PRIVATE X
+120 X=X+1
+130 PRINT X;
+140 ENDPROC
+"#;
+    assert_eq!(run(source), "         1[5]\n");
+}
+
+#[test]
 fn reports_errors_with_line() {
     let error = run_source("10 PRINT 1/0\n", Vec::new()).unwrap_err();
     assert_eq!(error.line, Some(10));
