@@ -1108,6 +1108,108 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_string_case_order(
+        &mut self,
+        op: BinOp,
+        expr: &Expr,
+        selector_ptr_slot: usize,
+        selector_len_slot: usize,
+        match_label: usize,
+    ) -> Result<()> {
+        // Lexicographically compare stored selector (S) to expr string (T).
+        // Branch to match_label when S op T holds; fall through otherwise.
+        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return Err(BasicError::new("ARM compiler: bad string CASE ordering"));
+        }
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let expr_ptr_slot = base;
+        let expr_len_slot = base + 1;
+        let i_slot = base + 2;
+        self.temp_cursor += 3;
+        let is_alloc = self.is_allocated_string_expr(expr);
+        self.emit_string_value_to(expr, 1, 2)?;
+        self.emit_store(1, expr_ptr_slot)?;
+        self.emit_store(2, expr_len_slot)?;
+
+        let true_path = self.new_label();
+        let false_path = self.new_label();
+        let byte_diff = self.new_label();
+        let length_decision = self.new_label();
+        let loop_label = self.new_label();
+        let min_ready = self.new_label();
+
+        // reg3 = min(selector_len, expr_len)
+        self.emit_load(3, selector_len_slot)?;
+        self.emit_load(4, expr_len_slot)?;
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xD, min_ready); // le => selector len is min
+        self.emit_move(3, 4)?;
+        self.place_label(min_ready);
+
+        self.emit_imm(5, 0)?;
+        self.emit_store(5, i_slot)?;
+        self.place_label(loop_label);
+        self.emit_load(5, i_slot)?;
+        self.emit_cmp_reg(5, 3);
+        self.emit_bcond_label(0, length_decision); // eq => common prefix exhausted
+
+        self.emit_load(8, selector_ptr_slot)?;
+        self.emit_add_regs(8, 8, 5);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0106, "ldrb w6, [x8]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D8_6000, "ldrb r6, [r8]"),
+        }
+        self.emit_load(9, expr_ptr_slot)?;
+        self.emit_add_regs(9, 9, 5);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0127, "ldrb w7, [x9]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D9_7000, "ldrb r7, [r9]"),
+        }
+        self.emit_cmp_reg(6, 7);
+        self.emit_bcond_label(1, byte_diff); // ne
+        self.emit_load(5, i_slot)?;
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_store(5, i_slot)?;
+        self.emit_branch(loop_label);
+
+        self.place_label(byte_diff);
+        let byte_cond = match op {
+            BinOp::Lt | BinOp::Le => 0xB, // selector byte < expr byte
+            BinOp::Gt | BinOp::Ge => 0xC, // selector byte > expr byte
+            _ => unreachable!(),
+        };
+        self.emit_bcond_label(byte_cond, true_path);
+        self.emit_branch(false_path);
+
+        self.place_label(length_decision);
+        self.emit_load(3, selector_len_slot)?;
+        self.emit_load(4, expr_len_slot)?;
+        self.emit_cmp_reg(3, 4);
+        let len_cond = match op {
+            BinOp::Lt => 0xB,
+            BinOp::Le => 0xD,
+            BinOp::Gt => 0xC,
+            BinOp::Ge => 0xA,
+            _ => unreachable!(),
+        };
+        self.emit_bcond_label(len_cond, true_path);
+        self.emit_branch(false_path);
+
+        self.place_label(true_path);
+        if is_alloc {
+            self.emit_munmap_slots(expr_ptr_slot, expr_len_slot)?;
+        }
+        self.emit_branch(match_label);
+
+        self.place_label(false_path);
+        if is_alloc {
+            self.emit_munmap_slots(expr_ptr_slot, expr_len_slot)?;
+        }
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
     fn emit_adr(&mut self, reg: u32, data_offset: usize) {
         let at = self.bytes.len();
         match self.mode {
@@ -4354,9 +4456,15 @@ fn emit_native_case_test(
         }
         CaseTest::Range(start, end) => {
             if is_str {
-                return Err(BasicError::new(
-                    "ARM compiler: string CASE range not supported",
-                ));
+                let len_slot = selector_len_slot.unwrap();
+                let ok1 = c.new_label();
+                c.emit_string_case_order(BinOp::Ge, start, selector_slot, len_slot, ok1)?;
+                let fail = c.new_label();
+                c.emit_branch(fail);
+                c.place_label(ok1);
+                c.emit_string_case_order(BinOp::Le, end, selector_slot, len_slot, match_label)?;
+                c.place_label(fail);
+                return Ok(());
             }
             let ok1 = c.new_label();
             c.emit_load(0, selector_slot)?;
@@ -4374,9 +4482,24 @@ fn emit_native_case_test(
         }
         CaseTest::Compare(op, expr) => {
             if is_str {
-                return Err(BasicError::new(
-                    "ARM compiler: string CASE compare not supported",
-                ));
+                let len_slot = selector_len_slot.unwrap();
+                match op {
+                    BinOp::Eq => {
+                        c.emit_string_case_eq(expr, selector_slot, len_slot, match_label)?;
+                    }
+                    BinOp::Ne => {
+                        // Equality helper falls through on not-equal, branches to a
+                        // local label on equal; invert by branching to match in between.
+                        let eq_label = c.new_label();
+                        c.emit_string_case_eq(expr, selector_slot, len_slot, eq_label)?;
+                        c.emit_branch(match_label);
+                        c.place_label(eq_label);
+                    }
+                    _ => {
+                        c.emit_string_case_order(*op, expr, selector_slot, len_slot, match_label)?;
+                    }
+                }
+                return Ok(());
             }
             c.emit_load(0, selector_slot)?;
             c.emit_expr(expr, 1)?;

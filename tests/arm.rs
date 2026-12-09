@@ -972,3 +972,15 @@ fn arm32_compiles_case_range_and_block_body() {
     let source = "10 X=5\n20 Y=0\n30 CASE X OF\n40 WHEN 1 TO 3: Y=1\n50 WHEN 4 TO 6\n60 Y=2\n70 OTHERWISE: Y=3\n80 ENDCASE\n90 PRINT Y\n100 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_string_case_range_and_compare() {
+    let source = "10 S$=\"m\"\n20 CASE S$ OF\n30 WHEN \"a\" TO \"k\": PRINT 1\n40 WHEN IS > \"k\": PRINT 2\n50 OTHERWISE: PRINT 0\n60 ENDCASE\n70 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_string_case_range_and_compare() {
+    let source = "10 S$=\"m\"\n20 CASE S$ OF\n30 WHEN \"a\" TO \"k\": PRINT 1\n40 WHEN IS > \"k\": PRINT 2\n50 OTHERWISE: PRINT 0\n60 ENDCASE\n70 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
