@@ -1117,3 +1117,15 @@ fn arm32_compiles_pow_and_int() {
         "10 PRINT 2^10;2^0;0^5;(-3)^3;INT(42);INT(-7)\n20 X=3\n30 PRINT X^4;2^(1+2)\n40 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_rnd() {
+    let source = "10 PRINT RND(6);RND(100);RND(-6);RND()\n20 X=RND(10)\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_rnd() {
+    let source = "10 PRINT RND(6);RND(100);RND(-6);RND()\n20 X=RND(10)\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}

@@ -63,6 +63,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         error_state_offset: None,
         error_handler: None,
         current_line: 0,
+        rng_state_offset: None,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -138,6 +139,7 @@ struct Compiler {
     error_state_offset: Option<usize>, // .data: ERR, ERL, REPORT$ ptr/len, active flag
     error_handler: Option<Vec<Stmt>>,  // compile-time ON ERROR handler statements
     current_line: u32,                 // line being compiled (for ERL)
+    rng_state_offset: Option<usize>,   // .data offset of the 64-bit RND state
 }
 
 impl Compiler {
@@ -374,6 +376,13 @@ impl Compiler {
                     }
                     // Native values are integers, so truncation is identity.
                     self.emit_expr(&args[0], reg)?;
+                    return Ok(());
+                }
+                if upper == "RND" {
+                    if args.len() > 1 {
+                        return Err(BasicError::new("ARM compiler: RND takes 0 or 1 args"));
+                    }
+                    self.emit_rnd(args.first(), reg)?;
                     return Ok(());
                 }
                 if upper == "VAL" {
@@ -4032,6 +4041,195 @@ impl Compiler {
         Ok(())
     }
 
+    fn ensure_rng_state(&mut self) -> usize {
+        if let Some(offset) = self.rng_state_offset {
+            return offset;
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let offset = self.data.len();
+        // Hosted RNG seed (Runtime::new). Stored little-endian so the ARM32
+        // low word sits at offset and the high word at offset+4.
+        self.data
+            .extend_from_slice(&0x5EED_1234_ABCD_0001u64.to_le_bytes());
+        self.rng_state_offset = Some(offset);
+        offset
+    }
+
+    fn emit_update_rng(&mut self, state_offset: usize) -> Result<()> {
+        // Advance the hosted LCG: state = state*6364136223846793005 +
+        // 1442695040888963407 (mod 2^64). Leaves S = state>>11: in x0 on
+        // AArch64; split as sh=r4 (S>>32, 21 bits) and slo=r5 (S low32) on ARM32.
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_adr(12, state_offset);
+                self.emit_load_base(0, 12)?;
+                self.emit_imm(1, 6364136223846793005)?;
+                // mul x0, x0, x1
+                self.emit_word(0x9B00_0000 | (1 << 16) | (0x1F << 10), "mul x0, x0, x1");
+                self.emit_imm(1, 1442695040888963407)?;
+                self.emit_add_regs(0, 0, 1);
+                self.emit_store_base(0, 12)?;
+                // lsr x0, x0, #11
+                self.emit_word(0xD340_0000 | (11 << 16) | (63 << 10), "lsr x0, x0, #11");
+            }
+            ArmMode::Arm32 => {
+                // r0 = state lo, r1 = state hi
+                self.emit_adr(12, state_offset);
+                self.emit_load_base(0, 12)?;
+                self.emit_add_imm(12, 12, 4)?;
+                self.emit_load_base(1, 12)?;
+                // umull r2, r3, r0, r4(c0) ; r2/r3 = s0*c0 (64-bit)
+                self.emit_imm(4, 0x4C95_7F2D)?;
+                self.emit_word(
+                    0xE080_0000 | (3 << 16) | (2 << 12) | (4 << 8) | 0x90,
+                    "umull r2, r3, r0, r4",
+                );
+                // r3 += s0*c1 (low32)
+                self.emit_imm(4, 0x5851_F42D)?;
+                self.emit_word(0xE000_0090 | (5 << 16) | (4 << 8), "mul r5, r0, r4");
+                self.emit_add_regs(3, 3, 5);
+                // r3 += s1*c0 (low32)
+                self.emit_imm(4, 0x4C95_7F2D)?;
+                self.emit_word(0xE000_0090 | (5 << 16) | (4 << 8) | 1, "mul r5, r1, r4");
+                self.emit_add_regs(3, 3, 5);
+                // r2 += A_lo (adds, carry into r3 via adc with r4=0)
+                self.emit_imm(4, 0xF767_814F)?;
+                self.emit_word(0xE090_0000 | (2 << 16) | (2 << 12) | 4, "adds r2, r2, r4");
+                self.emit_word(0xE3A0_4000, "mov r4, #0");
+                self.emit_word(0xE0A0_0000 | (3 << 16) | (3 << 12) | 4, "adc r3, r3, r4");
+                // r3 += A_hi
+                self.emit_imm(4, 0x1405_7B7E)?;
+                self.emit_add_regs(3, 3, 4);
+                // store new state
+                self.emit_adr(12, state_offset);
+                self.emit_store_base(2, 12)?;
+                self.emit_add_imm(12, 12, 4)?;
+                self.emit_store_base(3, 12)?;
+                // sh = hi >> 11 -> r4 ; slo = (lo>>11) | ((hi&0x7FF)<<21) -> r5
+                self.emit_word(
+                    0xE1A0_0000 | (4 << 12) | (11 << 7) | (1 << 5) | 3,
+                    "lsr r4, r3, #11",
+                );
+                self.emit_word(
+                    0xE1A0_0000 | (5 << 12) | (11 << 7) | (1 << 5) | 2,
+                    "lsr r5, r2, #11",
+                );
+                self.emit_imm(6, 0x7FF)?;
+                self.emit_word(0xE000_0000 | (3 << 16) | (6 << 12) | 6, "and r6, r3, r6");
+                self.emit_word(0xE1A0_0000 | (6 << 12) | (21 << 7) | 6, "lsl r6, r6, #21");
+                self.emit_add_regs(5, 5, 6);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_rnd(&mut self, arg: Option<&Expr>, reg: u32) -> Result<()> {
+        // Hosted RND(n): floor((state>>11) * |n| / 2^53) after advancing the
+        // LCG state; RND()/RND(0) return the raw S = state>>11 integer on
+        // native (the hosted float fraction has no integer representation).
+        let state_offset = self.ensure_rng_state();
+        let saved_cursor = self.temp_cursor;
+        let max_slot = self.temp_base + self.temp_cursor;
+        let zero_label = self.new_label();
+        let done_label = self.new_label();
+        if let Some(expr) = arg {
+            self.emit_expr(expr, 0)?;
+            // max = |value| (unsigned; INT_MIN wraps to 2^63 as u64)
+            let abs_done = self.new_label();
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(0xA, abs_done); // ge
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0xCB00_0000 | (0x1F << 5), "neg x0, x0"),
+                ArmMode::Arm32 => self.emit_word(0xE260_0000, "rsb r0, r0, #0"),
+            }
+            self.place_label(abs_done);
+            self.emit_store(0, max_slot)?;
+            self.temp_cursor += 1;
+            self.emit_load(0, max_slot)?;
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(0, zero_label); // eq => RND(0) == RND()
+            self.emit_update_rng(state_offset)?;
+            match self.mode {
+                ArmMode::Arm64 => {
+                    // x0 = S; load max into x1
+                    self.emit_load(1, max_slot)?;
+                    // umulh x2, x0, x1
+                    self.emit_word(0x9BC0_7C00 | (1 << 16) | 2, "umulh x2, x0, x1");
+                    // mul x3, x0, x1
+                    self.emit_word(0x9B00_0000 | (1 << 16) | (0x1F << 10) | 3, "mul x3, x0, x1");
+                    // lsl x4, x2, #11 ; lsr x3, x3, #53 ; orr x4, x4, x3
+                    self.emit_word(
+                        0xD340_0000 | (53 << 16) | (52 << 10) | (2 << 5) | 4,
+                        "lsl x4, x2, #11",
+                    );
+                    self.emit_word(
+                        0xD340_0000 | (53 << 16) | (63 << 10) | (3 << 5) | 3,
+                        "lsr x3, x3, #53",
+                    );
+                    self.emit_word(0xAA00_0000 | (3 << 16) | (4 << 5) | 4, "orr x4, x4, x3");
+                    if reg != 4 {
+                        self.emit_move(reg, 4)?;
+                    }
+                }
+                ArmMode::Arm32 => {
+                    // sh=r4, slo=r5; load max into r6
+                    self.emit_load(6, max_slot)?;
+                    // A = sh*max: umull r0, r1, r4, r6
+                    self.emit_word(
+                        0xE080_0000 | (1 << 16) | (6 << 8) | 0x90 | 4,
+                        "umull r0, r1, r4, r6",
+                    );
+                    // B = slo*max: umull r2, r3, r5, r6
+                    self.emit_word(
+                        0xE080_0000 | (3 << 16) | (2 << 12) | (6 << 8) | 0x90 | 5,
+                        "umull r2, r3, r5, r6",
+                    );
+                    // r6 = A_hi << 11
+                    self.emit_word(0xE1A0_0000 | (6 << 12) | (11 << 7) | 1, "lsl r6, r1, #11");
+                    // r2 = A_lo >> 21
+                    self.emit_word(
+                        0xE1A0_0000 | (2 << 12) | (21 << 7) | (1 << 5),
+                        "lsr r2, r0, #21",
+                    );
+                    self.emit_add_regs(6, 6, 2);
+                    // r7 = ((A_lo & 0x1FFFFF) + B_hi) >> 21
+                    self.emit_imm(7, 0x1F_FFFF)?;
+                    self.emit_word(0xE000_0000 | (7 << 12) | 7, "and r7, r0, r7");
+                    self.emit_add_regs(7, 7, 3);
+                    self.emit_word(
+                        0xE1A0_0000 | (7 << 12) | (21 << 7) | (1 << 5) | 7,
+                        "lsr r7, r7, #21",
+                    );
+                    self.emit_add_regs(6, 6, 7);
+                    if reg != 6 {
+                        self.emit_move(reg, 6)?;
+                    }
+                }
+            }
+            self.emit_branch(done_label);
+        }
+        self.place_label(zero_label);
+        self.emit_update_rng(state_offset)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                if reg != 0 {
+                    self.emit_move(reg, 0)?;
+                }
+            }
+            ArmMode::Arm32 => {
+                // r5 = S low32
+                if reg != 5 {
+                    self.emit_move(reg, 5)?;
+                }
+            }
+        }
+        self.place_label(done_label);
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
     fn emit_load_private_num(&mut self, reg: u32, data_offset: usize) -> Result<()> {
         let addr = 12u32;
         self.emit_adr(addr, data_offset);
@@ -4581,6 +4779,7 @@ fn compile_native_program_inner(
         error_state_offset: None,
         error_handler: None,
         current_line: 0,
+        rng_state_offset: None,
     };
     let done_label = c.new_label();
     c.done_label = Some(done_label);
