@@ -853,3 +853,15 @@ fn arm32_compiles_not() {
     let source = "10 A=0\n20 PRINT NOT A;NOT 1\n30 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_div_and_mod() {
+    let source = "10 PRINT 10 DIV 3;10 MOD 3;(-7) DIV 2;(-7) MOD 2\n20 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_div_and_mod() {
+    let source = "10 PRINT 10 DIV 3;10 MOD 3;(-7) DIV 2;(-7) MOD 2\n20 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}

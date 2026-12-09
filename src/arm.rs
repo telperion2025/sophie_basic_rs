@@ -168,10 +168,13 @@ impl Compiler {
                 self.place_label(done);
             }
             Expr::Binary(op, left, right) => {
-                if contains_call(left) || contains_call(right) {
+                let needs_temp = contains_call(left)
+                    || contains_call(right)
+                    || matches!(op, BinOp::Mod | BinOp::IDiv);
+                if needs_temp {
                     if reg != 0 {
                         return Err(BasicError::new(
-                            "ARM compiler: call expression requires result register 0",
+                            "ARM compiler: complex expression requires result register 0",
                         ));
                     }
                     let base = self.temp_cursor;
@@ -547,6 +550,27 @@ impl Compiler {
                     format!("mul x{}, x{}, x{}", dst, dst, rhs),
                 );
             }
+            (ArmMode::Arm64, BinOp::IDiv) => {
+                self.emit_word(
+                    0x9AC0_0C00 | (rhs << 16) | (dst << 5) | dst,
+                    format!("sdiv x{}, x{}, x{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm64, BinOp::Mod) => {
+                // x6 = dst / rhs; dst = dst - x6 * rhs
+                self.emit_word(
+                    0x9AC0_0C00 | (rhs << 16) | (dst << 5) | 6,
+                    format!("sdiv x6, x{}, x{}", dst, rhs),
+                );
+                self.emit_word(
+                    0x9B00_0000 | (rhs << 16) | (0x1F << 10) | (6 << 5) | 6,
+                    format!("mul x6, x6, x{}", rhs),
+                );
+                self.emit_word(
+                    0xCB00_0000 | (6 << 16) | (dst << 5) | dst,
+                    format!("sub x{}, x{}, x6", dst, dst),
+                );
+            }
             (ArmMode::Arm32, BinOp::Add) => {
                 self.emit_word(
                     0xE080_0000 | (dst << 16) | (dst << 12) | rhs,
@@ -563,6 +587,27 @@ impl Compiler {
                 self.emit_word(
                     0xE000_0090 | (dst << 16) | (rhs << 8) | dst,
                     format!("mul r{}, r{}, r{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm32, BinOp::IDiv) => {
+                self.emit_word(
+                    0xE710_F010 | (dst << 16) | (rhs << 8) | dst,
+                    format!("sdiv r{}, r{}, r{}", dst, dst, rhs),
+                );
+            }
+            (ArmMode::Arm32, BinOp::Mod) => {
+                // r6 = dst / rhs; r6 = r6 * rhs; dst = dst - r6
+                self.emit_word(
+                    0xE710_F010 | (6 << 16) | (rhs << 8) | dst,
+                    format!("sdiv r6, r{}, r{}", dst, rhs),
+                );
+                self.emit_word(
+                    0xE000_0090 | (6 << 16) | (rhs << 8) | 6,
+                    format!("mul r6, r6, r{}", rhs),
+                );
+                self.emit_word(
+                    0xE040_0000 | (dst << 16) | (dst << 12) | 6,
+                    format!("sub r{}, r{}, r6", dst, dst),
                 );
             }
             _ => {
