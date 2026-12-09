@@ -55,6 +55,8 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         done_label: None,
         gosub_stack_offset: None,
         gosub_sp_offset: 0,
+        global_num_slots: HashMap::new(),
+        global_str_slots: HashMap::new(),
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -121,6 +123,8 @@ struct Compiler {
     done_label: Option<usize>,         // main-program epilogue label for END/STOP
     gosub_stack_offset: Option<usize>, // .data offset of GOSUB return-address stack
     gosub_sp_offset: usize,            // .data offset of GOSUB stack depth cell
+    global_num_slots: HashMap<String, usize>, // shared top-level numeric scalars in .data
+    global_str_slots: HashMap<String, usize>, // shared top-level string ptr+len in .data
 }
 
 impl Compiler {
@@ -365,8 +369,13 @@ impl Compiler {
                         }
                         Expr::Var(v) if v.ends_with('$') => {
                             let key = v.to_ascii_uppercase();
-                            if let Some(offset) = self.private_str_slots.get(&key).copied() {
-                                // private ptr at offset, len at offset+word
+                            if let Some(offset) = self
+                                .private_str_slots
+                                .get(&key)
+                                .copied()
+                                .or_else(|| self.global_str_slots.get(&key).copied())
+                            {
+                                // ptr at offset, len at offset+word
                                 let addr = 3u32;
                                 let word = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
                                 self.emit_adr(addr, offset + word);
@@ -406,8 +415,13 @@ impl Compiler {
                         }
                         Expr::Var(v) if v.ends_with('$') => {
                             let key = v.to_ascii_uppercase();
-                            if let Some(offset) = self.private_str_slots.get(&key).copied() {
-                                self.emit_adr(3, offset); // address of private ptr
+                            if let Some(offset) = self
+                                .private_str_slots
+                                .get(&key)
+                                .copied()
+                                .or_else(|| self.global_str_slots.get(&key).copied())
+                            {
+                                self.emit_adr(3, offset); // address of ptr cell
                                 self.emit_load_base(6, 3)?; // source ptr
                                 match self.mode {
                                     ArmMode::Arm64 => self.emit_word(
@@ -510,14 +524,7 @@ impl Compiler {
                     self.emit_imm(reg, 0)?;
                     return Ok(());
                 }
-                if let Some(offset) = self.private_slots.get(&key).copied() {
-                    self.emit_load_private_num(reg, offset)?;
-                } else {
-                    let slot = *self.slots.get(&key).ok_or_else(|| {
-                        BasicError::new(format!("ARM compiler: unknown variable {name}"))
-                    })?;
-                    self.emit_load(reg, slot)?;
-                }
+                self.emit_load_var_num(reg, name)?;
             }
             _ => {
                 return Err(BasicError::new(
@@ -1285,12 +1292,12 @@ impl Compiler {
         let key = name.to_ascii_uppercase();
         if let Some(offset) = self.private_str_slots.get(&key).copied() {
             self.emit_store_private_pair(ptr_reg, len_reg, offset)?;
-        } else {
-            let slot = *self
-                .str_slots
-                .get(&key)
-                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
+        } else if let Some(slot) = self.str_slots.get(&key).copied() {
             self.emit_store_pair_slot(ptr_reg, len_reg, slot)?;
+        } else if let Some(offset) = self.global_str_slots.get(&key).copied() {
+            self.emit_store_private_pair(ptr_reg, len_reg, offset)?;
+        } else {
+            return Err(BasicError::new("ARM compiler: string variable"));
         }
         Ok(())
     }
@@ -1302,17 +1309,7 @@ impl Compiler {
     }
 
     fn write_string_var(&mut self, name: &str) -> Result<()> {
-        let key = name.to_ascii_uppercase();
-        if let Some(offset) = self.private_str_slots.get(&key).copied() {
-            self.emit_load_private_pair(1, 2, offset)?;
-        } else {
-            let slot = *self
-                .str_slots
-                .get(&key)
-                .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-            self.emit_load(1, slot)?; // ptr
-            self.emit_load(2, slot + 1)?; // len
-        }
+        self.emit_load_string_var_pair(name, 1, 2)?;
         self.emit_write()
     }
 
@@ -2698,17 +2695,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::Var(name) if name.ends_with('$') => {
-                let key = name.to_ascii_uppercase();
-                if let Some(offset) = self.private_str_slots.get(&key).copied() {
-                    self.emit_load_private_pair(ptr_reg, len_reg, offset)?;
-                } else {
-                    let slot = *self
-                        .str_slots
-                        .get(&key)
-                        .ok_or_else(|| BasicError::new("ARM compiler: string variable"))?;
-                    self.emit_load(ptr_reg, slot)?;
-                    self.emit_load(len_reg, slot + 1)?;
-                }
+                self.emit_load_string_var_pair(name, ptr_reg, len_reg)?;
                 Ok(())
             }
             Expr::Call(name, args)
@@ -3378,6 +3365,48 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_load_var_num(&mut self, reg: u32, name: &str) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_slots.get(&key).copied() {
+            self.emit_load_private_num(reg, offset)
+        } else if let Some(slot) = self.slots.get(&key).copied() {
+            self.emit_load(reg, slot)
+        } else if let Some(offset) = self.global_num_slots.get(&key).copied() {
+            self.emit_load_private_num(reg, offset)
+        } else {
+            Err(BasicError::new(format!(
+                "ARM compiler: unknown variable {name}"
+            )))
+        }
+    }
+
+    fn emit_store_var_num(&mut self, reg: u32, name: &str) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_slots.get(&key).copied() {
+            self.emit_store_private_num(reg, offset)
+        } else if let Some(slot) = self.slots.get(&key).copied() {
+            self.emit_store(reg, slot)
+        } else if let Some(offset) = self.global_num_slots.get(&key).copied() {
+            self.emit_store_private_num(reg, offset)
+        } else {
+            Err(BasicError::new("ARM compiler: variable"))
+        }
+    }
+
+    fn emit_load_string_var_pair(&mut self, name: &str, ptr_reg: u32, len_reg: u32) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_str_slots.get(&key).copied() {
+            self.emit_load_private_pair(ptr_reg, len_reg, offset)
+        } else if let Some(slot) = self.str_slots.get(&key).copied() {
+            self.emit_load(ptr_reg, slot)?;
+            self.emit_load(len_reg, slot + 1)
+        } else if let Some(offset) = self.global_str_slots.get(&key).copied() {
+            self.emit_load_private_pair(ptr_reg, len_reg, offset)
+        } else {
+            Err(BasicError::new("ARM compiler: string variable"))
+        }
+    }
+
     fn emit_load_private_num(&mut self, reg: u32, data_offset: usize) -> Result<()> {
         let addr = 12u32;
         self.emit_adr(addr, data_offset);
@@ -3414,23 +3443,15 @@ impl Compiler {
 
     fn emit_read(&mut self, names: &[String]) -> Result<()> {
         for name in names {
-            let key = name.to_ascii_uppercase();
             let is_str = name.ends_with('$');
             let store_default = |c: &mut Compiler| -> Result<()> {
                 if is_str {
                     c.emit_adr(1, 0);
                     c.emit_imm(2, 0)?;
                     c.emit_store_string_var(name, 1, 2)
-                } else if let Some(offset) = c.private_slots.get(&key).copied() {
-                    c.emit_imm(0, 0)?;
-                    c.emit_store_private_num(0, offset)
                 } else {
-                    let slot = *c
-                        .slots
-                        .get(&key)
-                        .ok_or_else(|| BasicError::new("ARM compiler: READ variable"))?;
                     c.emit_imm(0, 0)?;
-                    c.emit_store(0, slot)
+                    c.emit_store_var_num(0, name)
                 }
             };
             let Some(table_offset) = self.data_table_offset else {
@@ -3457,15 +3478,7 @@ impl Compiler {
                 self.emit_store_string_var(name, 1, 2)?;
             } else {
                 self.emit_load_data_field(0, 5, 1)?;
-                if let Some(offset) = self.private_slots.get(&key).copied() {
-                    self.emit_store_private_num(0, offset)?;
-                } else {
-                    let slot = *self
-                        .slots
-                        .get(&key)
-                        .ok_or_else(|| BasicError::new("ARM compiler: READ variable"))?;
-                    self.emit_store(0, slot)?;
-                }
+                self.emit_store_var_num(0, name)?;
             }
             self.emit_branch(done_label);
             self.place_label(default_label);
@@ -3534,7 +3547,6 @@ impl Compiler {
         const BUFFER_LEN: usize = 256;
         const MAX_STORED: i64 = 255;
         for name in names {
-            let key = name.to_ascii_uppercase();
             let is_str = name.ends_with('$');
             let buffer_offset = self.data.len();
             self.data.extend_from_slice(&[0; BUFFER_LEN]);
@@ -3604,15 +3616,7 @@ impl Compiler {
                 self.emit_store_string_var(name, 1, 2)?;
             } else {
                 self.emit_val_regs(0)?;
-                if let Some(offset) = self.private_slots.get(&key).copied() {
-                    self.emit_store_private_num(0, offset)?;
-                } else {
-                    let slot = *self
-                        .slots
-                        .get(&key)
-                        .ok_or_else(|| BasicError::new("ARM compiler: INPUT variable"))?;
-                    self.emit_store(0, slot)?;
-                }
+                self.emit_store_var_num(0, name)?;
             }
         }
         Ok(())
@@ -3944,6 +3948,8 @@ fn compile_native_program_inner(
         done_label: None,
         gosub_stack_offset: None,
         gosub_sp_offset: 0,
+        global_num_slots: HashMap::new(),
+        global_str_slots: HashMap::new(),
     };
     let done_label = c.new_label();
     c.done_label = Some(done_label);
@@ -3961,6 +3967,96 @@ fn compile_native_program_inner(
             0xE24D_D000 | (frame & 0xFFF),
             format!("sub sp, sp, #{}", frame),
         ),
+    }
+
+    // Promote top-level scalar/string variables to shared .data cells so
+    // PROC/FN bodies observe and mutate the same storage as the main program.
+    // Frame slot numbers are left as unused holes (array bases unaffected);
+    // resolution order everywhere is PRIVATE, then frame (params/LOCALs and
+    // unit-local vars), then these globals.
+    {
+        let slot_size = if mode == ArmMode::Arm64 { 8 } else { 4 };
+        // Candidate globals are top-level variables plus variables assigned
+        // inside DEF bodies (excluding that unit's params/LOCALs/PRIVATEs), so
+        // a PROC can create a global later observed by the main program.
+        let mut num_keys: Vec<String> = c.slots.keys().cloned().collect();
+        let mut str_keys: Vec<String> = c.str_slots.keys().cloned().collect();
+        for (index, line) in program.lines.iter().enumerate() {
+            for stmt in &line.statements {
+                let Stmt::Def { params, .. } = stmt else {
+                    continue;
+                };
+                let end = find_native_def_end(program, index);
+                let mut fn_slots: HashMap<String, usize> = HashMap::new();
+                let mut fn_str_slots: HashMap<String, usize> = HashMap::new();
+                let mut fn_arrays: HashMap<String, ArraySlot> = HashMap::new();
+                let mut fn_next_slot = 0usize;
+                let mut fn_last: Option<String> = None;
+                let mut excluded_names: Vec<String> = params.clone();
+                for body_line in program
+                    .lines
+                    .iter()
+                    .take(end.min(program.lines.len()))
+                    .skip(index + 1)
+                {
+                    for body_stmt in &body_line.statements {
+                        match body_stmt {
+                            Stmt::Local(names) | Stmt::Private(names) => {
+                                excluded_names.extend(names.clone());
+                            }
+                            _ => {}
+                        }
+                        collect_native_slots(
+                            body_stmt,
+                            &mut fn_slots,
+                            &mut fn_arrays,
+                            &mut fn_next_slot,
+                            &mut fn_last,
+                            &mut fn_str_slots,
+                        )?;
+                    }
+                }
+                let excluded =
+                    |key: &str| excluded_names.iter().any(|n| n.eq_ignore_ascii_case(key));
+                for key in fn_slots.keys() {
+                    if !excluded(key) {
+                        num_keys.push(key.clone());
+                    }
+                }
+                for key in fn_str_slots.keys() {
+                    if !excluded(key) {
+                        str_keys.push(key.clone());
+                    }
+                }
+            }
+        }
+        num_keys.sort();
+        num_keys.dedup();
+        str_keys.sort();
+        str_keys.dedup();
+        for key in &num_keys {
+            let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+            c.data.extend_from_slice(&vec![0; pad]);
+            let offset = c.data.len();
+            c.data.extend_from_slice(&vec![0; slot_size]);
+            c.global_num_slots.insert(key.clone(), offset);
+        }
+        let mut str_offsets: Vec<usize> = Vec::new();
+        for key in &str_keys {
+            let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+            c.data.extend_from_slice(&vec![0; pad]);
+            let offset = c.data.len();
+            c.data.extend_from_slice(&vec![0; slot_size * 2]);
+            c.global_str_slots.insert(key.clone(), offset);
+            str_offsets.push(offset);
+        }
+        c.slots.clear();
+        c.str_slots.clear();
+        for offset in str_offsets {
+            c.emit_adr(1, 0);
+            c.emit_imm(2, 0)?;
+            c.emit_store_private_pair(1, 2, offset)?;
+        }
     }
 
     build_native_data_table(&mut c, program)?;
@@ -4068,8 +4164,7 @@ fn compile_native_program_inner(
         c.place_label(done_label);
     }
     if let Some(name) = last_numeric {
-        let slot = *c.slots.get(&name).unwrap();
-        c.emit_load(0, slot)?;
+        c.emit_load_var_num(0, &name)?;
     } else {
         c.emit_imm(0, 0)?;
     }
@@ -4120,17 +4215,8 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             indices,
             value,
         } if indices.is_empty() && !name.ends_with('$') => {
-            let key = name.to_ascii_uppercase();
             c.emit_expr(value, 0)?;
-            if let Some(offset) = c.private_slots.get(&key).copied() {
-                c.emit_store_private_num(0, offset)?;
-            } else {
-                let slot = *c
-                    .slots
-                    .get(&key)
-                    .ok_or_else(|| BasicError::new("ARM compiler: variable"))?;
-                c.emit_store(0, slot)?;
-            }
+            c.emit_store_var_num(0, name)?;
             Ok(())
         }
         Stmt::Assign {
@@ -4206,6 +4292,8 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
                         Ok(StringSlot::Private(offset))
                     } else if let Some(slot) = c.str_slots.get(key).copied() {
                         Ok(StringSlot::Frame(slot))
+                    } else if let Some(offset) = c.global_str_slots.get(key).copied() {
+                        Ok(StringSlot::Private(offset))
                     } else {
                         Err(BasicError::new("ARM compiler: SWAP string var"))
                     }
@@ -4244,6 +4332,8 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
                         Ok(NumericSlot::Private(offset))
                     } else if let Some(slot) = c.slots.get(key).copied() {
                         Ok(NumericSlot::Frame(slot))
+                    } else if let Some(offset) = c.global_num_slots.get(key).copied() {
+                        Ok(NumericSlot::Private(offset))
                     } else {
                         Err(BasicError::new("ARM compiler: SWAP numeric var"))
                     }
@@ -4547,17 +4637,27 @@ fn compile_native_proc_call(
                 let caller = ret.as_ref().unwrap();
                 // RETURN target can be string or numeric
                 if caller.ends_with('$') {
-                    let slot = *c
-                        .str_slots
+                    if let Some(slot) = c.str_slots.get(&caller.to_ascii_uppercase()).copied() {
+                        c.emit_slot_addr(extra, slot)?;
+                    } else if let Some(offset) = c
+                        .global_str_slots
                         .get(&caller.to_ascii_uppercase())
-                        .ok_or_else(|| BasicError::new("ARM compiler: RETURN target var"))?;
+                        .copied()
+                    {
+                        c.emit_adr(extra, offset);
+                    } else {
+                        return Err(BasicError::new("ARM compiler: RETURN target var"));
+                    }
+                } else if let Some(slot) = c.slots.get(&caller.to_ascii_uppercase()).copied() {
                     c.emit_slot_addr(extra, slot)?;
+                } else if let Some(offset) = c
+                    .global_num_slots
+                    .get(&caller.to_ascii_uppercase())
+                    .copied()
+                {
+                    c.emit_adr(extra, offset);
                 } else {
-                    let slot = *c
-                        .slots
-                        .get(&caller.to_ascii_uppercase())
-                        .ok_or_else(|| BasicError::new("ARM compiler: RETURN target var"))?;
-                    c.emit_slot_addr(extra, slot)?;
+                    return Err(BasicError::new("ARM compiler: RETURN target var"));
                 }
                 extra += 1;
             }
@@ -4830,17 +4930,13 @@ fn compile_native_for(
     step: &Option<Expr>,
     exits: NativeExits,
 ) -> Result<usize> {
-    let slot = *c
-        .slots
-        .get(&var.to_ascii_uppercase())
-        .ok_or_else(|| BasicError::new("ARM compiler: FOR variable"))?;
     let step_value = match step {
         Some(Expr::Number(n)) => *n,
         Some(_) => return Err(BasicError::new("ARM compiler: FOR STEP must be constant")),
         None => 1.0,
     };
     c.emit_expr(start, 0)?;
-    c.emit_store(0, slot)?;
+    c.emit_store_var_num(0, var)?;
     let check = c.new_label();
     let done = c.new_label();
     c.place_label(check);
@@ -4859,7 +4955,7 @@ fn compile_native_for(
         Box::new(Expr::Number(step_value)),
     );
     c.emit_expr(&increment, 0)?;
-    c.emit_store(0, slot)?;
+    c.emit_store_var_num(0, var)?;
     c.emit_branch(check);
     c.place_label(done);
     Ok(done)
@@ -5242,6 +5338,61 @@ fn compile_native_function(
             if !c.private_slots.contains_key(&key) {
                 c.data.extend_from_slice(&vec![0; slot_size]);
                 c.private_slots.insert(key, offset);
+            }
+        }
+    }
+
+    // Shared globals are shadowed in this unit only by parameters and LOCALs
+    // (PRIVATE replacements were removed above). Drop frame slots for other
+    // global names so variable resolution falls through to the .data cells.
+    {
+        let mut local_names: Vec<String> = Vec::new();
+        for local_line in program
+            .lines
+            .iter()
+            .take(end.min(program.lines.len()))
+            .skip(start + 1)
+        {
+            for nested in &local_line.statements {
+                if let Stmt::Local(names) = nested {
+                    local_names.extend(names.clone());
+                }
+            }
+        }
+        let shadowed = |key: &str| {
+            params.iter().any(|p| p.eq_ignore_ascii_case(key))
+                || local_names.iter().any(|n| n.eq_ignore_ascii_case(key))
+        };
+        let num_keys: Vec<String> = c.global_num_slots.keys().cloned().collect();
+        for key in num_keys {
+            if !shadowed(&key) {
+                c.slots.remove(&key);
+            }
+        }
+        let str_keys: Vec<String> = c.global_str_slots.keys().cloned().collect();
+        for key in str_keys {
+            if !shadowed(&key) {
+                c.str_slots.remove(&key);
+            }
+        }
+        // LOCAL variables start at their type default (hosted localize_names
+        // semantics) unless shadowed by a parameter of the same name.
+        let mut seen_locals: Vec<String> = Vec::new();
+        for name in &local_names {
+            let key = name.to_ascii_uppercase();
+            if seen_locals.contains(&key) || params.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
+                continue;
+            }
+            seen_locals.push(key.clone());
+            if key.ends_with('$') {
+                if let Some(slot) = c.str_slots.get(&key).copied() {
+                    c.emit_adr(1, 0);
+                    c.emit_imm(2, 0)?;
+                    c.emit_store_pair_slot(1, 2, slot)?;
+                }
+            } else if let Some(slot) = c.slots.get(&key).copied() {
+                c.emit_imm(0, 0)?;
+                c.emit_store(0, slot)?;
             }
         }
     }

@@ -43,8 +43,8 @@ fn policy_is_explicit() {
 fn arm_compiles_numeric_assignments() {
     let source = "10 X=2+3*4\n20 Y=X+1\n30 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
-    assert!(code.asm.iter().any(|line| line.contains("str x0, [sp")));
-    assert!(code.asm.iter().any(|line| line.contains("ldr x0, [sp")));
+    assert!(code.asm.iter().any(|line| line.contains("str x0, [x12]")));
+    assert!(code.asm.iter().any(|line| line.contains("ldr x0, [x12]")));
     assert!(code.asm.iter().any(|line| line.contains("mul")));
     assert!(code.asm.iter().any(|line| line.contains("ret")));
 }
@@ -53,8 +53,8 @@ fn arm_compiles_numeric_assignments() {
 fn arm32_compiles_numeric_assignments() {
     let source = "10 X=2+3*4\n20 Y=X+1\n30 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
-    assert!(code.asm.iter().any(|line| line.contains("str r0, [sp")));
-    assert!(code.asm.iter().any(|line| line.contains("ldr r0, [sp")));
+    assert!(code.asm.iter().any(|line| line.contains("str r0, [r12]")));
+    assert!(code.asm.iter().any(|line| line.contains("ldr r0, [r12]")));
     assert!(code.asm.iter().any(|line| line.contains("bx lr")));
 }
 
@@ -274,8 +274,8 @@ fn arm64_compiles_native_string_variable_print() {
     )
     .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("str x1, [sp"));
-    assert!(asm.contains("ldr x1, [sp"));
+    assert!(asm.contains("str x1, [x12]"));
+    assert!(asm.contains("ldr x1, [x12]"));
     assert!(asm.contains("svc #0"));
     assert!(code.bytes.ends_with(b"HELLO\n"));
 }
@@ -288,8 +288,8 @@ fn arm32_compiles_native_string_variable_print() {
     )
     .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("str r1, [sp"));
-    assert!(asm.contains("ldr r1, [sp"));
+    assert!(asm.contains("str r1, [r12]"));
+    assert!(asm.contains("ldr r1, [r12]"));
     assert!(asm.contains("svc #0"));
     assert!(code.bytes.ends_with(b"HELLO\n"));
 }
@@ -320,7 +320,7 @@ fn arm64_compiles_native_len() {
     )
     .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("ldr x0, [sp")); // load len slot
+    assert!(asm.contains("ldr x0, [x3]")); // load len cell
     assert!(asm.contains("udiv x1, x0, x3")); // print int
 }
 
@@ -332,7 +332,7 @@ fn arm32_compiles_native_len() {
     )
     .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("ldr r0, [sp"));
+    assert!(asm.contains("ldr r0, [r3]"));
     assert!(asm.contains("udiv r1, r0, r3"));
 }
 
@@ -437,13 +437,12 @@ fn arm32_compiles_native_str() {
 }
 
 #[test]
-fn arm32_reassignment_reuses_existing_slot() {
+fn arm32_reassignment_reuses_existing_cell() {
     let code =
         sophie_basic::arm::compile_program("10 X=1\n20 X=2\n30 PRINT X\n40 END\n", ArmMode::Arm32)
             .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("str r0, [sp, #0]"));
-    assert!(!asm.contains("str r0, [sp, #4]"));
+    assert_eq!(asm.matches("str r0, [r12]").count(), 2);
 }
 
 #[test]
@@ -1030,5 +1029,29 @@ fn arm64_compiles_goto_gosub_end() {
 #[test]
 fn arm32_compiles_goto_gosub_end() {
     let source = "10 X=0\n20 X=X+1\n30 IF X<3 THEN\n40 GOTO 20\n50 ENDIF\n60 GOSUB 110\n70 PRINT X\n80 END\n90 PRINT 999\n100 END\n110 X=X+10\n120 RETURN\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_shared_globals_from_proc() {
+    let source = "10 X=5\n20 S$=\"hi\"\n30 PROCchg\n40 PRINT X;S$;FNadd(1)\n50 END\n60 DEF PROCchg\n70 X=X+1\n80 S$=S$+\"!\"\n90 ENDPROC\n100 DEF FNadd(V)\n110 =V+X\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_shared_globals_from_proc() {
+    let source = "10 X=5\n20 S$=\"hi\"\n30 PROCchg\n40 PRINT X;S$;FNadd(1)\n50 END\n60 DEF PROCchg\n70 X=X+1\n80 S$=S$+\"!\"\n90 ENDPROC\n100 DEF FNadd(V)\n110 =V+X\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_global_shadowing() {
+    let source = "10 X=100\n20 PRINT FNf(1)\n30 PROCp\n40 PRINT X\n50 END\n60 DEF FNf(X)\n70 =X+1\n80 DEF PROCp\n90 LOCAL X\n100 X=7\n110 PRINT X\n120 ENDPROC\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_global_shadowing() {
+    let source = "10 X=100\n20 PRINT FNf(1)\n30 PROCp\n40 PRINT X\n50 END\n60 DEF FNf(X)\n70 =X+1\n80 DEF PROCp\n90 LOCAL X\n100 X=7\n110 PRINT X\n120 ENDPROC\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
