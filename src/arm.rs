@@ -60,6 +60,9 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         output_fd_offset: None,
         channel_table_offset: None,
         channel_next_offset: 0,
+        error_state_offset: None,
+        error_handler: None,
+        current_line: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -132,6 +135,9 @@ struct Compiler {
     output_fd_offset: Option<usize>,   // .data cell: PRINT# target fd (0 = stdout)
     channel_table_offset: Option<usize>, // .data channel table (fd,kind) x16
     channel_next_offset: usize,        // .data offset of next BASIC channel id cell
+    error_state_offset: Option<usize>, // .data: ERR, ERL, REPORT$ ptr/len, active flag
+    error_handler: Option<Vec<Stmt>>,  // compile-time ON ERROR handler statements
+    current_line: u32,                 // line being compiled (for ERL)
 }
 
 impl Compiler {
@@ -383,11 +389,13 @@ impl Compiler {
                         }
                         Expr::Var(v) if v.ends_with('$') => {
                             let key = v.to_ascii_uppercase();
+                            let report_offset = (key == "REPORT$").then(|| self.error_cell(2));
                             if let Some(offset) = self
                                 .private_str_slots
                                 .get(&key)
                                 .copied()
                                 .or_else(|| self.global_str_slots.get(&key).copied())
+                                .or(report_offset)
                             {
                                 // ptr at offset, len at offset+word
                                 let addr = 3u32;
@@ -429,11 +437,13 @@ impl Compiler {
                         }
                         Expr::Var(v) if v.ends_with('$') => {
                             let key = v.to_ascii_uppercase();
+                            let report_offset = (key == "REPORT$").then(|| self.error_cell(2));
                             if let Some(offset) = self
                                 .private_str_slots
                                 .get(&key)
                                 .copied()
                                 .or_else(|| self.global_str_slots.get(&key).copied())
+                                .or(report_offset)
                             {
                                 self.emit_adr(3, offset); // address of ptr cell
                                 self.emit_load_base(6, 3)?; // source ptr
@@ -536,6 +546,16 @@ impl Compiler {
                 }
                 if key == "FALSE" {
                     self.emit_imm(reg, 0)?;
+                    return Ok(());
+                }
+                if key == "ERR" {
+                    let off = self.error_cell(0);
+                    self.emit_load_private_num(reg, off)?;
+                    return Ok(());
+                }
+                if key == "ERL" {
+                    let off = self.error_cell(1);
+                    self.emit_load_private_num(reg, off)?;
                     return Ok(());
                 }
                 self.emit_load_var_num(reg, name)?;
@@ -3443,6 +3463,10 @@ impl Compiler {
 
     fn emit_load_string_var_pair(&mut self, name: &str, ptr_reg: u32, len_reg: u32) -> Result<()> {
         let key = name.to_ascii_uppercase();
+        if key == "REPORT$" {
+            let off = self.error_cell(2);
+            return self.emit_load_private_pair(ptr_reg, len_reg, off);
+        }
         if let Some(offset) = self.private_str_slots.get(&key).copied() {
             self.emit_load_private_pair(ptr_reg, len_reg, offset)
         } else if let Some(slot) = self.str_slots.get(&key).copied() {
@@ -3887,6 +3911,89 @@ impl Compiler {
 
         self.place_label(done_label);
         self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn ensure_error_cells(&mut self) -> usize {
+        // Slots: 0 ERR, 1 ERL, 2 REPORT$ ptr, 3 REPORT$ len, 4 handler-active flag.
+        if let Some(offset) = self.error_state_offset {
+            return offset;
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; slot_size * 5]);
+        self.error_state_offset = Some(offset);
+        offset
+    }
+
+    fn error_cell(&mut self, index: usize) -> usize {
+        let base = self.ensure_error_cells();
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        base + index * slot_size
+    }
+
+    fn emit_error_stmt(&mut self, code: &Option<Expr>, message: &Expr) -> Result<()> {
+        let err_off = self.error_cell(0);
+        let erl_off = self.error_cell(1);
+        let report_off = self.error_cell(2);
+        let active_off = self.error_cell(4);
+        match code {
+            Some(expr) => self.emit_expr(expr, 0)?,
+            None => self.emit_imm(0, 0)?,
+        }
+        self.emit_store_private_num(0, err_off)?;
+        self.emit_imm(0, self.current_line as i64)?;
+        self.emit_store_private_num(0, erl_off)?;
+        self.emit_string_value_to(message, 1, 2)?;
+        self.emit_store_private_pair(1, 2, report_off)?;
+
+        if let Some(label) = self.return_label {
+            // Inside a PROC/FN the main-program handler cannot be jumped to
+            // (different frame): return defaults to the caller (see README
+            // limitations in commit history; handler runs only at top level).
+            self.emit_branch_default_return(label)?;
+            return Ok(());
+        }
+        if let Some(done) = self.done_label {
+            self.emit_load_private_num(0, active_off)?;
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(1, done); // ne => already in a handler
+        }
+        self.emit_imm(0, 1)?;
+        self.emit_store_private_num(0, active_off)?;
+        if let Some(handler) = self.error_handler.take() {
+            for stmt in &handler {
+                match stmt {
+                    Stmt::ProcCall {
+                        name,
+                        args,
+                        ret_args,
+                    } => compile_native_proc_call(self, name, args, ret_args)?,
+                    Stmt::Return | Stmt::ReturnValue(_) => {
+                        if let Some(done) = self.done_label {
+                            self.emit_branch(done);
+                        }
+                    }
+                    Stmt::Exit(kind)
+                        if matches!(
+                            kind.to_ascii_uppercase().as_str(),
+                            "PROC" | "FN" | "PROC/FN"
+                        ) =>
+                    {
+                        if let Some(done) = self.done_label {
+                            self.emit_branch(done);
+                        }
+                    }
+                    _ => compile_native_stmt(self, stmt)?,
+                }
+            }
+            self.error_handler = Some(handler);
+        }
+        if let Some(done) = self.done_label {
+            self.emit_branch(done);
+        }
         Ok(())
     }
 
@@ -4436,12 +4543,23 @@ fn compile_native_program_inner(
         output_fd_offset: None,
         channel_table_offset: None,
         channel_next_offset: 0,
+        error_state_offset: None,
+        error_handler: None,
+        current_line: 0,
     };
     let done_label = c.new_label();
     c.done_label = Some(done_label);
     // Allocate the output-fd cell up front so later lazy allocations cannot
     // interleave with string literal data appended during range emission.
     c.ensure_output_fd();
+    // REPORT$ starts empty: ptr to the reserved zero byte at data+0, len 0.
+    let report_base = c.ensure_error_cells();
+    {
+        let slot_size = if mode == ArmMode::Arm64 { 8 } else { 4 };
+        c.emit_adr(1, 0);
+        c.emit_imm(2, 0)?;
+        c.emit_store_private_pair(1, 2, report_base + slot_size * 2)?;
+    }
     let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
         ArmMode::Arm64 => slot_count * 8,
@@ -4924,6 +5042,21 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
         } => c.emit_print_hash(channel, items, *newline),
         Stmt::InputHash { channel, names } => c.emit_input_hash(channel, names),
         Stmt::CloseHash(channel) => c.emit_close_hash(channel),
+        Stmt::OnError(handler) => {
+            let active_off = c.error_cell(4);
+            c.emit_imm(0, 0)?;
+            c.emit_store_private_num(0, active_off)?;
+            c.error_handler = Some(handler.clone());
+            Ok(())
+        }
+        Stmt::OnErrorOff => {
+            let active_off = c.error_cell(4);
+            c.emit_imm(0, 0)?;
+            c.emit_store_private_num(0, active_off)?;
+            c.error_handler = None;
+            Ok(())
+        }
+        Stmt::Error { code, message } => c.emit_error_stmt(code, message),
         Stmt::Restore(target) => c.emit_restore(target),
         Stmt::If {
             cond,
@@ -5256,6 +5389,7 @@ fn compile_native_range_with_exits(
     let mut index = start;
     while index < end && index < program.lines.len() {
         let line = &program.lines[index];
+        c.current_line = line.number;
         if let Some(label) = c.line_labels.get(&line.number).copied() {
             c.place_label(label);
         }
@@ -5604,6 +5738,7 @@ fn compile_native_case_clause_body(
     next_clause: usize,
     exits: NativeExits,
 ) -> Result<()> {
+    c.current_line = program.lines[clause_index].number;
     // Inline body on the WHEN/OTHERWISE line.
     let inline: Vec<Stmt> = match program.lines[clause_index].statements.first() {
         Some(Stmt::When { body, .. }) | Some(Stmt::Otherwise { body }) => body.clone(),
@@ -5766,6 +5901,7 @@ fn compile_native_function(
     let saved_return = c.return_label;
     let saved_line_labels = std::mem::take(&mut c.line_labels);
     let saved_done_label = c.done_label.take();
+    let saved_error_handler = c.error_handler.take();
     let saved_arrays = std::mem::take(&mut c.arrays);
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
@@ -6023,6 +6159,7 @@ fn compile_native_function(
     c.return_label = saved_return;
     c.line_labels = saved_line_labels;
     c.done_label = saved_done_label;
+    c.error_handler = saved_error_handler;
     c.arrays = saved_arrays;
     c.slots = saved_slots;
     c.str_slots = saved_str_slots;

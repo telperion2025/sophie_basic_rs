@@ -1079,3 +1079,27 @@ fn arm32_compiles_file_channels() {
     let source = "10 F=OPENOUT(\".tmp-arm/data.txt\")\n20 PRINT#F,\"alpha,\";42\n30 CLOSE#F\n40 G=OPENIN(\".tmp-arm/data.txt\")\n50 INPUT#G,A$,N\n60 CLOSE#G\n70 H=OPENUP(\".tmp-arm/data2.txt\")\n80 PRINT#H,\"x\"\n90 CLOSE#0\n100 PRINT A$;N\n110 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_on_error_goto() {
+    let source = "10 ON ERROR GOTO 100\n20 ERROR 42,\"boom\"\n30 END\n100 PRINT \"CAUGHT\";ERR;ERL;REPORT$\n110 ON ERROR OFF\n120 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_on_error_goto() {
+    let source = "10 ON ERROR GOTO 100\n20 ERROR 42,\"boom\"\n30 END\n100 PRINT \"CAUGHT\";ERR;ERL;REPORT$\n110 ON ERROR OFF\n120 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_on_error_print_handler() {
+    let source = "10 ON ERROR PRINT \"caught\"\n20 ERROR 1,\"x\"\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_on_error_print_handler() {
+    let source = "10 ON ERROR PRINT \"caught\"\n20 ERROR 1,\"x\"\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
