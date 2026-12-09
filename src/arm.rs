@@ -167,6 +167,38 @@ impl Compiler {
                 self.emit_imm(reg, -1)?;
                 self.place_label(done);
             }
+            Expr::Binary(op, left, right) if matches!(op, BinOp::And | BinOp::Or) => {
+                if reg != 0 {
+                    return Err(BasicError::new(
+                        "ARM compiler: AND/OR requires result register 0",
+                    ));
+                }
+                let false_label = self.new_label();
+                let done = self.new_label();
+                self.emit_expr(left, 0)?;
+                if *op == BinOp::And {
+                    self.emit_cbz(0, false_label, false); // jump to false when left is 0
+                    self.emit_expr(right, 0)?;
+                    self.emit_cbz(0, false_label, false);
+                    self.emit_imm(0, -1)?;
+                    self.emit_branch(done);
+                    self.place_label(false_label);
+                    self.emit_imm(0, 0)?;
+                    self.place_label(done);
+                } else {
+                    let true_label = self.new_label();
+                    self.emit_cbz(0, true_label, true); // jump to true when left is nonzero
+                    self.emit_expr(right, 0)?;
+                    self.emit_cbz(0, false_label, false);
+                    self.place_label(true_label);
+                    self.emit_imm(0, -1)?;
+                    self.emit_branch(done);
+                    self.place_label(false_label);
+                    self.emit_imm(0, 0)?;
+                    self.place_label(done);
+                }
+                return Ok(());
+            }
             Expr::Binary(op, left, right) => {
                 let needs_temp = contains_call(left)
                     || contains_call(right)
@@ -513,17 +545,15 @@ impl Compiler {
                 });
             }
             ArmMode::Arm32 => {
-                self.emit_word(0xE350_0000, format!("cmp r{}, #0", reg));
+                self.emit_word(0xE350_0000 | (reg << 16), format!("cmp r{}, #0", reg));
                 let at = self.bytes.len();
-                let base = if nonzero { 0x1A00_0000 } else { 0x0A00_0000 };
-                self.emit_word(
-                    base,
-                    format!("{} L{}", if nonzero { "bne" } else { "beq" }, label),
-                );
+                let cond = if nonzero { 0x1u32 } else { 0x0u32 }; // NE / EQ
+                let name = if nonzero { "bne" } else { "beq" };
+                self.emit_word((cond << 28) | 0x0A00_0000, format!("{} L{}", name, label));
                 self.fixups.push(Fixup {
                     at,
                     label,
-                    kind: FixupKind::B,
+                    kind: FixupKind::Cond(cond),
                     reg: 0,
                 });
             }

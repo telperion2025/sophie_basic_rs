@@ -115,7 +115,7 @@ The native ARM path is intentionally a genuine compiler: it emits ARM/AArch64
 machine code rather than emulating an ARM CPU. Non-ARM CPU targets will use
 emulation backends.
 
-The current native ARM subset also includes `ABS`, `SGN`, and `NOT`. The current native ARM string subset includes literal/variable printing, `LEN`,
+The current native ARM subset also includes `ABS`, `SGN`, `NOT`, `AND`, `OR`, and integer `DIV`/`MOD`. The current native ARM string subset includes literal/variable printing, `LEN`,
 string equality/inequality + lexicographic ordering, `CHR$`, `ASC`, integer `STR$`, integer `VAL`,
 `LEFT$`, `RIGHT$`, `MID$`, `INSTR`, `STRING$`, string concatenation,
 comma `PRINT` zones, 1-D/2-D string arrays, numeric/string `SWAP`, whole-array `SWAP`, `LOCAL`,
