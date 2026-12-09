@@ -487,6 +487,14 @@ impl Compiler {
             }
             Expr::Var(name) => {
                 let key = name.to_ascii_uppercase();
+                if key == "TRUE" {
+                    self.emit_imm(reg, -1)?;
+                    return Ok(());
+                }
+                if key == "FALSE" {
+                    self.emit_imm(reg, 0)?;
+                    return Ok(());
+                }
                 if let Some(offset) = self.private_slots.get(&key).copied() {
                     self.emit_load_private_num(reg, offset)?;
                 } else {

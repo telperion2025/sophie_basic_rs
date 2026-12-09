@@ -889,3 +889,15 @@ fn arm32_compiles_compare_in_expression() {
     let source = "10 X=5\n20 PRINT (X>3);(X=3);(X<10)\n30 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_true_false_constants() {
+    let source = "10 PRINT TRUE;FALSE;(TRUE AND 1)\n20 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_true_false_constants() {
+    let source = "10 PRINT TRUE;FALSE;(TRUE AND 1)\n20 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
