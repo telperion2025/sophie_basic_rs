@@ -1732,21 +1732,6 @@ impl Compiler {
     }
 
     fn emit_val(&mut self, source: &Expr, reg: u32) -> Result<()> {
-        // Native integer VAL: optional leading/trailing spaces, optional +/- sign,
-        // and one or more decimal digits. Invalid input returns zero. Parsing is
-        // bounded by the supplied string length; no NUL terminator is required.
-        let leading = self.new_label();
-        let check_sign = self.new_label();
-        let consume_plus = self.new_label();
-        let consume_minus = self.new_label();
-        let digits_start = self.new_label();
-        let digit = self.new_label();
-        let digits_done = self.new_label();
-        let trailing = self.new_label();
-        let valid = self.new_label();
-        let no_neg = self.new_label();
-        let invalid = self.new_label();
-        let done = self.new_label();
         let source_is_allocated = self.is_allocated_string_expr(source);
         let saved_cursor = self.temp_cursor;
         let base = self.temp_base + self.temp_cursor;
@@ -1761,6 +1746,33 @@ impl Compiler {
             self.emit_store(1, source_ptr_slot)?;
             self.emit_store(2, source_len_slot)?;
         }
+        self.emit_val_regs(reg)?;
+        if source_is_allocated {
+            self.emit_move(11, reg)?; // preserve numeric result
+            self.emit_munmap_slots(source_ptr_slot, source_len_slot)?;
+            self.emit_move(reg, 11)?;
+        }
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_val_regs(&mut self, reg: u32) -> Result<()> {
+        // Native integer VAL on ptr/len already in regs 1/2: optional
+        // leading/trailing spaces, optional +/- sign, and one or more decimal
+        // digits. Invalid input returns zero. Parsing is bounded by the
+        // supplied string length; no NUL terminator is required.
+        let leading = self.new_label();
+        let check_sign = self.new_label();
+        let consume_plus = self.new_label();
+        let consume_minus = self.new_label();
+        let digits_start = self.new_label();
+        let digit = self.new_label();
+        let digits_done = self.new_label();
+        let trailing = self.new_label();
+        let valid = self.new_label();
+        let no_neg = self.new_label();
+        let invalid = self.new_label();
+        let done = self.new_label();
         self.emit_imm(3, 0)?; // scratch byte
         self.emit_imm(4, 0)?; // seen_digits
         self.emit_imm(5, 0)?; // accumulated value
@@ -1912,13 +1924,6 @@ impl Compiler {
         self.place_label(invalid);
         self.emit_imm(reg, 0)?;
         self.place_label(done);
-
-        if source_is_allocated {
-            self.emit_move(11, reg)?; // preserve numeric result
-            self.emit_munmap_slots(source_ptr_slot, source_len_slot)?;
-            self.emit_move(reg, 11)?;
-        }
-        self.temp_cursor = saved_cursor;
         Ok(())
     }
 
@@ -3367,6 +3372,100 @@ impl Compiler {
         }
     }
 
+    fn emit_input(&mut self, names: &[String]) -> Result<()> {
+        // Read one line per name from stdin (Linux read syscall, one byte at a
+        // time so piped input is consumed exactly line by line). Bytes are
+        // stored up to 255 in a per-target .data buffer; the rest of the line
+        // is consumed and discarded. A trailing carriage return is stripped.
+        // EOF/error yields an empty line (string "") or VAL("") == 0 (numeric),
+        // matching native READ-past-end behaviour rather than hosted errors.
+        const BUFFER_LEN: usize = 256;
+        const MAX_STORED: i64 = 255;
+        for name in names {
+            let key = name.to_ascii_uppercase();
+            let is_str = name.ends_with('$');
+            let buffer_offset = self.data.len();
+            self.data.extend_from_slice(&[0; BUFFER_LEN]);
+            let scratch_offset = buffer_offset + BUFFER_LEN - 1;
+
+            let loop_label = self.new_label();
+            let done_label = self.new_label();
+            let skip_store = self.new_label();
+            let strip_done = self.new_label();
+
+            self.emit_adr(3, buffer_offset); // buffer base
+            self.emit_adr(9, scratch_offset); // 1-byte read scratch
+            self.emit_imm(4, 0)?; // stored length
+            self.place_label(loop_label);
+            self.emit_imm(0, 0)?; // fd 0
+            self.emit_move(1, 9)?; // buf = scratch
+            self.emit_imm(2, 1)?; // len 1
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_imm(8, 63)?; // SYS_read
+                    self.emit_word(0xD400_0001, "svc #0");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_imm(7, 3)?; // SYS_read
+                    self.emit_word(0xEF00_0000, "svc #0");
+                }
+            }
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(0xD, done_label); // le => EOF/error
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3940_0126, "ldrb w6, [x9]"),
+                ArmMode::Arm32 => self.emit_word(0xE5D9_6000, "ldrb r6, [r9]"),
+            }
+            self.emit_cmp_imm(6, 10); // '\n'
+            self.emit_bcond_label(0, done_label); // eq
+            self.emit_cmp_imm(4, MAX_STORED as u32);
+            self.emit_bcond_label(0xA, skip_store); // ge => consume only
+            self.emit_move(7, 3)?;
+            self.emit_add_regs(7, 7, 4);
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3900_00E6, "strb w6, [x7]"),
+                ArmMode::Arm32 => self.emit_word(0xE5C7_6000, "strb r6, [r7]"),
+            }
+            self.emit_add_imm(4, 4, 1)?;
+            self.place_label(skip_store);
+            self.emit_branch(loop_label);
+
+            self.place_label(done_label);
+            // Strip one trailing '\r' if present.
+            self.emit_cmp_imm(4, 0);
+            self.emit_bcond_label(0, strip_done); // eq => empty
+            self.emit_move(7, 3)?;
+            self.emit_add_regs(7, 7, 4);
+            self.emit_sub_imm(7, 7, 1)?;
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3940_00E6, "ldrb w6, [x7]"),
+                ArmMode::Arm32 => self.emit_word(0xE5D7_6000, "ldrb r6, [r7]"),
+            }
+            self.emit_cmp_imm(6, 13); // '\r'
+            self.emit_bcond_label(1, strip_done); // ne
+            self.emit_sub_imm(4, 4, 1)?;
+            self.place_label(strip_done);
+
+            self.emit_move(1, 3)?; // ptr
+            self.emit_move(2, 4)?; // len
+            if is_str {
+                self.emit_store_string_var(name, 1, 2)?;
+            } else {
+                self.emit_val_regs(0)?;
+                if let Some(offset) = self.private_slots.get(&key).copied() {
+                    self.emit_store_private_num(0, offset)?;
+                } else {
+                    let slot = *self
+                        .slots
+                        .get(&key)
+                        .ok_or_else(|| BasicError::new("ARM compiler: INPUT variable"))?;
+                    self.emit_store(0, slot)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit_load(&mut self, reg: u32, slot: usize) -> Result<()> {
         let offset = (slot * 8) as u32;
         match self.mode {
@@ -4009,6 +4108,7 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
 
         Stmt::Dim(_) | Stmt::Data(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
         Stmt::Read(names) => c.emit_read(names),
+        Stmt::Input(names) => c.emit_input(names),
         Stmt::Restore(target) => c.emit_restore(target),
         Stmt::If {
             cond,
@@ -4131,7 +4231,7 @@ fn collect_native_slots(
                 }
             }
         }
-        Stmt::Read(names) => {
+        Stmt::Read(names) | Stmt::Input(names) => {
             for name in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {

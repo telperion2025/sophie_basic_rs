@@ -1008,3 +1008,15 @@ fn arm32_compiles_inline_case_proc_calls() {
     let source = "10 X=2\n20 CASE X OF\n30 WHEN 1: PROCsay(1)\n40 WHEN 2: PROCsay(2): PROCinc(RETURN X)\n50 OTHERWISE: PROCsay(0)\n60 ENDCASE\n70 PRINT X\n80 END\n90 DEF PROCsay(N)\n100 PRINT N\n110 ENDPROC\n120 DEF PROCinc(RETURN Y)\n130 Y=Y+10\n140 ENDPROC\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_input() {
+    let source = "10 INPUT A\n20 INPUT B$\n30 INPUT C,D$\n40 PRINT A;B$;C;D$\n50 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_input() {
+    let source = "10 INPUT A\n20 INPUT B$\n30 INPUT C,D$\n40 PRINT A;B$;C;D$\n50 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
