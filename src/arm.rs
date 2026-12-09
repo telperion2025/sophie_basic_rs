@@ -4227,6 +4227,66 @@ struct NativeExits {
     repeat_label: Option<usize>,
 }
 
+fn compile_native_proc_call(
+    c: &mut Compiler,
+    name: &str,
+    args: &[Expr],
+    ret_args: &[Option<String>],
+) -> Result<()> {
+    let key = name.to_ascii_uppercase().replace('.', "_");
+    let Some(label) = c.procedures.get(&key).copied() else {
+        return Err(BasicError::new(format!(
+            "ARM compiler: unsupported PROC {name}"
+        )));
+    };
+    let has_ret = ret_args.iter().any(|v| v.is_some());
+    if has_ret {
+        let mut call_args = args.to_vec();
+        for (index, ret) in ret_args.iter().enumerate() {
+            if let Some(caller) = ret {
+                // The parser inserts a numeric zero placeholder for RETURN-only
+                // outputs. BASIC passes the current output-target value as the
+                // incoming value, then appends a caller-slot output pointer.
+                if matches!(call_args[index], Expr::Number(n) if n == 0.0) {
+                    call_args[index] = Expr::Var(caller.clone());
+                }
+            }
+        }
+        let allocated_inputs = c.emit_call_args(&call_args)?;
+        let mut extra = 0u32;
+        for a in &call_args {
+            extra += if c.is_string_expr(a) { 2 } else { 1 };
+        }
+        for ret in ret_args.iter() {
+            if ret.is_some() {
+                let caller = ret.as_ref().unwrap();
+                // RETURN target can be string or numeric
+                if caller.ends_with('$') {
+                    let slot = *c
+                        .str_slots
+                        .get(&caller.to_ascii_uppercase())
+                        .ok_or_else(|| BasicError::new("ARM compiler: RETURN target var"))?;
+                    c.emit_slot_addr(extra, slot)?;
+                } else {
+                    let slot = *c
+                        .slots
+                        .get(&caller.to_ascii_uppercase())
+                        .ok_or_else(|| BasicError::new("ARM compiler: RETURN target var"))?;
+                    c.emit_slot_addr(extra, slot)?;
+                }
+                extra += 1;
+            }
+        }
+        c.emit_call(label);
+        c.emit_reclaim_call_args(allocated_inputs)?;
+    } else {
+        let allocated_inputs = c.emit_call_args(args)?;
+        c.emit_call(label);
+        c.emit_reclaim_call_args(allocated_inputs)?;
+    }
+    Ok(())
+}
+
 fn compile_native_range(
     c: &mut Compiler,
     program: &Program,
@@ -4430,60 +4490,7 @@ fn compile_native_range_with_exits(
                     name,
                     args,
                     ret_args,
-                } => {
-                    let key = name.to_ascii_uppercase().replace('.', "_");
-                    let Some(label) = c.procedures.get(&key).copied() else {
-                        return Err(BasicError::new(format!(
-                            "ARM compiler: unsupported PROC {name}"
-                        )));
-                    };
-                    let has_ret = ret_args.iter().any(|v| v.is_some());
-                    if has_ret {
-                        let mut call_args = args.clone();
-                        for (index, ret) in ret_args.iter().enumerate() {
-                            if let Some(caller) = ret {
-                                // The parser inserts a numeric zero placeholder for RETURN-only
-                                // outputs. BASIC passes the current output-target value as the
-                                // incoming value, then appends a caller-slot output pointer.
-                                if matches!(call_args[index], Expr::Number(n) if n == 0.0) {
-                                    call_args[index] = Expr::Var(caller.clone());
-                                }
-                            }
-                        }
-                        let allocated_inputs = c.emit_call_args(&call_args)?;
-                        let mut extra = 0u32;
-                        for a in &call_args {
-                            extra += if c.is_string_expr(a) { 2 } else { 1 };
-                        }
-                        for (i, ret) in ret_args.iter().enumerate() {
-                            if ret.is_some() {
-                                let caller = ret.as_ref().unwrap();
-                                // RETURN target can be string or numeric
-                                if caller.ends_with('$') {
-                                    let slot =
-                                        *c.str_slots.get(&caller.to_ascii_uppercase()).ok_or_else(
-                                            || BasicError::new("ARM compiler: RETURN target var"),
-                                        )?;
-                                    c.emit_slot_addr(extra, slot)?;
-                                } else {
-                                    let slot =
-                                        *c.slots.get(&caller.to_ascii_uppercase()).ok_or_else(
-                                            || BasicError::new("ARM compiler: RETURN target var"),
-                                        )?;
-                                    c.emit_slot_addr(extra, slot)?;
-                                }
-                                extra += 1;
-                                let _ = i;
-                            }
-                        }
-                        c.emit_call(label);
-                        c.emit_reclaim_call_args(allocated_inputs)?;
-                    } else {
-                        let allocated_inputs = c.emit_call_args(args)?;
-                        c.emit_call(label);
-                        c.emit_reclaim_call_args(allocated_inputs)?;
-                    }
-                }
+                } => compile_native_proc_call(c, name, args, ret_args)?,
                 Stmt::Return => {
                     if let Some(label) = c.return_label {
                         c.emit_branch(label);
@@ -4689,6 +4696,11 @@ fn compile_native_case_clause_body(
                     return Err(BasicError::new("ARM compiler: return outside function"));
                 }
             }
+            Stmt::ProcCall {
+                name,
+                args,
+                ret_args,
+            } => compile_native_proc_call(c, name, args, ret_args)?,
             _ => compile_native_stmt(c, stmt)?,
         }
     }

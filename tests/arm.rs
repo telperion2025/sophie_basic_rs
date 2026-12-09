@@ -996,3 +996,15 @@ fn arm32_compiles_data_read_restore() {
     let source = "10 DATA \"alpha\",42,-7\n20 READ A$,N,M\n30 RESTORE\n40 READ B$,N2\n50 RESTORE 10\n60 READ C$\n70 PRINT A$;N;M;B$;N2;C$\n80 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_inline_case_proc_calls() {
+    let source = "10 X=2\n20 CASE X OF\n30 WHEN 1: PROCsay(1)\n40 WHEN 2: PROCsay(2): PROCinc(RETURN X)\n50 OTHERWISE: PROCsay(0)\n60 ENDCASE\n70 PRINT X\n80 END\n90 DEF PROCsay(N)\n100 PRINT N\n110 ENDPROC\n120 DEF PROCinc(RETURN Y)\n130 Y=Y+10\n140 ENDPROC\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_inline_case_proc_calls() {
+    let source = "10 X=2\n20 CASE X OF\n30 WHEN 1: PROCsay(1)\n40 WHEN 2: PROCsay(2): PROCinc(RETURN X)\n50 OTHERWISE: PROCsay(0)\n60 ENDCASE\n70 PRINT X\n80 END\n90 DEF PROCsay(N)\n100 PRINT N\n110 ENDPROC\n120 DEF PROCinc(RETURN Y)\n130 Y=Y+10\n140 ENDPROC\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
