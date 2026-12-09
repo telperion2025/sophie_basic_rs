@@ -57,6 +57,9 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         gosub_sp_offset: 0,
         global_num_slots: HashMap::new(),
         global_str_slots: HashMap::new(),
+        output_fd_offset: None,
+        channel_table_offset: None,
+        channel_next_offset: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -126,6 +129,9 @@ struct Compiler {
     gosub_sp_offset: usize,            // .data offset of GOSUB stack depth cell
     global_num_slots: HashMap<String, usize>, // shared top-level numeric scalars in .data
     global_str_slots: HashMap<String, usize>, // shared top-level string ptr+len in .data
+    output_fd_offset: Option<usize>,   // .data cell: PRINT# target fd (0 = stdout)
+    channel_table_offset: Option<usize>, // .data channel table (fd,kind) x16
+    channel_next_offset: usize,        // .data offset of next BASIC channel id cell
 }
 
 impl Compiler {
@@ -343,6 +349,13 @@ impl Compiler {
                     self.place_label(neg);
                     self.emit_imm(reg, -1)?;
                     self.place_label(done);
+                    return Ok(());
+                }
+                if upper == "OPENIN" || upper == "OPENOUT" || upper == "OPENUP" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: OPEN takes 1 arg"));
+                    }
+                    self.emit_open(&upper, &args[0], reg)?;
                     return Ok(());
                 }
                 if upper == "VAL" {
@@ -1545,11 +1558,21 @@ impl Compiler {
         let increment = self.new_label();
         let not_wrapped = self.new_label();
         let advance = self.new_label();
+        let fd_ready = self.new_label();
         let output_column_offset = 0usize;
+        let output_fd_offset = self.ensure_output_fd();
 
         self.emit_move(10, 1)?;
         self.emit_move(11, 2)?; // preserve output ptr/len
-        self.emit_imm(0, 1)?; // fd
+                                // fd from the output cell (PRINT# target); 0 means stdout. Use r3 as
+                                // the address scratch: emit_pad_to_zone keeps its counter in r12
+                                // across emit_write calls.
+        self.emit_adr(3, output_fd_offset);
+        self.emit_load_base(0, 3)?;
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(1, fd_ready); // ne => configured fd
+        self.emit_imm(0, 1)?;
+        self.place_label(fd_ready);
         match self.mode {
             ArmMode::Arm64 => {
                 self.emit_imm(8, 64)?;
@@ -3432,6 +3455,441 @@ impl Compiler {
         }
     }
 
+    fn ensure_output_fd(&mut self) -> usize {
+        if let Some(offset) = self.output_fd_offset {
+            return offset;
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; slot_size]);
+        self.output_fd_offset = Some(offset);
+        offset
+    }
+
+    fn ensure_channel_table(&mut self) -> (usize, usize) {
+        if let Some(table_offset) = self.channel_table_offset {
+            return (table_offset, self.channel_next_offset);
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let stride = slot_size * 2;
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let table_offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; 16 * stride]);
+        for index in 0..16 {
+            native_write_data_slot(
+                &mut self.data,
+                table_offset + index * stride,
+                u64::MAX,
+                slot_size,
+            );
+        }
+        let next_offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; slot_size]);
+        native_write_data_slot(&mut self.data, next_offset, 1, slot_size);
+        self.channel_table_offset = Some(table_offset);
+        self.channel_next_offset = next_offset;
+        (table_offset, next_offset)
+    }
+
+    fn emit_channel_fd(&mut self) -> Result<()> {
+        // Input: BASIC channel id in r0. Output: OS fd in r0, or -1 when the
+        // id is out of range or the entry is unused. Clobbers r0, r3, r4, r12.
+        let (table_offset, _) = self.ensure_channel_table();
+        let bad_label = self.new_label();
+        let done_label = self.new_label();
+        self.emit_cmp_imm(0, 1);
+        self.emit_bcond_label(0xB, bad_label); // lt
+        self.emit_imm(3, 17)?;
+        self.emit_cmp_reg(0, 3);
+        self.emit_bcond_label(0xA, bad_label); // ge
+        self.emit_sub_imm(0, 0, 1)?;
+        self.emit_adr(12, table_offset);
+        self.emit_move(4, 0)?;
+        let shifts = if self.mode == ArmMode::Arm64 { 4 } else { 3 };
+        for _ in 0..shifts {
+            self.emit_add_regs(4, 4, 4);
+        }
+        self.emit_add_regs(12, 12, 4);
+        self.emit_load_base(0, 12)?;
+        self.emit_branch(done_label);
+        self.place_label(bad_label);
+        self.emit_imm(0, -1)?;
+        self.place_label(done_label);
+        Ok(())
+    }
+
+    fn emit_open(&mut self, upper: &str, arg: &Expr, reg: u32) -> Result<()> {
+        let (flags, kind): (u32, i64) = match upper {
+            // O_RDONLY, O_WRONLY|O_CREAT|O_TRUNC, O_RDWR|O_CREAT (octal bits)
+            "OPENIN" => (0, 0),
+            "OPENUP" => (66, 1),
+            _ => (577, 1),
+        };
+        let (table_offset, next_offset) = self.ensure_channel_table();
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 } as u32;
+        let is_allocated = self.is_allocated_string_expr(arg);
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let ptr_slot = base;
+        let len_slot = base + 1;
+        if is_allocated {
+            self.temp_cursor += 2;
+        }
+        self.emit_string_value_to(arg, 1, 2)?; // path ptr in r1
+        if is_allocated {
+            self.emit_store(1, ptr_slot)?;
+            self.emit_store(2, len_slot)?;
+        }
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(0, -100)?; // AT_FDCWD
+                self.emit_imm(2, flags as i64)?;
+                self.emit_imm(3, 420)?; // 0666
+                self.emit_imm(8, 56)?; // SYS_openat
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_move(0, 1)?; // path
+                self.emit_imm(1, flags as i64)?;
+                self.emit_imm(2, 420)?;
+                self.emit_imm(7, 5)?; // SYS_open
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        // r0 = OS fd (negative on failure, matching native forgiving model)
+        self.emit_load_private_num(3, next_offset)?; // BASIC id in r3
+        let skip_store = self.new_label();
+        self.emit_imm(4, 17)?;
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xA, skip_store); // ge => beyond 16 channels
+        self.emit_adr(12, table_offset);
+        self.emit_move(4, 3)?;
+        self.emit_sub_imm(4, 4, 1)?;
+        let shifts = if self.mode == ArmMode::Arm64 { 4 } else { 3 };
+        for _ in 0..shifts {
+            self.emit_add_regs(4, 4, 4);
+        }
+        self.emit_add_regs(12, 12, 4);
+        self.emit_store_base(0, 12)?; // fd field
+        self.emit_imm(4, kind)?;
+        self.emit_add_imm(12, 12, slot_size)?;
+        self.emit_store_base(4, 12)?; // kind field
+        self.place_label(skip_store);
+        // Capture the BASIC id in the result register before incrementing
+        // the next-id cell (r3 currently holds the id).
+        let result_reg = if reg == 3 { 11 } else { reg };
+        self.emit_move(result_reg, 3)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_store_private_num(3, next_offset)?;
+        if is_allocated {
+            self.emit_move(10, result_reg)?;
+            self.emit_munmap_slots(ptr_slot, len_slot)?;
+            self.emit_move(result_reg, 10)?;
+        }
+        if reg == 3 {
+            self.emit_move(3, result_reg)?;
+        }
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_load_buffer_byte(&mut self, buffer_offset: usize, index_reg: u32) -> Result<()> {
+        // Load buffer[index_reg] into r6. Clobbers r3 and r6.
+        self.emit_adr(3, buffer_offset);
+        self.emit_add_regs(3, 3, index_reg);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0066, "ldrb w6, [x3]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D3_6000, "ldrb r6, [r3]"),
+        }
+        Ok(())
+    }
+
+    fn emit_print_hash(
+        &mut self,
+        channel: &Expr,
+        items: &[PrintItem],
+        newline: bool,
+    ) -> Result<()> {
+        let output_fd_offset = self.ensure_output_fd();
+        self.ensure_channel_table();
+        let saved_cursor = self.temp_cursor;
+        let fd_slot = self.temp_base + self.temp_cursor;
+        self.temp_cursor += 1;
+        self.emit_expr(channel, 0)?;
+        self.emit_channel_fd()?; // fd in r0 (-1 when bad/unused)
+        self.emit_store(0, fd_slot)?;
+        self.emit_store_private_num(0, output_fd_offset)?;
+        let result = self.emit_print(items, newline);
+        self.emit_imm(0, 1)?;
+        self.emit_store_private_num(0, output_fd_offset)?;
+        self.temp_cursor = saved_cursor;
+        result
+    }
+
+    fn emit_input_hash(&mut self, channel: &Expr, names: &[String]) -> Result<()> {
+        // Read one line from the channel file, split on commas, trim fields,
+        // and assign to names (missing fields become "" / 0). Mirrors hosted
+        // INPUT# including its forgiving native defaults for missing fields.
+        const BUFFER_LEN: usize = 256;
+        const MAX_STORED: i64 = 255;
+        self.ensure_channel_table();
+        let buffer_offset = self.data.len();
+        self.data.extend_from_slice(&[0; BUFFER_LEN]);
+        let scratch_offset = buffer_offset + BUFFER_LEN - 1;
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let cursor_slot = base;
+        let total_slot = base + 1;
+        let start_slot = base + 2;
+        let end_slot = base + 3;
+        self.temp_cursor += 4;
+
+        let loop_label = self.new_label();
+        let read_done = self.new_label();
+        let skip_store = self.new_label();
+        let strip_done = self.new_label();
+
+        self.emit_expr(channel, 0)?;
+        self.emit_channel_fd()?;
+        self.emit_move(9, 0)?; // OS fd
+        self.emit_adr(3, buffer_offset);
+        self.emit_adr(10, scratch_offset);
+        self.emit_imm(11, 0)?; // stored length
+        self.place_label(loop_label);
+        self.emit_move(0, 9)?;
+        self.emit_move(1, 10)?;
+        self.emit_imm(2, 1)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(8, 63)?; // SYS_read
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(7, 3)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(0xD, read_done); // le => EOF/error
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0146, "ldrb w6, [x10]"),
+            ArmMode::Arm32 => self.emit_word(0xE5DA_6000, "ldrb r6, [r10]"),
+        }
+        self.emit_cmp_imm(6, 10); // newline
+        self.emit_bcond_label(0, read_done);
+        self.emit_cmp_imm(11, MAX_STORED as u32);
+        self.emit_bcond_label(0xA, skip_store); // ge => consume only
+        self.emit_move(7, 3)?;
+        self.emit_add_regs(7, 7, 11);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3900_00E6, "strb w6, [x7]"),
+            ArmMode::Arm32 => self.emit_word(0xE5C7_6000, "strb r6, [r7]"),
+        }
+        self.emit_add_imm(11, 11, 1)?;
+        self.place_label(skip_store);
+        self.emit_branch(loop_label);
+
+        self.place_label(read_done);
+        self.emit_cmp_imm(11, 0);
+        self.emit_bcond_label(0, strip_done);
+        self.emit_move(7, 3)?;
+        self.emit_add_regs(7, 7, 11);
+        self.emit_sub_imm(7, 7, 1)?;
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_00E6, "ldrb w6, [x7]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D7_6000, "ldrb r6, [r7]"),
+        }
+        self.emit_cmp_imm(6, 13); // carriage return
+        self.emit_bcond_label(1, strip_done); // ne
+        self.emit_sub_imm(11, 11, 1)?;
+        self.place_label(strip_done);
+
+        self.emit_store(11, total_slot)?;
+        self.emit_imm(0, 0)?;
+        self.emit_store(0, cursor_slot)?;
+
+        for name in names {
+            let is_str = name.ends_with('$');
+            let trim_start = self.new_label();
+            let trim_done = self.new_label();
+            let advance = self.new_label();
+            let scan = self.new_label();
+            let scan_done = self.new_label();
+            let trim_trail = self.new_label();
+            let trail_dec = self.new_label();
+            let trim_trail_done = self.new_label();
+            let next_field = self.new_label();
+
+            // skip leading spaces/tabs
+            self.place_label(trim_start);
+            self.emit_load(0, cursor_slot)?;
+            self.emit_load(1, total_slot)?;
+            self.emit_cmp_reg(0, 1);
+            self.emit_bcond_label(0xA, trim_done); // ge
+            self.emit_load_buffer_byte(buffer_offset, 0)?;
+            self.emit_cmp_imm(6, 32);
+            self.emit_bcond_label(0, advance); // eq space
+            self.emit_cmp_imm(6, 9);
+            self.emit_bcond_label(0, advance); // eq tab
+            self.emit_branch(trim_done);
+            self.place_label(advance);
+            self.emit_load(0, cursor_slot)?;
+            self.emit_add_imm(0, 0, 1)?;
+            self.emit_store(0, cursor_slot)?;
+            self.emit_branch(trim_start);
+            self.place_label(trim_done);
+            self.emit_load(0, cursor_slot)?;
+            self.emit_store(0, start_slot)?;
+
+            // scan to comma or end
+            self.place_label(scan);
+            self.emit_load(0, cursor_slot)?;
+            self.emit_load(1, total_slot)?;
+            self.emit_cmp_reg(0, 1);
+            self.emit_bcond_label(0xA, scan_done); // ge
+            self.emit_load_buffer_byte(buffer_offset, 0)?;
+            self.emit_cmp_imm(6, 44); // comma
+            self.emit_bcond_label(0, scan_done);
+            self.emit_load(0, cursor_slot)?;
+            self.emit_add_imm(0, 0, 1)?;
+            self.emit_store(0, cursor_slot)?;
+            self.emit_branch(scan);
+            self.place_label(scan_done);
+            self.emit_load(0, cursor_slot)?;
+            self.emit_store(0, end_slot)?;
+
+            // trim trailing spaces/tabs
+            self.place_label(trim_trail);
+            self.emit_load(0, end_slot)?;
+            self.emit_load(1, start_slot)?;
+            self.emit_cmp_reg(0, 1);
+            self.emit_bcond_label(0xD, trim_trail_done); // le => empty
+            self.emit_load(0, end_slot)?;
+            self.emit_sub_imm(0, 0, 1)?;
+            self.emit_load_buffer_byte(buffer_offset, 0)?;
+            self.emit_cmp_imm(6, 32);
+            self.emit_bcond_label(0, trail_dec);
+            self.emit_cmp_imm(6, 9);
+            self.emit_bcond_label(0, trail_dec);
+            self.emit_branch(trim_trail_done);
+            self.place_label(trail_dec);
+            self.emit_load(0, end_slot)?;
+            self.emit_sub_imm(0, 0, 1)?;
+            self.emit_store(0, end_slot)?;
+            self.emit_branch(trim_trail);
+            self.place_label(trim_trail_done);
+
+            // ptr/len in regs 1/2
+            self.emit_adr(1, buffer_offset);
+            self.emit_load(3, start_slot)?;
+            self.emit_add_regs(1, 1, 3);
+            self.emit_load(2, end_slot)?;
+            self.emit_load(4, start_slot)?;
+            self.emit_sub_regs(2, 2, 4);
+            if is_str {
+                self.emit_store_string_var(name, 1, 2)?;
+            } else {
+                self.emit_val_regs(0)?;
+                self.emit_store_var_num(0, name)?;
+            }
+
+            // advance past comma
+            self.emit_load(0, cursor_slot)?;
+            self.emit_load(1, total_slot)?;
+            self.emit_cmp_reg(0, 1);
+            self.emit_bcond_label(0xA, next_field); // ge
+            self.emit_load_buffer_byte(buffer_offset, 0)?;
+            self.emit_cmp_imm(6, 44);
+            self.emit_bcond_label(1, next_field); // ne
+            self.emit_load(0, cursor_slot)?;
+            self.emit_add_imm(0, 0, 1)?;
+            self.emit_store(0, cursor_slot)?;
+            self.place_label(next_field);
+        }
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_close_hash(&mut self, channel: &Expr) -> Result<()> {
+        let (table_offset, _) = self.ensure_channel_table();
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let stride = slot_size * 2;
+        let saved_cursor = self.temp_cursor;
+        let id_slot = self.temp_base + self.temp_cursor;
+        self.temp_cursor += 1;
+        let done_label = self.new_label();
+        let all_label = self.new_label();
+
+        self.emit_expr(channel, 0)?;
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(0, all_label); // eq => close all
+        self.emit_store(0, id_slot)?;
+        self.emit_channel_fd()?;
+        self.emit_move(9, 0)?; // OS fd
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(0xB, done_label); // lt => nothing to close
+        self.emit_imm(0, 0)?;
+        self.emit_move(0, 9)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(8, 57)?; // SYS_close
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(7, 6)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        // clear the table entry
+        self.emit_adr(12, table_offset);
+        self.emit_load(4, id_slot)?;
+        self.emit_sub_imm(4, 4, 1)?;
+        let shifts = if self.mode == ArmMode::Arm64 { 4 } else { 3 };
+        for _ in 0..shifts {
+            self.emit_add_regs(4, 4, 4);
+        }
+        self.emit_add_regs(12, 12, 4);
+        self.emit_imm(5, -1)?;
+        self.emit_store_base(5, 12)?;
+        self.emit_branch(done_label);
+
+        self.place_label(all_label);
+        let loop_label = self.new_label();
+        let next_label = self.new_label();
+        self.emit_adr(12, table_offset);
+        self.emit_imm(3, 1)?;
+        self.place_label(loop_label);
+        self.emit_imm(4, 17)?;
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xA, done_label); // ge
+        self.emit_load_base(0, 12)?;
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(0xB, next_label); // lt => unused
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(8, 57)?;
+                self.emit_word(0xD400_0001, "svc #0");
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(7, 6)?;
+                self.emit_word(0xEF00_0000, "svc #0");
+            }
+        }
+        self.emit_imm(4, -1)?;
+        self.emit_store_base(4, 12)?;
+        self.place_label(next_label);
+        self.emit_add_imm(12, 12, stride as u32)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(loop_label);
+
+        self.place_label(done_label);
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
     fn emit_load_private_num(&mut self, reg: u32, data_offset: usize) -> Result<()> {
         let addr = 12u32;
         self.emit_adr(addr, data_offset);
@@ -3975,9 +4433,15 @@ fn compile_native_program_inner(
         gosub_sp_offset: 0,
         global_num_slots: HashMap::new(),
         global_str_slots: HashMap::new(),
+        output_fd_offset: None,
+        channel_table_offset: None,
+        channel_next_offset: 0,
     };
     let done_label = c.new_label();
     c.done_label = Some(done_label);
+    // Allocate the output-fd cell up front so later lazy allocations cannot
+    // interleave with string literal data appended during range emission.
+    c.ensure_output_fd();
     let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
         ArmMode::Arm64 => slot_count * 8,
@@ -4453,6 +4917,13 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
         }
         Stmt::Read(names) => c.emit_read(names),
         Stmt::Input(names) => c.emit_input(names),
+        Stmt::PrintHash {
+            channel,
+            items,
+            newline,
+        } => c.emit_print_hash(channel, items, *newline),
+        Stmt::InputHash { channel, names } => c.emit_input_hash(channel, names),
+        Stmt::CloseHash(channel) => c.emit_close_hash(channel),
         Stmt::Restore(target) => c.emit_restore(target),
         Stmt::If {
             cond,
@@ -4561,6 +5032,21 @@ fn collect_native_slots(
             *next_slot += 1;
         }
         Stmt::Local(names) => {
+            for name in names {
+                let key = name.to_ascii_uppercase();
+                if key.ends_with('$') {
+                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                        let base = *next_slot;
+                        e.insert(base);
+                        *next_slot += 2;
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    e.insert(*next_slot);
+                    *next_slot += 1;
+                }
+            }
+        }
+        Stmt::InputHash { names, .. } => {
             for name in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
