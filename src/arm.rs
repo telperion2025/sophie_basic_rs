@@ -3888,7 +3888,13 @@ fn compile_native_range_with_exits(
                         "FOR" => exits.for_label,
                         "WHILE" => exits.while_label,
                         "REPEAT" => exits.repeat_label,
-                        "PROC" | "FN" => c.return_label,
+                        "PROC" | "FN" => {
+                            // Default return (numeric 0 / empty string ptr+len) for early EXIT.
+                            c.emit_imm(0, 0)?;
+                            c.emit_adr(1, 0);
+                            c.emit_imm(2, 0)?;
+                            c.return_label
+                        }
                         _ => None,
                     }
                     .ok_or_else(|| {
@@ -4265,7 +4271,10 @@ fn compile_native_function(
     } else {
         compile_native_range(c, program, start + 1, end)?;
     }
+    // Default return: numeric 0 / empty string (ptr=data[0], len=0).
     c.emit_imm(0, 0)?;
+    c.emit_adr(1, 0);
+    c.emit_imm(2, 0)?;
     c.place_label(return_label);
     // write back RETURN params
     for (param_slot, ptr_slot, is_str) in ret_ptr_slots {
