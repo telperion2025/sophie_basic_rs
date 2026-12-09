@@ -155,8 +155,17 @@ impl Compiler {
                     }
                 }
             }
-            Expr::Unary(UnOp::Not, _) => {
-                return Err(BasicError::new("ARM compiler: NOT is not native yet"));
+            Expr::Unary(UnOp::Not, inner) => {
+                self.emit_expr(inner, reg)?;
+                let is_false = self.new_label();
+                let done = self.new_label();
+                self.emit_cmp_imm(reg, 0);
+                self.emit_bcond_label(0, is_false); // eq => value was falsey, NOT gives -1
+                self.emit_imm(reg, 0)?;
+                self.emit_branch(done);
+                self.place_label(is_false);
+                self.emit_imm(reg, -1)?;
+                self.place_label(done);
             }
             Expr::Binary(op, left, right) => {
                 if contains_call(left) || contains_call(right) {
@@ -217,6 +226,49 @@ impl Compiler {
             }
             Expr::Call(name, args) => {
                 let upper = name.to_ascii_uppercase();
+                if upper == "ABS" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: ABS takes 1 arg"));
+                    }
+                    self.emit_expr(&args[0], reg)?;
+                    let done = self.new_label();
+                    self.emit_cmp_imm(reg, 0);
+                    self.emit_bcond_label(0xA, done); // ge
+                    match self.mode {
+                        ArmMode::Arm64 => self.emit_word(
+                            0xCB00_03E0 | (reg << 16) | reg,
+                            format!("neg x{}, x{}", reg, reg),
+                        ),
+                        ArmMode::Arm32 => self.emit_word(
+                            0xE260_0000 | (reg << 12) | reg,
+                            format!("rsb r{}, r{}, #0", reg, reg),
+                        ),
+                    }
+                    self.place_label(done);
+                    return Ok(());
+                }
+                if upper == "SGN" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: SGN takes 1 arg"));
+                    }
+                    self.emit_expr(&args[0], reg)?;
+                    let neg = self.new_label();
+                    let done = self.new_label();
+                    let nonzero = self.new_label();
+                    self.emit_cmp_imm(reg, 0);
+                    self.emit_bcond_label(1, nonzero); // ne
+                    self.emit_imm(reg, 0)?;
+                    self.emit_branch(done);
+                    self.place_label(nonzero);
+                    self.emit_cmp_imm(reg, 0);
+                    self.emit_bcond_label(0xB, neg); // lt
+                    self.emit_imm(reg, 1)?;
+                    self.emit_branch(done);
+                    self.place_label(neg);
+                    self.emit_imm(reg, -1)?;
+                    self.place_label(done);
+                    return Ok(());
+                }
                 if upper == "VAL" {
                     if args.len() != 1 {
                         return Err(BasicError::new("ARM compiler: VAL takes 1 arg"));

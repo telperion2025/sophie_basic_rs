@@ -829,3 +829,27 @@ fn arm64_compiles_array_element_swap_numeric_and_string() {
     let source = "10 DIM A(1),B(1)\n20 SWAP A(1),B(1)\n30 DIM S$(1,1),T$(1,1)\n40 SWAP S$(1,1),T$(1,1)\n50 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
 }
+
+#[test]
+fn arm64_compiles_abs_and_sgn() {
+    let source = "10 X=-3\n20 PRINT ABS(X);SGN(X);SGN(0);SGN(5)\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_abs_and_sgn() {
+    let source = "10 X=-3\n20 PRINT ABS(X);SGN(X);SGN(0);SGN(5)\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_not() {
+    let source = "10 A=0\n20 PRINT NOT A;NOT 1\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_not() {
+    let source = "10 A=0\n20 PRINT NOT A;NOT 1\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
