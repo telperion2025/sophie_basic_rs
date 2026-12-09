@@ -1020,3 +1020,15 @@ fn arm32_compiles_input() {
     let source = "10 INPUT A\n20 INPUT B$\n30 INPUT C,D$\n40 PRINT A;B$;C;D$\n50 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_goto_gosub_end() {
+    let source = "10 X=0\n20 X=X+1\n30 IF X<3 THEN\n40 GOTO 20\n50 ENDIF\n60 GOSUB 110\n70 PRINT X\n80 END\n90 PRINT 999\n100 END\n110 X=X+10\n120 RETURN\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_goto_gosub_end() {
+    let source = "10 X=0\n20 X=X+1\n30 IF X<3 THEN\n40 GOTO 20\n50 ENDIF\n60 GOSUB 110\n70 PRINT X\n80 END\n90 PRINT 999\n100 END\n110 X=X+10\n120 RETURN\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}

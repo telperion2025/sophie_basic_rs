@@ -51,6 +51,10 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         data_table_offset: None,
         data_count: 0,
         data_pos_offset: 0,
+        line_labels: HashMap::new(),
+        done_label: None,
+        gosub_stack_offset: None,
+        gosub_sp_offset: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -71,6 +75,7 @@ enum FixupKind {
     Cbnz,
     Cond(u32),
     Bl,
+    AdrLabel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +117,10 @@ struct Compiler {
     data_table_offset: Option<usize>,  // DATA table base offset in .data
     data_count: usize,                 // number of DATA entries
     data_pos_offset: usize,            // .data offset of shared DATA position cell
+    line_labels: HashMap<u32, usize>,  // BASIC line number -> code label (per compilation unit)
+    done_label: Option<usize>,         // main-program epilogue label for END/STOP
+    gosub_stack_offset: Option<usize>, // .data offset of GOSUB return-address stack
+    gosub_sp_offset: usize,            // .data offset of GOSUB stack depth cell
 }
 
 impl Compiler {
@@ -1214,6 +1223,25 @@ impl Compiler {
         }
         self.temp_cursor = saved_cursor;
         Ok(())
+    }
+
+    fn emit_adr_label(&mut self, reg: u32, label: usize) {
+        let at = self.bytes.len();
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(0x1000_0000 | reg, format!("adr x{}, L{}", reg, label));
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xE300_0000 | (reg << 12), format!("movw r{}, #0", reg));
+                self.emit_word(0xE340_0000 | (reg << 12), format!("movt r{}, #0", reg));
+            }
+        }
+        self.fixups.push(Fixup {
+            at,
+            label,
+            kind: FixupKind::AdrLabel,
+            reg,
+        });
     }
 
     fn emit_adr(&mut self, reg: u32, data_offset: usize) {
@@ -3199,6 +3227,42 @@ impl Compiler {
                     };
                     self.write_word(at, base | (imm << 5) | fixup.reg)?;
                 }
+                FixupKind::AdrLabel => {
+                    match self.mode {
+                        ArmMode::Arm64 => {
+                            let delta = target as isize - at as isize;
+                            if !(-(1 << 20)..(1 << 20)).contains(&delta) {
+                                return Err(BasicError::new(
+                                    "ARM compiler: code label out of ADR range",
+                                ));
+                            }
+                            let imm = delta as i32;
+                            let word = 0x1000_0000
+                                | (((imm & 3) as u32) << 29)
+                                | ((((imm >> 2) as u32) & 0x7FFFF) << 5)
+                                | fixup.reg;
+                            self.write_word(at, word)?;
+                        }
+                        ArmMode::Arm32 => {
+                            // Absolute address (ELF is linked at 0x400000), as in patch_data.
+                            const ELF_BASE: usize = 0x400_000;
+                            const HEADER_LEN: usize = 52 + 32;
+                            let runtime_target = ELF_BASE + HEADER_LEN + target;
+                            let low = (runtime_target & 0xFFFF) as u32;
+                            let high = ((runtime_target >> 16) & 0xFFFF) as u32;
+                            let movw = 0xE300_0000
+                                | (((low >> 12) & 0xF) << 16)
+                                | (fixup.reg << 12)
+                                | (low & 0xFFF);
+                            let movt = 0xE340_0000
+                                | (((high >> 12) & 0xF) << 16)
+                                | (fixup.reg << 12)
+                                | (high & 0xFFF);
+                            self.write_word(at, movw)?;
+                            self.write_word(at + 4, movt)?;
+                        }
+                    }
+                }
                 FixupKind::Cond(cond) => {
                     let delta = target as isize - at as isize;
                     match self.mode {
@@ -3223,6 +3287,94 @@ impl Compiler {
             return Err(BasicError::new("ARM compiler: bad fixup"));
         }
         self.bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        Ok(())
+    }
+
+    fn line_label(&mut self, number: u32) -> usize {
+        if let Some(label) = self.line_labels.get(&number).copied() {
+            return label;
+        }
+        let label = self.new_label();
+        self.line_labels.insert(number, label);
+        label
+    }
+
+    fn ensure_gosub_stack(&mut self) -> (usize, usize) {
+        if let Some(stack_offset) = self.gosub_stack_offset {
+            return (stack_offset, self.gosub_sp_offset);
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let stack_offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; 256 * slot_size]);
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let sp_offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; slot_size]);
+        self.gosub_stack_offset = Some(stack_offset);
+        self.gosub_sp_offset = sp_offset;
+        (stack_offset, sp_offset)
+    }
+
+    fn emit_gosub(&mut self, target_line: u32) -> Result<()> {
+        let target_label = self.line_label(target_line);
+        let (stack_offset, sp_offset) = self.ensure_gosub_stack();
+        let shifts = if self.mode == ArmMode::Arm64 { 3 } else { 2 };
+        let after_label = self.new_label();
+        // Push the address of the instruction after the branch (the return
+        // point) at stack[sp]; sp++. A plain branch (not BL) transfers to the
+        // subroutine, whose RETURN pops this address into LR and rets.
+        self.emit_load_private_num(3, sp_offset)?;
+        self.emit_adr(12, stack_offset);
+        self.emit_move(4, 3)?;
+        for _ in 0..shifts {
+            self.emit_add_regs(4, 4, 4);
+        }
+        self.emit_add_regs(12, 12, 4);
+        self.emit_adr_label(0, after_label);
+        self.emit_store_base(0, 12)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_store_private_num(3, sp_offset)?;
+        self.emit_branch(target_label);
+        self.place_label(after_label);
+        Ok(())
+    }
+
+    fn emit_gosub_return(&mut self) -> Result<()> {
+        let Some(done_label) = self.done_label else {
+            return Err(BasicError::new("ARM compiler: return outside function"));
+        };
+        let (stack_offset, sp_offset) = self.ensure_gosub_stack();
+        let lr_reg = if self.mode == ArmMode::Arm64 { 30 } else { 14 };
+        let shifts = if self.mode == ArmMode::Arm64 { 3 } else { 2 };
+        // Empty stack: RETURN without GOSUB ends the program (valid programs
+        // only reach here via a matching GOSUB).
+        self.emit_load_private_num(3, sp_offset)?;
+        self.emit_cmp_imm(3, 0);
+        self.emit_bcond_label(0, done_label); // eq => no matching GOSUB
+        self.emit_sub_imm(3, 3, 1)?;
+        self.emit_store_private_num(3, sp_offset)?;
+        self.emit_adr(12, stack_offset);
+        self.emit_move(4, 3)?;
+        for _ in 0..shifts {
+            self.emit_add_regs(4, 4, 4);
+        }
+        self.emit_add_regs(12, 12, 4);
+        self.emit_load_base(lr_reg, 12)?;
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xD65F_03C0, "ret"),
+            ArmMode::Arm32 => self.emit_word(0xE12F_FF1E, "bx lr"),
+        }
+        Ok(())
+    }
+
+    fn emit_branch_default_return(&mut self, label: usize) -> Result<()> {
+        // Default return (numeric 0 / empty string ptr+len) for early END in FN/PROC.
+        self.emit_imm(0, 0)?;
+        self.emit_adr(1, 0);
+        self.emit_imm(2, 0)?;
+        self.emit_branch(label);
         Ok(())
     }
 
@@ -3788,7 +3940,13 @@ fn compile_native_program_inner(
         data_table_offset: None,
         data_count: 0,
         data_pos_offset: 0,
+        line_labels: HashMap::new(),
+        done_label: None,
+        gosub_stack_offset: None,
+        gosub_sp_offset: 0,
     };
+    let done_label = c.new_label();
+    c.done_label = Some(done_label);
     let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
         ArmMode::Arm64 => slot_count * 8,
@@ -3906,6 +4064,9 @@ fn compile_native_program_inner(
     }
 
     compile_native_range(&mut c, program, 0, program.lines.len())?;
+    if let Some(done_label) = c.done_label {
+        c.place_label(done_label);
+    }
     if let Some(name) = last_numeric {
         let slot = *c.slots.get(&name).unwrap();
         c.emit_load(0, slot)?;
@@ -4106,7 +4267,31 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
 
-        Stmt::Dim(_) | Stmt::Data(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
+        Stmt::Dim(_) | Stmt::Data(_) | Stmt::Nop => Ok(()),
+        Stmt::Goto(line) => {
+            let label = c.line_label(*line);
+            c.emit_branch(label);
+            Ok(())
+        }
+        Stmt::Gosub(line) => c.emit_gosub(*line),
+        Stmt::Return => {
+            if let Some(label) = c.return_label {
+                c.emit_branch(label);
+                Ok(())
+            } else {
+                c.emit_gosub_return()
+            }
+        }
+        Stmt::End | Stmt::Stop => {
+            if let Some(label) = c.return_label {
+                c.emit_branch_default_return(label)
+            } else if let Some(label) = c.done_label {
+                c.emit_branch(label);
+                Ok(())
+            } else {
+                Ok(())
+            }
+        }
         Stmt::Read(names) => c.emit_read(names),
         Stmt::Input(names) => c.emit_input(names),
         Stmt::Restore(target) => c.emit_restore(target),
@@ -4403,9 +4588,21 @@ fn compile_native_range_with_exits(
     end: usize,
     exits: NativeExits,
 ) -> Result<()> {
+    // Pre-create a code label for every line in this range so backward and
+    // forward GOTO/GOSUB targets are placed when the walk reaches them.
+    for line in &program.lines[start..end.min(program.lines.len())] {
+        let number = line.number;
+        if !c.line_labels.contains_key(&number) {
+            let label = c.new_label();
+            c.line_labels.insert(number, label);
+        }
+    }
     let mut index = start;
     while index < end && index < program.lines.len() {
         let line = &program.lines[index];
+        if let Some(label) = c.line_labels.get(&line.number).copied() {
+            c.place_label(label);
+        }
         let mut skip_to = None;
         for stmt in &line.statements {
             match stmt {
@@ -4595,14 +4792,19 @@ fn compile_native_range_with_exits(
                     if let Some(label) = c.return_label {
                         c.emit_branch(label);
                     } else {
-                        return Err(BasicError::new("ARM compiler: return outside function"));
+                        c.emit_gosub_return()?;
+                    }
+                }
+                Stmt::End | Stmt::Stop => {
+                    if let Some(label) = c.return_label {
+                        c.emit_branch_default_return(label)?;
+                    } else if let Some(label) = c.done_label {
+                        c.emit_branch(label);
                     }
                 }
                 Stmt::Dim(_) => {}
                 Stmt::Print { items, newline } => c.emit_print(items, *newline)?,
                 Stmt::Nop
-                | Stmt::End
-                | Stmt::Stop
                 | Stmt::Next(_)
                 | Stmt::EndWhile
                 | Stmt::Until(_)
@@ -4786,14 +4988,14 @@ fn compile_native_case_clause_body(
                 if let Some(label) = c.return_label {
                     c.emit_branch(label);
                 } else {
-                    return Err(BasicError::new("ARM compiler: return outside function"));
+                    c.emit_gosub_return()?;
                 }
             }
             Stmt::Return => {
                 if let Some(label) = c.return_label {
                     c.emit_branch(label);
                 } else {
-                    return Err(BasicError::new("ARM compiler: return outside function"));
+                    c.emit_gosub_return()?;
                 }
             }
             Stmt::ProcCall {
@@ -4910,6 +5112,8 @@ fn compile_native_function(
     let saved_private_slots = std::mem::take(&mut c.private_slots);
     let saved_private_str_slots = std::mem::take(&mut c.private_str_slots);
     let saved_return = c.return_label;
+    let saved_line_labels = std::mem::take(&mut c.line_labels);
+    let saved_done_label = c.done_label.take();
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
     let mut str_slots = HashMap::new();
@@ -5102,6 +5306,8 @@ fn compile_native_function(
         }
     }
     c.return_label = saved_return;
+    c.line_labels = saved_line_labels;
+    c.done_label = saved_done_label;
     c.slots = saved_slots;
     c.str_slots = saved_str_slots;
     c.private_slots = saved_private_slots;
