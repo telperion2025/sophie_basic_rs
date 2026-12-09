@@ -877,3 +877,15 @@ fn arm32_compiles_and_or() {
     let source = "10 A=1\n20 B=0\n30 PRINT (A AND 5);(B AND 5);(B OR 5);(B OR 0)\n40 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_compare_in_expression() {
+    let source = "10 X=5\n20 PRINT (X>3);(X=3);(X<10)\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_compare_in_expression() {
+    let source = "10 X=5\n20 PRINT (X>3);(X=3);(X<10)\n30 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}

@@ -199,6 +199,27 @@ impl Compiler {
                 }
                 return Ok(());
             }
+            Expr::Binary(op, left, right)
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) =>
+            {
+                if reg != 0 {
+                    return Err(BasicError::new(
+                        "ARM compiler: comparison requires result register 0",
+                    ));
+                }
+                let true_label = self.new_label();
+                let done = self.new_label();
+                self.emit_compare_branch(*op, left, right, true_label, true)?;
+                self.emit_imm(reg, 0)?; // false
+                self.emit_branch(done);
+                self.place_label(true_label);
+                self.emit_imm(reg, -1)?; // true
+                self.place_label(done);
+                return Ok(());
+            }
             Expr::Binary(op, left, right) => {
                 let needs_temp = contains_call(left)
                     || contains_call(right)
