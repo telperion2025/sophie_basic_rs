@@ -82,9 +82,10 @@ enum FixupKind {
 
 #[derive(Debug, Clone, Copy)]
 struct ArraySlot {
-    base: usize,
+    base: usize, // frame slot of first element (when data_offset is None)
     stride: usize,
     len: usize, // total reserved scalar slots per element-set; used for whole-array SWAP
+    data_offset: Option<usize>, // .data byte offset for shared top-level arrays
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -700,6 +701,37 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_array_base(&mut self, array: &ArraySlot, dst: u32) -> Result<()> {
+        if let Some(offset) = array.data_offset {
+            self.emit_adr(dst, offset);
+            Ok(())
+        } else {
+            let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+            let base_offset = (array.base * slot_size) as u32;
+            self.emit_add_imm(dst, self.stack_pointer_reg(), base_offset)
+        }
+    }
+
+    fn emit_load_array_slot(&mut self, reg: u32, array: &ArraySlot, index: usize) -> Result<()> {
+        if let Some(offset) = array.data_offset {
+            let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+            self.emit_adr(12, offset + index * slot_size);
+            self.emit_load_base(reg, 12)
+        } else {
+            self.emit_load(reg, array.base + index)
+        }
+    }
+
+    fn emit_store_array_slot(&mut self, reg: u32, array: &ArraySlot, index: usize) -> Result<()> {
+        if let Some(offset) = array.data_offset {
+            let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+            self.emit_adr(12, offset + index * slot_size);
+            self.emit_store_base(reg, 12)
+        } else {
+            self.emit_store(reg, array.base + index)
+        }
+    }
+
     fn emit_array_load(&mut self, name: &str, args: &[Expr], reg: u32) -> Result<()> {
         if args.is_empty() || args.len() > 2 {
             return Err(BasicError::new(
@@ -720,8 +752,7 @@ impl Compiler {
         for _ in 0..if self.mode == ArmMode::Arm64 { 3 } else { 2 } {
             self.emit_add_regs(0, 0, 0);
         }
-        let base_offset = (array.base * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
-        self.emit_add_imm(2, self.stack_pointer_reg(), base_offset)?;
+        self.emit_array_base(&array, 2)?;
         self.emit_add_regs(2, 2, 0);
         self.emit_load_base(reg, 2)?;
         Ok(())
@@ -743,9 +774,6 @@ impl Compiler {
             .arrays
             .get(&key)
             .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
-        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
-        let base_offset = (array.base * slot_size) as u32;
-
         self.emit_expr(&indices[0], 0)?;
         if indices.len() == 2 {
             self.emit_expr(&indices[1], 1)?;
@@ -758,7 +786,7 @@ impl Compiler {
         for _ in 0..shifts {
             self.emit_add_regs(0, 0, 0);
         }
-        self.emit_add_imm(addr_reg, self.stack_pointer_reg(), base_offset)?;
+        self.emit_array_base(&array, addr_reg)?;
         self.emit_add_regs(addr_reg, addr_reg, 0);
         Ok(())
     }
@@ -780,7 +808,6 @@ impl Compiler {
             .get(&name.to_ascii_uppercase())
             .ok_or_else(|| BasicError::new("ARM compiler: string array"))?;
         let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
-        let base_offset = (array.base * slot_size) as u32;
         let addr = 12u32;
 
         self.emit_expr(&args[0], 0)?; // first index
@@ -795,7 +822,7 @@ impl Compiler {
         for _ in 0..shifts {
             self.emit_add_regs(0, 0, 0);
         }
-        self.emit_add_imm(addr, self.stack_pointer_reg(), base_offset)?;
+        self.emit_array_base(&array, addr)?;
         self.emit_add_regs(addr, addr, 0);
         self.emit_load_base(ptr_reg, addr)?;
         self.emit_add_imm(addr, addr, slot_size as u32)?;
@@ -823,7 +850,6 @@ impl Compiler {
         let src_len_slot = src_ptr_slot + 1;
         self.temp_cursor += 2;
         let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
-        let base_offset = (array.base * slot_size) as u32;
         let addr = 12u32;
 
         self.emit_string_value_to(value, 1, 2)?;
@@ -840,7 +866,7 @@ impl Compiler {
         for _ in 0..shifts {
             self.emit_add_regs(0, 0, 0);
         }
-        self.emit_add_imm(addr, self.stack_pointer_reg(), base_offset)?;
+        self.emit_array_base(&array, addr)?;
         self.emit_add_regs(addr, addr, 0);
         self.emit_load(1, src_ptr_slot)?;
         self.emit_store_base(1, addr)?;
@@ -905,8 +931,7 @@ impl Compiler {
         for _ in 0..if self.mode == ArmMode::Arm64 { 3 } else { 2 } {
             self.emit_add_regs(1, 1, 1);
         }
-        let base_offset = (array.base * if self.mode == ArmMode::Arm64 { 8 } else { 4 }) as u32;
-        self.emit_add_imm(2, self.stack_pointer_reg(), base_offset)?;
+        self.emit_array_base(&array, 2)?;
         self.emit_add_regs(2, 2, 1);
         self.emit_store_base(0, 2)?;
         Ok(())
@@ -4059,6 +4084,50 @@ fn compile_native_program_inner(
         }
     }
 
+    // Promote top-level arrays to shared .data storage so PROC/FN bodies can
+    // index the same arrays. Frame arrays collected inside a DEF (with
+    // data_offset None) remain frame-scoped.
+    {
+        let slot_size = if mode == ArmMode::Arm64 { 8 } else { 4 };
+        let mut array_keys: Vec<String> = c.arrays.keys().cloned().collect();
+        array_keys.sort();
+        let mut string_inits: Vec<(usize, usize)> = Vec::new();
+        for key in &array_keys {
+            let mut array = *c.arrays.get(key).unwrap();
+            let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+            c.data.extend_from_slice(&vec![0; pad]);
+            let offset = c.data.len();
+            c.data.extend_from_slice(&vec![0; array.len * slot_size]);
+            array.data_offset = Some(offset);
+            c.arrays.insert(key.clone(), array);
+            if key.ends_with('$') {
+                string_inits.push((offset, array.len / 2));
+            }
+        }
+        for (offset, count) in string_inits {
+            if count == 0 {
+                continue;
+            }
+            let loop_label = c.new_label();
+            let done_label = c.new_label();
+            c.emit_adr(3, offset);
+            c.emit_imm(4, count as i64)?;
+            c.emit_imm(5, 0)?;
+            c.place_label(loop_label);
+            c.emit_cmp_reg(5, 4);
+            c.emit_bcond_label(0xA, done_label); // ge => all elements initialised
+            c.emit_adr(1, 0);
+            c.emit_store_base(1, 3)?;
+            c.emit_add_imm(3, 3, slot_size as u32)?;
+            c.emit_imm(2, 0)?;
+            c.emit_store_base(2, 3)?;
+            c.emit_add_imm(3, 3, slot_size as u32)?;
+            c.emit_add_imm(5, 5, 1)?;
+            c.emit_branch(loop_label);
+            c.place_label(done_label);
+        }
+    }
+
     build_native_data_table(&mut c, program)?;
 
     // Record string FNs whose returned value is newly allocated.
@@ -4275,10 +4344,10 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
                 }
                 // Unroll scalar-slot swaps; elementwise in-place swaps need no extra array.
                 for offset in 0..a.len {
-                    c.emit_load(0, a.base + offset)?;
-                    c.emit_load(1, b.base + offset)?;
-                    c.emit_store(1, a.base + offset)?;
-                    c.emit_store(0, b.base + offset)?;
+                    c.emit_load_array_slot(0, &a, offset)?;
+                    c.emit_load_array_slot(1, &b, offset)?;
+                    c.emit_store_array_slot(1, &a, offset)?;
+                    c.emit_store_array_slot(0, &b, offset)?;
                 }
                 return Ok(());
             }
@@ -4561,6 +4630,7 @@ fn collect_native_slots(
                         base: *next_slot,
                         stride,
                         len: size * if is_string { 2 } else { 1 },
+                        data_offset: None,
                     },
                 );
                 *next_slot += size * if is_string { 2 } else { 1 };
@@ -5210,6 +5280,7 @@ fn compile_native_function(
     let saved_return = c.return_label;
     let saved_line_labels = std::mem::take(&mut c.line_labels);
     let saved_done_label = c.done_label.take();
+    let saved_arrays = std::mem::take(&mut c.arrays);
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
     let mut str_slots = HashMap::new();
@@ -5245,6 +5316,13 @@ fn compile_native_function(
     c.temp_base = next_slot;
     c.temp_cursor = 0;
     c.arrays = arrays;
+    // Shared top-level (.data) arrays remain visible unless this unit DIMs
+    // a frame array of the same name.
+    for (key, array) in &saved_arrays {
+        if array.data_offset.is_some() {
+            c.arrays.entry(key.clone()).or_insert(*array);
+        }
+    }
     c.next_slot = next_slot;
     c.slots = slots;
     c.str_slots = str_slots;
@@ -5459,6 +5537,7 @@ fn compile_native_function(
     c.return_label = saved_return;
     c.line_labels = saved_line_labels;
     c.done_label = saved_done_label;
+    c.arrays = saved_arrays;
     c.slots = saved_slots;
     c.str_slots = saved_str_slots;
     c.private_slots = saved_private_slots;

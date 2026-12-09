@@ -1055,3 +1055,15 @@ fn arm32_compiles_global_shadowing() {
     let source = "10 X=100\n20 PRINT FNf(1)\n30 PROCp\n40 PRINT X\n50 END\n60 DEF FNf(X)\n70 =X+1\n80 DEF PROCp\n90 LOCAL X\n100 X=7\n110 PRINT X\n120 ENDPROC\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_shared_arrays_from_proc() {
+    let source = "10 DIM A(3)\n20 DIM S$(2)\n30 DIM M(2,3)\n40 DIM T$(1,2)\n50 A(1)=10\n60 S$(1)=\"hi\"\n70 M(1,2)=7\n80 T$(1,2)=\"yo\"\n90 PROCp\n100 PRINT A(1);S$(1);M(1,2);T$(1,2)\n110 END\n120 DEF PROCp\n130 A(2)=99\n140 S$(2)=\"!\"\n150 M(2,0)=9\n160 T$(0,0)=\"z\"\n170 SWAP A,B\n180 ENDPROC\n190 DIM B(3)\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_shared_arrays_from_proc() {
+    let source = "10 DIM A(3)\n20 DIM S$(2)\n30 DIM M(2,3)\n40 DIM T$(1,2)\n50 A(1)=10\n60 S$(1)=\"hi\"\n70 M(1,2)=7\n80 T$(1,2)=\"yo\"\n90 PROCp\n100 PRINT A(1);S$(1);M(1,2);T$(1,2)\n110 END\n120 DEF PROCp\n130 A(2)=99\n140 S$(2)=\"!\"\n150 M(2,0)=9\n160 T$(0,0)=\"z\"\n170 SWAP A,B\n180 ENDPROC\n190 DIM B(3)\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
