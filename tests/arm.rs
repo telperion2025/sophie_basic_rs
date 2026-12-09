@@ -901,3 +901,14 @@ fn arm32_compiles_true_false_constants() {
     let source = "10 PRINT TRUE;FALSE;(TRUE AND 1)\n20 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+#[test]
+fn arm64_compiles_exit_for_while_repeat() {
+    let source = "10 FOR I=1 TO 10\n20 EXIT FOR\n30 NEXT\n40 J=0\n50 WHILE J<10\n60 J=J+1\n70 EXIT WHILE\n80 ENDWHILE\n90 REPEAT\n100 EXIT REPEAT\n110 UNTIL 0\n120 PRINT I;J\n130 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_exit_for_while_repeat() {
+    let source = "10 FOR I=1 TO 10\n20 EXIT FOR\n30 NEXT\n40 J=0\n50 WHILE J<10\n60 J=J+1\n70 EXIT WHILE\n80 ENDWHILE\n90 REPEAT\n100 EXIT REPEAT\n110 UNTIL 0\n120 PRINT I;J\n130 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}

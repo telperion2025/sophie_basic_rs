@@ -3775,11 +3775,28 @@ fn arm32_cond_name(cond: u32) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct NativeExits {
+    for_label: Option<usize>,
+    while_label: Option<usize>,
+    repeat_label: Option<usize>,
+}
+
 fn compile_native_range(
     c: &mut Compiler,
     program: &Program,
     start: usize,
     end: usize,
+) -> Result<()> {
+    compile_native_range_with_exits(c, program, start, end, NativeExits::default())
+}
+
+fn compile_native_range_with_exits(
+    c: &mut Compiler,
+    program: &Program,
+    start: usize,
+    end: usize,
+    exits: NativeExits,
 ) -> Result<()> {
     let mut index = start;
     while index < end && index < program.lines.len() {
@@ -3794,7 +3811,9 @@ fn compile_native_range(
                     step,
                 } => {
                     let next = find_native_end(program, index, NativeBlock::Next)?;
-                    compile_native_for(c, program, index, next, var, start, end, step)?;
+                    let done =
+                        compile_native_for(c, program, index, next, var, start, end, step, exits)?;
+                    let _ = done;
                     skip_to = Some(next + 1);
                     break;
                 }
@@ -3804,7 +3823,9 @@ fn compile_native_range(
                     let done = c.new_label();
                     c.place_label(check);
                     c.branch_if(cond, done, false)?;
-                    compile_native_range(c, program, index + 1, next)?;
+                    let mut inner = exits;
+                    inner.while_label = Some(done);
+                    compile_native_range_with_exits(c, program, index + 1, next, inner)?;
                     c.emit_branch(check);
                     c.place_label(done);
                     skip_to = Some(next + 1);
@@ -3813,13 +3834,17 @@ fn compile_native_range(
                 Stmt::Repeat => {
                     let next = find_native_end(program, index, NativeBlock::Until)?;
                     let check = c.new_label();
+                    let done = c.new_label();
                     c.place_label(check);
-                    compile_native_range(c, program, index + 1, next)?;
+                    let mut inner = exits;
+                    inner.repeat_label = Some(done);
+                    compile_native_range_with_exits(c, program, index + 1, next, inner)?;
                     if let Some(Stmt::Until(cond)) = program.lines[next].statements.first() {
                         c.branch_if(cond, check, false)?;
                     } else {
                         return Err(BasicError::new("ARM compiler: bad UNTIL"));
                     }
+                    c.place_label(done);
                     skip_to = Some(next + 1);
                     break;
                 }
@@ -3828,13 +3853,25 @@ fn compile_native_range(
                     let else_label = c.new_label();
                     let end_label = c.new_label();
                     c.branch_if(cond, else_label, false)?;
-                    compile_native_range(c, program, index + 1, else_index.unwrap_or(end_index))?;
+                    compile_native_range_with_exits(
+                        c,
+                        program,
+                        index + 1,
+                        else_index.unwrap_or(end_index),
+                        exits,
+                    )?;
                     if else_index.is_some() {
                         c.emit_branch(end_label);
                     }
                     c.place_label(else_label);
                     if let Some(else_index) = else_index {
-                        compile_native_range(c, program, else_index + 1, end_index)?;
+                        compile_native_range_with_exits(
+                            c,
+                            program,
+                            else_index + 1,
+                            end_index,
+                            exits,
+                        )?;
                     }
                     c.place_label(end_label);
                     skip_to = Some(end_index + 1);
@@ -3844,6 +3881,19 @@ fn compile_native_range(
                     let end = find_native_def_end(program, index);
                     skip_to = Some(end + 1);
                     break;
+                }
+                Stmt::Exit(kind) => {
+                    let upper = kind.to_ascii_uppercase();
+                    let label = match upper.as_str() {
+                        "FOR" => exits.for_label,
+                        "WHILE" => exits.while_label,
+                        "REPEAT" => exits.repeat_label,
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        BasicError::new(format!("ARM compiler: EXIT {upper} outside loop"))
+                    })?;
+                    c.emit_branch(label);
                 }
                 Stmt::ReturnValue(expr) => {
                     if c.is_string_expr(expr) {
@@ -3950,7 +4000,8 @@ fn compile_native_for(
     start: &Expr,
     end: &Expr,
     step: &Option<Expr>,
-) -> Result<()> {
+    exits: NativeExits,
+) -> Result<usize> {
     let slot = *c
         .slots
         .get(&var.to_ascii_uppercase())
@@ -3971,7 +4022,9 @@ fn compile_native_for(
         BinOp::Lt
     };
     c.emit_compare_branch(op, &Expr::Var(var.to_string()), end, done, true)?;
-    compile_native_range(c, program, line_index + 1, next_index)?;
+    let mut inner = exits;
+    inner.for_label = Some(done);
+    compile_native_range_with_exits(c, program, line_index + 1, next_index, inner)?;
     let increment = Expr::Binary(
         BinOp::Add,
         Box::new(Expr::Var(var.to_string())),
@@ -3981,7 +4034,7 @@ fn compile_native_for(
     c.emit_store(0, slot)?;
     c.emit_branch(check);
     c.place_label(done);
-    Ok(())
+    Ok(done)
 }
 
 #[derive(Clone, Copy)]
