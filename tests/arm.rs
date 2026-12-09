@@ -936,3 +936,39 @@ fn arm32_compiles_exit_string_fn_default() {
         "10 PRINT \"X\";FNbar$(2);\"Y\"\n20 END\n30 DEF FNbar$(X)\n40 EXIT FN\n50 =\"HELLO\"\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_numeric_case() {
+    let source = "10 X=2\n20 CASE X OF\n30 WHEN 1: PRINT 1\n40 WHEN 2,3: PRINT 2\n50 WHEN IS >= 10: PRINT 3\n60 OTHERWISE: PRINT 0\n70 ENDCASE\n80 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_numeric_case() {
+    let source = "10 X=2\n20 CASE X OF\n30 WHEN 1: PRINT 1\n40 WHEN 2,3: PRINT 2\n50 WHEN IS >= 10: PRINT 3\n60 OTHERWISE: PRINT 0\n70 ENDCASE\n80 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_string_case() {
+    let source = "10 S$=\"b\"\n20 CASE S$ OF\n30 WHEN \"a\": PRINT 1\n40 WHEN \"b\": PRINT 2\n50 OTHERWISE: PRINT 0\n60 ENDCASE\n70 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_string_case() {
+    let source = "10 S$=\"b\"\n20 CASE S$ OF\n30 WHEN \"a\": PRINT 1\n40 WHEN \"b\": PRINT 2\n50 OTHERWISE: PRINT 0\n60 ENDCASE\n70 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_compiles_case_range_and_block_body() {
+    let source = "10 X=5\n20 Y=0\n30 CASE X OF\n40 WHEN 1 TO 3: Y=1\n50 WHEN 4 TO 6\n60 Y=2\n70 OTHERWISE: Y=3\n80 ENDCASE\n90 PRINT Y\n100 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_case_range_and_block_body() {
+    let source = "10 X=5\n20 Y=0\n30 CASE X OF\n40 WHEN 1 TO 3: Y=1\n50 WHEN 4 TO 6\n60 Y=2\n70 OTHERWISE: Y=3\n80 ENDCASE\n90 PRINT Y\n100 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}

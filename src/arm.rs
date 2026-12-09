@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_program, Program};
 
@@ -1032,6 +1032,79 @@ impl Compiler {
                 self.emit_word(word, format!("mov r{}, r{}", dst, src));
             }
         }
+        Ok(())
+    }
+
+    fn emit_string_case_eq(
+        &mut self,
+        expr: &Expr,
+        selector_ptr_slot: usize,
+        selector_len_slot: usize,
+        match_label: usize,
+    ) -> Result<()> {
+        // Compare selector (stored) to expr string. Branch to match_label on equality.
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let expr_ptr_slot = base;
+        let expr_len_slot = base + 1;
+        let i_slot = base + 2;
+        self.temp_cursor += 3;
+        let is_alloc = self.is_allocated_string_expr(expr);
+        self.emit_string_value_to(expr, 1, 2)?;
+        self.emit_store(1, expr_ptr_slot)?;
+        self.emit_store(2, expr_len_slot)?;
+
+        let no_match = self.new_label();
+        let cleanup_match = self.new_label();
+        // lengths must match
+        self.emit_load(3, selector_len_slot)?;
+        self.emit_load(4, expr_len_slot)?;
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(1, no_match); // ne => no match
+
+        // byte compare loop
+        let loop_label = self.new_label();
+        self.emit_imm(5, 0)?;
+        self.emit_store(5, i_slot)?;
+        self.place_label(loop_label);
+        self.emit_load(5, i_slot)?;
+        self.emit_load(3, selector_len_slot)?;
+        self.emit_cmp_reg(5, 3);
+        self.emit_bcond_label(0, cleanup_match); // eq => all bytes matched
+
+        // load selector byte (addr = base+index)
+        self.emit_load(8, selector_ptr_slot)?;
+        self.emit_add_regs(8, 8, 5);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0106, "ldrb w6, [x8]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D8_6000, "ldrb r6, [r8]"),
+        }
+        // load expr byte
+        self.emit_load(9, expr_ptr_slot)?;
+        self.emit_add_regs(9, 9, 5);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_0127, "ldrb w7, [x9]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D9_7000, "ldrb r7, [r9]"),
+        }
+        self.emit_cmp_reg(6, 7);
+        self.emit_bcond_label(1, no_match); // ne
+                                            // i++
+        self.emit_load(5, i_slot)?;
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_store(5, i_slot)?;
+        self.emit_branch(loop_label);
+
+        self.place_label(cleanup_match);
+        if is_alloc {
+            self.emit_munmap_slots(expr_ptr_slot, expr_len_slot)?;
+        }
+        self.emit_branch(match_label);
+
+        self.place_label(no_match);
+        if is_alloc {
+            self.emit_munmap_slots(expr_ptr_slot, expr_len_slot)?;
+        }
+        self.temp_cursor = saved_cursor;
         Ok(())
     }
 
@@ -3681,6 +3754,11 @@ fn collect_native_slots(
                 collect_native_slots(nested, slots, arrays, next_slot, last_numeric, str_slots)?;
             }
         }
+        Stmt::When { body, .. } | Stmt::Otherwise { body } => {
+            for nested in body {
+                collect_native_slots(nested, slots, arrays, next_slot, last_numeric, str_slots)?;
+            }
+        }
         Stmt::For { var, .. } => {
             let next = *next_slot;
             slots.entry(var.to_ascii_uppercase()).or_insert(next);
@@ -3874,6 +3952,73 @@ fn compile_native_range_with_exits(
                         )?;
                     }
                     c.place_label(end_label);
+                    skip_to = Some(end_index + 1);
+                    break;
+                }
+                Stmt::Case(expr) => {
+                    let (clauses, end_index) = find_native_case(program, index)?;
+                    let end_label = c.new_label();
+                    let saved_cursor = c.temp_cursor;
+                    let selector_slot = c.temp_base + saved_cursor;
+                    let is_str = c.is_string_expr(expr);
+                    let str_len_slot = if is_str {
+                        c.temp_cursor += 2;
+                        Some(selector_slot + 1)
+                    } else {
+                        c.temp_cursor += 1;
+                        None
+                    };
+                    if is_str {
+                        c.emit_string_value_to(expr, 1, 2)?;
+                        c.emit_store(1, selector_slot)?;
+                        c.emit_store(2, str_len_slot.unwrap())?;
+                    } else {
+                        c.emit_expr(expr, 0)?;
+                        c.emit_store(0, selector_slot)?;
+                    }
+                    for (position, clause_index) in clauses.iter().enumerate() {
+                        let next_clause = clauses.get(position + 1).copied().unwrap_or(end_index);
+                        match program.lines[*clause_index].statements.first() {
+                            Some(Stmt::When { tests, .. }) => {
+                                let match_label = c.new_label();
+                                let next_label = c.new_label();
+                                for test in tests {
+                                    emit_native_case_test(
+                                        c,
+                                        test,
+                                        selector_slot,
+                                        str_len_slot,
+                                        match_label,
+                                        is_str,
+                                    )?;
+                                }
+                                c.emit_branch(next_label);
+                                c.place_label(match_label);
+                                compile_native_case_clause_body(
+                                    c,
+                                    program,
+                                    *clause_index,
+                                    next_clause,
+                                    exits,
+                                )?;
+                                c.emit_branch(end_label);
+                                c.place_label(next_label);
+                            }
+                            Some(Stmt::Otherwise { .. }) => {
+                                compile_native_case_clause_body(
+                                    c,
+                                    program,
+                                    *clause_index,
+                                    next_clause,
+                                    exits,
+                                )?;
+                                c.emit_branch(end_label);
+                            }
+                            _ => {}
+                        }
+                    }
+                    c.place_label(end_label);
+                    c.temp_cursor = saved_cursor;
                     skip_to = Some(end_index + 1);
                     break;
                 }
@@ -4101,6 +4246,154 @@ fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usi
         }
     }
     Err(BasicError::new("ARM compiler: unmatched IF"))
+}
+
+fn find_native_case(program: &Program, start: usize) -> Result<(Vec<usize>, usize)> {
+    let mut depth = 0i32;
+    let mut clauses = Vec::new();
+    for (index, line) in program.lines.iter().enumerate().skip(start) {
+        for stmt in &line.statements {
+            match stmt {
+                Stmt::Case(_) => depth += 1,
+                Stmt::When { .. } | Stmt::Otherwise { .. } if depth == 1 => clauses.push(index),
+                Stmt::EndCase => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((clauses, index));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(BasicError::new("ARM compiler: unmatched CASE"))
+}
+
+fn compile_native_case_clause_body(
+    c: &mut Compiler,
+    program: &Program,
+    clause_index: usize,
+    next_clause: usize,
+    exits: NativeExits,
+) -> Result<()> {
+    // Inline body on the WHEN/OTHERWISE line.
+    let inline: Vec<Stmt> = match program.lines[clause_index].statements.first() {
+        Some(Stmt::When { body, .. }) | Some(Stmt::Otherwise { body }) => body.clone(),
+        _ => Vec::new(),
+    };
+    for stmt in &inline {
+        match stmt {
+            Stmt::Exit(kind) => {
+                let upper = kind.to_ascii_uppercase();
+                let label = match upper.as_str() {
+                    "FOR" => exits.for_label,
+                    "WHILE" => exits.while_label,
+                    "REPEAT" => exits.repeat_label,
+                    "PROC" | "FN" => {
+                        // Default return (numeric 0 / empty string ptr+len) for early EXIT.
+                        c.emit_imm(0, 0)?;
+                        c.emit_adr(1, 0);
+                        c.emit_imm(2, 0)?;
+                        c.return_label
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    BasicError::new(format!("ARM compiler: EXIT {upper} outside context"))
+                })?;
+                c.emit_branch(label);
+            }
+            Stmt::ReturnValue(expr) => {
+                if c.is_string_expr(expr) {
+                    c.emit_string_value_to(expr, 1, 2)?;
+                } else {
+                    c.emit_expr(expr, 0)?;
+                }
+                if let Some(label) = c.return_label {
+                    c.emit_branch(label);
+                } else {
+                    return Err(BasicError::new("ARM compiler: return outside function"));
+                }
+            }
+            Stmt::Return => {
+                if let Some(label) = c.return_label {
+                    c.emit_branch(label);
+                } else {
+                    return Err(BasicError::new("ARM compiler: return outside function"));
+                }
+            }
+            _ => compile_native_stmt(c, stmt)?,
+        }
+    }
+    compile_native_range_with_exits(c, program, clause_index + 1, next_clause, exits)
+}
+
+fn emit_native_case_test(
+    c: &mut Compiler,
+    test: &CaseTest,
+    selector_slot: usize,
+    selector_len_slot: Option<usize>,
+    match_label: usize,
+    is_str: bool,
+) -> Result<()> {
+    match test {
+        CaseTest::Value(expr) => {
+            if is_str {
+                c.emit_string_case_eq(
+                    expr,
+                    selector_slot,
+                    selector_len_slot.unwrap(),
+                    match_label,
+                )?;
+            } else {
+                c.emit_expr(expr, 0)?;
+                c.emit_load(1, selector_slot)?;
+                c.emit_cmp_reg(0, 1);
+                c.emit_bcond_label(0, match_label); // eq
+            }
+        }
+        CaseTest::Range(start, end) => {
+            if is_str {
+                return Err(BasicError::new(
+                    "ARM compiler: string CASE range not supported",
+                ));
+            }
+            let ok1 = c.new_label();
+            c.emit_load(0, selector_slot)?;
+            c.emit_expr(start, 1)?;
+            c.emit_cmp_reg(0, 1); // selector < start?
+            c.emit_bcond_label(0xA, ok1); // ge => ok
+            let fail = c.new_label();
+            c.emit_branch(fail);
+            c.place_label(ok1);
+            c.emit_expr(end, 1)?;
+            c.emit_load(0, selector_slot)?;
+            c.emit_cmp_reg(0, 1); // selector <= end? (selector - end <= 0)
+            c.emit_bcond_label(0xD, match_label); // le
+            c.place_label(fail);
+        }
+        CaseTest::Compare(op, expr) => {
+            if is_str {
+                return Err(BasicError::new(
+                    "ARM compiler: string CASE compare not supported",
+                ));
+            }
+            c.emit_load(0, selector_slot)?;
+            c.emit_expr(expr, 1)?;
+            c.emit_cmp_reg(0, 1);
+            let cond = match op {
+                BinOp::Eq => 0u32,
+                BinOp::Ne => 1,
+                BinOp::Lt => 0xB,
+                BinOp::Le => 0xD,
+                BinOp::Gt => 0xC,
+                BinOp::Ge => 0xA,
+                _ => return Err(BasicError::new("ARM compiler: bad CASE compare")),
+            };
+            c.emit_bcond_label(cond, match_label);
+        }
+    }
+    Ok(())
 }
 
 fn compile_native_function(
