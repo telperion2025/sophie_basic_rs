@@ -48,6 +48,9 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         data: Vec::new(),
         data_fixups: Vec::new(),
         str_slots: HashMap::new(),
+        data_table_offset: None,
+        data_count: 0,
+        data_pos_offset: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -106,6 +109,9 @@ struct Compiler {
     data: Vec<u8>,
     data_fixups: Vec<(usize, usize, u32)>,
     str_slots: HashMap<String, usize>, // base slot: ptr at base, len at base+1
+    data_table_offset: Option<usize>,  // DATA table base offset in .data
+    data_count: usize,                 // number of DATA entries
+    data_pos_offset: usize,            // .data offset of shared DATA position cell
 }
 
 impl Compiler {
@@ -3227,6 +3233,140 @@ impl Compiler {
         self.emit_store_base(reg, addr)
     }
 
+    fn emit_data_entry_addr(&mut self, pos_reg: u32, addr_reg: u32, table_reg: u32) -> Result<()> {
+        // addr = table + pos * stride_bytes (stride is 4 slots: 32 or 16 bytes)
+        self.emit_move(addr_reg, pos_reg)?;
+        let shifts = if self.mode == ArmMode::Arm64 { 5 } else { 4 };
+        for _ in 0..shifts {
+            self.emit_add_regs(addr_reg, addr_reg, addr_reg);
+        }
+        self.emit_add_regs(addr_reg, addr_reg, table_reg);
+        Ok(())
+    }
+
+    fn emit_load_data_field(&mut self, dst: u32, entry_reg: u32, field: usize) -> Result<()> {
+        // field: 0=line, 1=numeric value, 2=string offset rel. table, 3=string len
+        let scratch = 11u32;
+        self.emit_move(scratch, entry_reg)?;
+        if field > 0 {
+            let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 } as u32;
+            self.emit_add_imm(scratch, scratch, field as u32 * slot_size)?;
+        }
+        self.emit_load_base(dst, scratch)
+    }
+
+    fn emit_read(&mut self, names: &[String]) -> Result<()> {
+        for name in names {
+            let key = name.to_ascii_uppercase();
+            let is_str = name.ends_with('$');
+            let store_default = |c: &mut Compiler| -> Result<()> {
+                if is_str {
+                    c.emit_adr(1, 0);
+                    c.emit_imm(2, 0)?;
+                    c.emit_store_string_var(name, 1, 2)
+                } else if let Some(offset) = c.private_slots.get(&key).copied() {
+                    c.emit_imm(0, 0)?;
+                    c.emit_store_private_num(0, offset)
+                } else {
+                    let slot = *c
+                        .slots
+                        .get(&key)
+                        .ok_or_else(|| BasicError::new("ARM compiler: READ variable"))?;
+                    c.emit_imm(0, 0)?;
+                    c.emit_store(0, slot)
+                }
+            };
+            let Some(table_offset) = self.data_table_offset else {
+                store_default(self)?;
+                continue;
+            };
+            if self.data_count == 0 {
+                store_default(self)?;
+                continue;
+            }
+            let default_label = self.new_label();
+            let done_label = self.new_label();
+            // if pos >= count (unsigned) -> default value
+            self.emit_load_private_num(3, self.data_pos_offset)?;
+            self.emit_imm(4, self.data_count as i64)?;
+            self.emit_cmp_reg(3, 4);
+            self.emit_bcond_label(8, default_label); // hi
+            self.emit_adr(10, table_offset);
+            self.emit_data_entry_addr(3, 5, 10)?;
+            if is_str {
+                self.emit_load_data_field(1, 5, 2)?;
+                self.emit_add_regs(1, 1, 10);
+                self.emit_load_data_field(2, 5, 3)?;
+                self.emit_store_string_var(name, 1, 2)?;
+            } else {
+                self.emit_load_data_field(0, 5, 1)?;
+                if let Some(offset) = self.private_slots.get(&key).copied() {
+                    self.emit_store_private_num(0, offset)?;
+                } else {
+                    let slot = *self
+                        .slots
+                        .get(&key)
+                        .ok_or_else(|| BasicError::new("ARM compiler: READ variable"))?;
+                    self.emit_store(0, slot)?;
+                }
+            }
+            self.emit_branch(done_label);
+            self.place_label(default_label);
+            store_default(self)?;
+            self.place_label(done_label);
+            // pos++
+            self.emit_load_private_num(3, self.data_pos_offset)?;
+            self.emit_add_imm(3, 3, 1)?;
+            self.emit_store_private_num(3, self.data_pos_offset)?;
+        }
+        Ok(())
+    }
+
+    fn emit_restore(&mut self, target: &Option<Expr>) -> Result<()> {
+        match target {
+            None => {
+                self.emit_imm(0, 0)?;
+                self.emit_store_private_num(0, self.data_pos_offset)
+            }
+            Some(expr) => {
+                self.emit_expr(expr, 0)?;
+                let Some(table_offset) = self.data_table_offset else {
+                    self.emit_imm(0, 0)?;
+                    return self.emit_store_private_num(0, self.data_pos_offset);
+                };
+                if self.data_count == 0 {
+                    self.emit_imm(0, 0)?;
+                    return self.emit_store_private_num(0, self.data_pos_offset);
+                }
+                self.emit_move(9, 0)?; // target line
+                self.emit_imm(3, 0)?; // i
+                let loop_label = self.new_label();
+                let found_label = self.new_label();
+                let end_label = self.new_label();
+                let done_label = self.new_label();
+                self.emit_adr(10, table_offset);
+                self.place_label(loop_label);
+                self.emit_imm(4, self.data_count as i64)?;
+                self.emit_cmp_reg(3, 4);
+                self.emit_bcond_label(0xA, end_label); // ge => exhausted
+                self.emit_data_entry_addr(3, 5, 10)?;
+                self.emit_load_data_field(0, 5, 0)?;
+                self.emit_cmp_reg(0, 9);
+                self.emit_bcond_label(0xA, found_label); // ge => first line >= target
+                self.emit_add_imm(3, 3, 1)?;
+                self.emit_branch(loop_label);
+                self.place_label(found_label);
+                self.emit_store_private_num(3, self.data_pos_offset)?;
+                self.emit_branch(done_label);
+                self.place_label(end_label);
+                self.emit_imm(0, self.data_count as i64)?;
+                self.emit_store_private_num(0, self.data_pos_offset)?;
+                self.place_label(done_label);
+                Ok(())
+            }
+        }
+    }
+
     fn emit_load(&mut self, reg: u32, slot: usize) -> Result<()> {
         let offset = (slot * 8) as u32;
         match self.mode {
@@ -3391,6 +3531,109 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
     compile_native_program_inner(program, mode, false)
 }
 
+fn native_data_parse_leading_int(text: &str, arm32: bool) -> i64 {
+    // Compile-time numeric representation of a string datum: optional leading
+    // spaces, sign, and digit prefix (mirrors native VAL); no digits yields 0.
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        negative = bytes[index] == b'-';
+        index += 1;
+    }
+    let mut value: i128 = 0;
+    let mut any_digit = false;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        any_digit = true;
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[index] - b'0') as i128);
+        if value > (i64::MAX as i128) + 1 {
+            value = i64::MAX as i128 + 1;
+        }
+        index += 1;
+    }
+    if !any_digit {
+        return 0;
+    }
+    let signed = if negative { -value } else { value };
+    if arm32 {
+        signed.clamp(i32::MIN as i128, i32::MAX as i128) as i64
+    } else {
+        signed.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+}
+
+fn native_write_data_slot(data: &mut [u8], at: usize, value: u64, slot_size: usize) {
+    let bytes = value.to_le_bytes();
+    data[at..at + slot_size].copy_from_slice(&bytes[..slot_size]);
+}
+
+fn build_native_data_table(c: &mut Compiler, program: &Program) -> Result<()> {
+    let slot_size = if c.mode == ArmMode::Arm64 { 8 } else { 4 };
+    let arm32 = c.mode == ArmMode::Arm32;
+    // Each entry carries both representations so READ needs no runtime conversion:
+    // fields are line, numeric value, string offset relative to table, string len.
+    let mut entries: Vec<(u32, i64, String)> = Vec::new();
+    for line in &program.lines {
+        for stmt in &line.statements {
+            if let Stmt::Data(values) = stmt {
+                for value in values {
+                    let (num, text) = match value {
+                        Expr::Number(n) => {
+                            if n.fract() != 0.0 {
+                                return Err(BasicError::new(
+                                    "ARM compiler: DATA numeric values must be integers",
+                                ));
+                            }
+                            let num = if arm32 { *n as i32 as i64 } else { *n as i64 };
+                            (num, num.to_string())
+                        }
+                        Expr::Str(s) => (native_data_parse_leading_int(s, arm32), s.clone()),
+                        _ => (0, String::new()),
+                    };
+                    entries.push((line.number, num, text));
+                }
+            }
+        }
+    }
+    // Shared position cell (always allocated so RESTORE has somewhere to write).
+    let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+    c.data.extend_from_slice(&vec![0; pad]);
+    c.data_pos_offset = c.data.len();
+    c.data.extend_from_slice(&vec![0; slot_size]);
+    c.data_count = entries.len();
+    if entries.is_empty() {
+        c.data_table_offset = None;
+        return Ok(());
+    }
+    let stride = slot_size * 4;
+    let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+    c.data.extend_from_slice(&vec![0; pad]);
+    let table_offset = c.data.len();
+    c.data_table_offset = Some(table_offset);
+    c.data.extend_from_slice(&vec![0; entries.len() * stride]);
+    for (index, (line_number, num, text)) in entries.iter().enumerate() {
+        let entry_at = table_offset + index * stride;
+        let str_offset = c.data.len();
+        c.data.extend_from_slice(text.as_bytes());
+        let rel_offset = (str_offset - table_offset) as u64;
+        native_write_data_slot(&mut c.data, entry_at, *line_number as u64, slot_size);
+        native_write_data_slot(&mut c.data, entry_at + slot_size, *num as u64, slot_size);
+        native_write_data_slot(&mut c.data, entry_at + slot_size * 2, rel_offset, slot_size);
+        native_write_data_slot(
+            &mut c.data,
+            entry_at + slot_size * 3,
+            text.len() as u64,
+            slot_size,
+        );
+    }
+    Ok(())
+}
+
 fn compile_native_program_inner(
     program: &Program,
     mode: ArmMode,
@@ -3443,6 +3686,9 @@ fn compile_native_program_inner(
         data: vec![0],
         data_fixups: Vec::new(),
         str_slots: c_str_slots,
+        data_table_offset: None,
+        data_count: 0,
+        data_pos_offset: 0,
     };
     let slot_count = c.next_slot as u32 + 16;
     let frame = match mode {
@@ -3459,6 +3705,8 @@ fn compile_native_program_inner(
             format!("sub sp, sp, #{}", frame),
         ),
     }
+
+    build_native_data_table(&mut c, program)?;
 
     // Record string FNs whose returned value is newly allocated.
     let mut allocated_return_candidates: Vec<(String, Vec<Expr>)> = Vec::new();
@@ -3759,7 +4007,9 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
 
-        Stmt::Dim(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
+        Stmt::Dim(_) | Stmt::Data(_) | Stmt::Nop | Stmt::End | Stmt::Stop => Ok(()),
+        Stmt::Read(names) => c.emit_read(names),
+        Stmt::Restore(target) => c.emit_restore(target),
         Stmt::If {
             cond,
             then_body,
@@ -3867,6 +4117,21 @@ fn collect_native_slots(
             *next_slot += 1;
         }
         Stmt::Local(names) => {
+            for name in names {
+                let key = name.to_ascii_uppercase();
+                if key.ends_with('$') {
+                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                        let base = *next_slot;
+                        e.insert(base);
+                        *next_slot += 2;
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    e.insert(*next_slot);
+                    *next_slot += 1;
+                }
+            }
+        }
+        Stmt::Read(names) => {
             for name in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {

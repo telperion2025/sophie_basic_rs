@@ -984,3 +984,15 @@ fn arm32_compiles_string_case_range_and_compare() {
     let source = "10 S$=\"m\"\n20 CASE S$ OF\n30 WHEN \"a\" TO \"k\": PRINT 1\n40 WHEN IS > \"k\": PRINT 2\n50 OTHERWISE: PRINT 0\n60 ENDCASE\n70 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_data_read_restore() {
+    let source = "10 DATA \"alpha\",42,-7\n20 READ A$,N,M\n30 RESTORE\n40 READ B$,N2\n50 RESTORE 10\n60 READ C$\n70 PRINT A$;N;M;B$;N2;C$\n80 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_data_read_restore() {
+    let source = "10 DATA \"alpha\",42,-7\n20 READ A$,N,M\n30 RESTORE\n40 READ B$,N2\n50 RESTORE 10\n60 READ C$\n70 PRINT A$;N;M;B$;N2;C$\n80 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
