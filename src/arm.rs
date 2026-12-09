@@ -255,7 +255,7 @@ impl Compiler {
             Expr::Binary(op, left, right) => {
                 let needs_temp = contains_call(left)
                     || contains_call(right)
-                    || matches!(op, BinOp::Mod | BinOp::IDiv);
+                    || matches!(op, BinOp::Mod | BinOp::IDiv | BinOp::Pow);
                 if needs_temp {
                     if reg != 0 {
                         return Err(BasicError::new(
@@ -272,7 +272,11 @@ impl Compiler {
                     self.emit_store(1, right_slot)?;
                     self.emit_load(0, left_slot)?;
                     self.emit_load(1, right_slot)?;
-                    self.emit_binop(*op, 0, 1)?;
+                    if *op == BinOp::Pow {
+                        self.emit_pow()?;
+                    } else {
+                        self.emit_binop(*op, 0, 1)?;
+                    }
                     self.temp_cursor = base;
                     return Ok(());
                 }
@@ -362,6 +366,14 @@ impl Compiler {
                         return Err(BasicError::new("ARM compiler: OPEN takes 1 arg"));
                     }
                     self.emit_open(&upper, &args[0], reg)?;
+                    return Ok(());
+                }
+                if upper == "INT" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: INT takes 1 arg"));
+                    }
+                    // Native values are integers, so truncation is identity.
+                    self.emit_expr(&args[0], reg)?;
                     return Ok(());
                 }
                 if upper == "VAL" {
@@ -643,6 +655,29 @@ impl Compiler {
                 });
             }
         }
+    }
+
+    fn emit_pow(&mut self) -> Result<()> {
+        // Input: r0 = base, r1 = exponent. Output: r0 = base^exponent for
+        // exponent >= 0 by repeated multiplication (0^0 = 1, matching
+        // hosted powf); negative exponents yield 0 (native integer model).
+        let loop_label = self.new_label();
+        let neg_label = self.new_label();
+        let done_label = self.new_label();
+        self.emit_imm(2, 1)?; // result
+        self.emit_cmp_imm(1, 0);
+        self.emit_bcond_label(0, done_label); // eq => exponent 0
+        self.emit_bcond_label(0xB, neg_label); // lt => negative exponent
+        self.place_label(loop_label);
+        self.emit_binop(BinOp::Mul, 2, 0)?;
+        self.emit_sub_imm(1, 1, 1)?;
+        self.emit_cmp_imm(1, 0);
+        self.emit_bcond_label(1, loop_label); // ne
+        self.emit_branch(done_label);
+        self.place_label(neg_label);
+        self.emit_imm(2, 0)?;
+        self.place_label(done_label);
+        self.emit_move(0, 2)
     }
 
     fn emit_binop(&mut self, op: BinOp, dst: u32, rhs: u32) -> Result<()> {
