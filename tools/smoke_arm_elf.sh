@@ -483,6 +483,34 @@ run_baremetal_rust() {
   echo "ok arm64 baremetal-rust"
 }
 
+run_framebuffer_rust() {
+  if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    if [ "${REQUIRE_QEMU:-0}" = "1" ]; then
+      echo "FAIL arm64 framebuffer-rust: no qemu-system-aarch64" >&2
+      exit 1
+    fi
+    echo "skip arm64 framebuffer-rust: no qemu-system-aarch64"
+    return 0
+  fi
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "skip arm64 framebuffer-rust: no rustup"
+    return 0
+  fi
+  rustup target add aarch64-unknown-none >/dev/null 2>&1 || true
+  RUSTFLAGS="-C link-arg=-Texamples/baremetal-aarch64.ld" \
+    cargo build --quiet --example framebuffer --no-default-features --target aarch64-unknown-none
+  out="$(timeout 6s qemu-system-aarch64 -M virt -cpu cortex-a57 -device virtio-gpu-device -kernel target/aarch64-unknown-none/debug/examples/framebuffer -display none -serial stdio -monitor none 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="${out%__SOPHIE_CAPTURE_END__}"
+  expected=$'FB-OK\n'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL arm64 framebuffer-rust"
+    printf 'expected: [%s]\n' "$expected"
+    printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
+  echo "ok arm64 framebuffer-rust"
+}
+
 run_baremetal_thumb() {
   if ! command -v qemu-system-arm >/dev/null 2>&1; then
     if [ "${REQUIRE_QEMU:-0}" = "1" ]; then
@@ -517,3 +545,4 @@ run_baremetal arm64 --elf-arm64-bare qemu-system-aarch64 cortex-a57
 run_baremetal arm32 --elf-arm32-bare qemu-system-arm cortex-a15
 run_baremetal_rust
 run_baremetal_thumb
+run_framebuffer_rust

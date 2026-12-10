@@ -130,7 +130,10 @@ core (including the interpreter runtime) cross-compiles for
 (`tools/check_baremetal.sh`, CI-gated), and the `baremetal` example links it
 into runnable QEMU images executing an interpreted program (AArch64 `virt`
 and Cortex-M `mps2-an385`; panic handler, bump allocator, UART output,
-FP/SIMD enabled at entry);
+FP/SIMD enabled at entry); the `framebuffer` example drives the virtio-GPU
+device on AArch64 `virt` (MMIO discovery, control queue, 2D resource
+create/attach/scanout/transfer/flush) and draws text to a 640x400 scanout,
+reporting `FB-OK` over the UART;
 `src/platform.rs` defines the console/file traits forming the platform
 boundary, and `src/cpu.rs` defines the CPU emulation trait with a MOS 6502
 core for non-ARM targets; the hosted runtime implements file I/O behind `FileIO`
@@ -144,7 +147,9 @@ input queue plus accumulated output buffer).
 3. Shared Python/Rust conformance expansion.
 5. Serial/framebuffer backend on the `no_std` core (baremetal ARM ELF
    variant with PL011 UART output/input and a static string-allocation
-   arena already available via `--elf-arm32-bare`/`--elf-arm64-bare`).
+   arena already available via `--elf-arm32-bare`/`--elf-arm64-bare`; a
+   virtio-GPU framebuffer example runs on AArch64 `virt`, with the device
+   backend still to be folded into the platform layer).
 6. Baremetal bring-up.
 
 The Python SOPHIE BASIC repository remains the reference implementation and
