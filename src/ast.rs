@@ -9,6 +9,11 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// Memory peek: width 1 (`?`) or 4 (`!`), little-endian.
+    Peek {
+        width: u8,
+        addr: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +142,17 @@ pub enum Stmt {
         message: Expr,
     },
     Case(Expr),
+    Cpu(Option<String>),
+    Call(Expr),
+    Asm {
+        addr: Option<Expr>,
+        lines: Vec<String>,
+    },
+    Poke {
+        width: u8,
+        addr: Expr,
+        value: Expr,
+    },
     When {
         tests: Vec<CaseTest>,
         body: Vec<Stmt>,

@@ -21,6 +21,7 @@ use alloc::{
 type HashMap<K, V> = BTreeMap<K, V>;
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::cpu::{assemble_6502, Cpu, Mos6502};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::platform::{ConsoleIO, FileError, FileIO};
@@ -398,6 +399,11 @@ impl ConsoleIO for QueueConsole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsmCpu {
+    M6502,
+}
+
 pub struct Runtime<'a> {
     program: &'a Program,
     vars: HashMap<String, Value>,
@@ -419,6 +425,9 @@ pub struct Runtime<'a> {
     erl: u32,
     report: String,
     files: Box<dyn FileIO>,
+    mem: Vec<u8>,
+    asm_cpu: Option<AsmCpu>,
+    p_percent: i64,
 }
 
 impl<'a> Runtime<'a> {
@@ -448,6 +457,9 @@ impl<'a> Runtime<'a> {
             erl: 0,
             report: String::new(),
             files: default_files(),
+            mem: vec![0; 65536],
+            asm_cpu: None,
+            p_percent: 0x8000,
         };
         runtime.collect_defs_and_data();
         runtime
@@ -859,6 +871,65 @@ impl<'a> Runtime<'a> {
                         )
                     };
                     self.set_var(name, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Cpu(name) => {
+                match name.as_deref() {
+                    None => {
+                        let current = match self.asm_cpu {
+                            Some(AsmCpu::M6502) => "6502",
+                            None => "none",
+                        };
+                        self.console.write(format!("CPU {current}\n").as_bytes());
+                    }
+                    Some(n) if n == "?" || n == "LIST" => {
+                        self.console.write(b"CPUs: 6502\n");
+                    }
+                    Some(n) => match n {
+                        "6502" | "6502A" => {
+                            self.asm_cpu = Some(AsmCpu::M6502);
+                        }
+                        _ => return Err(BasicError::new("Bad CPU")),
+                    },
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Call(expr) => {
+                let value = self.eval(expr)?;
+                match value {
+                    Value::Str(_) => Err(BasicError::new("CALL string not supported")),
+                    Value::Num(n) => {
+                        self.run_native_code(n as i64)?;
+                        Ok(Flow::Next)
+                    }
+                }
+            }
+            Stmt::Asm { addr, lines } => {
+                if self.asm_cpu.is_none() {
+                    return Err(BasicError::new("No CPU selected"));
+                }
+                let target = match addr {
+                    Some(expr) => self.eval(expr)?.as_int()?,
+                    None => self.p_percent,
+                };
+                let bytes = assemble_6502(lines, target as u16).map_err(BasicError::new)?;
+                for (offset, byte) in bytes.iter().enumerate() {
+                    let index = (target as usize + offset) & 0xFFFF;
+                    self.mem[index] = *byte;
+                }
+                self.p_percent = target + bytes.len() as i64;
+                Ok(Flow::Next)
+            }
+            Stmt::Poke { width, addr, value } => {
+                let base = self.eval(addr)?.as_int()? as u16;
+                let stored = self.eval(value)?.as_int()? as u64;
+                self.mem[base as usize] = (stored & 0xFF) as u8;
+                if *width == 4 {
+                    for i in 1..4u16 {
+                        self.mem[base.wrapping_add(i) as usize] =
+                            ((stored >> (8 * i)) & 0xFF) as u8;
+                    }
                 }
                 Ok(Flow::Next)
             }
@@ -1407,6 +1478,18 @@ impl<'a> Runtime<'a> {
             Expr::Number(n) => Ok(Value::Num(*n)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Var(name) => self.get_var(name),
+            Expr::Peek { width, addr } => {
+                let base = self.eval(addr)?.as_int()? as u16;
+                if *width == 1 {
+                    Ok(Value::Num(self.mem[base as usize] as f64))
+                } else {
+                    let mut value = 0u64;
+                    for i in 0..4u16 {
+                        value |= (self.mem[base.wrapping_add(i) as usize] as u64) << (8 * i);
+                    }
+                    Ok(Value::Num(value as f64))
+                }
+            }
             Expr::Call(name, args) => {
                 if self.arrays.contains_key(&name.to_ascii_uppercase()) {
                     let indices = self.eval_indices(args)?;
@@ -1506,6 +1589,18 @@ impl<'a> Runtime<'a> {
         }
     }
 
+    fn run_native_code(&mut self, addr: i64) -> Result<u8> {
+        if self.asm_cpu.is_none() {
+            return Err(BasicError::new("No CPU selected"));
+        }
+        let memory = core::mem::replace(&mut self.mem, vec![0; 65536]);
+        let mut cpu = Mos6502::with_memory(memory, addr as u16);
+        cpu.run(1_000_000);
+        let result = cpu.a;
+        self.mem = cpu.into_memory();
+        Ok(result)
+    }
+
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
         let upper = name.to_ascii_uppercase();
         if upper == "OPENOUT" || upper == "OPENIN" || upper == "OPENUP" {
@@ -1520,6 +1615,10 @@ impl<'a> Runtime<'a> {
             }
             .ok_or_else(|| BasicError::new("Cannot open file"))?;
             return Ok(Value::Num(handle as f64));
+        }
+        if upper == "USR" && args.len() == 1 {
+            let addr = self.eval(&args[0])?.as_int()?;
+            return Ok(Value::Num(self.run_native_code(addr)? as f64));
         }
         if upper == "EVAL" && args.len() == 1 {
             let text = self.eval(&args[0])?.as_str();
@@ -1767,6 +1866,9 @@ impl<'a> Runtime<'a> {
         if name.eq_ignore_ascii_case("REPORT$") {
             return Ok(Value::Str(self.report.clone()));
         }
+        if name.eq_ignore_ascii_case("P%") {
+            return Ok(Value::Num(self.p_percent as f64));
+        }
         self.vars
             .get(&name.to_ascii_uppercase())
             .cloned()
@@ -1775,6 +1877,10 @@ impl<'a> Runtime<'a> {
 
     fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
         let value = coerce_for_name(name, value)?;
+        if name.eq_ignore_ascii_case("P%") {
+            self.p_percent = value.as_int()?;
+            return Ok(());
+        }
         self.vars.insert(name.to_ascii_uppercase(), value);
         Ok(())
     }

@@ -56,14 +56,13 @@ Implemented:
 Not yet implemented:
 
 - `ON ERROR LOCAL` scoping details
-- `CALL`
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
-- full native ARM ABI: string params/ops, more output-parameter forms, and `CALL`
+- full native ARM ABI: string params/ops, more output-parameter forms, and native `CALL`
 - float formatting
-- CPU cabinet / emulation backends
-- inline assembler
+- CPU cabinet / emulation backends beyond the 6502 core (`Z80`/`8086`/`ARM` emulation, native-code `CALL`)
+- inline assembler beyond the 6502 subset (`ASM`/`CPU`/`USR`/`?&`/`!&` hosted support exists for 6502 only)
 - SOPHIE libraries
 - REPL
 - `no_std` / baremetal platform layer

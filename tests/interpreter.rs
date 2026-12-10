@@ -217,6 +217,94 @@ fn console_io_queue_round_trip() {
 }
 
 #[test]
+fn asm_and_call_6502() {
+    let source = r#"
+10 CPU 6502
+20 C=P%
+30 ASM
+40 LDA #65
+50 STA $1000
+60 RTS
+70 ENDASM
+80 CALL C
+90 PRINT ?&1000
+100 END
+"#;
+    assert_eq!(run(source), "        65\n");
+}
+
+#[test]
+fn asm_labels_branch_loop_6502() {
+    let source = r#"
+10 CPU 6502
+20 C=P%
+30 ASM
+40 LDA #0
+50 STA $1000
+60 loop: INC $1000
+70 LDA $1000
+80 CMP #3
+90 BNE loop
+100 RTS
+110 ENDASM
+120 CALL C
+130 PRINT ?&1000
+140 END
+"#;
+    assert_eq!(run(source), "         3\n");
+}
+
+#[test]
+fn usr_returns_accumulator_6502() {
+    let source = r#"
+10 CPU 6502
+20 C=P%
+30 ASM
+40 LDA #7
+50 RTS
+60 ENDASM
+70 PRINT USR(C)
+80 END
+"#;
+    assert_eq!(run(source), "         7\n");
+}
+
+#[test]
+fn cpu_statement_and_errors() {
+    assert_eq!(run("10 CPU\n"), "CPU none\n");
+    assert_eq!(run("10 CPU 6502\n20 CPU\n"), "CPU 6502\n");
+    let bad = run_source("10 CPU 123\n", Vec::new()).unwrap_err();
+    assert!(bad.message.contains("Bad CPU"), "{bad:?}");
+    let no_cpu = run_source("10 ASM\n20 RTS\n30 ENDASM\n", Vec::new()).unwrap_err();
+    assert!(no_cpu.message.contains("No CPU selected"), "{no_cpu:?}");
+}
+
+#[test]
+fn asm_error_is_reported() {
+    let source = r#"
+10 CPU 6502
+20 ASM
+30 FOO
+40 ENDASM
+50 END
+"#;
+    let error = run_source(source, Vec::new()).unwrap_err();
+    assert!(error.message.contains("bad operands for FOO"), "{error:?}");
+}
+
+#[test]
+fn poke_and_peek_indirection() {
+    let source = r#"
+10 ?&4096=66
+20 PRINT ?&4096
+30 !&4100=305419896
+40 PRINT !&4100
+50 END
+"#;
+    assert_eq!(run(source), "        66\n 305419896\n");
+}
+
+#[test]
 fn reports_errors_with_line() {
     let error = run_source("10 PRINT 1/0\n", Vec::new()).unwrap_err();
     assert_eq!(error.line, Some(10));

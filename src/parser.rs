@@ -40,6 +40,7 @@ impl Program {
 pub fn parse_program(source: &str) -> Result<Program> {
     let mut map: BTreeMap<u32, Vec<Stmt>> = BTreeMap::new();
     let mut auto_line = 10u32;
+    let mut asm_state: Option<(u32, Option<Expr>, Vec<String>)> = None;
 
     for raw in source.lines() {
         let text = raw.trim();
@@ -58,6 +59,32 @@ pub fn parse_program(source: &str) -> Result<Program> {
                 n
             }
         };
+        // ASM blocks collect raw source lines until ENDASM (the BASIC lexer
+        // cannot tokenize assembler syntax such as $hex operands).
+        let trimmed = body.trim();
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if asm_state.is_some() {
+            if first_word.eq_ignore_ascii_case("ENDASM") {
+                let (start, addr, lines) = asm_state.take().unwrap();
+                map.insert(start, vec![Stmt::Asm { addr, lines }]);
+            } else if !trimmed.is_empty() {
+                if let Some((_, _, lines)) = &mut asm_state {
+                    lines.push(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        if first_word.eq_ignore_ascii_case("ASM") {
+            let rest = trimmed[first_word.len()..].trim();
+            let addr = if rest.is_empty() {
+                None
+            } else {
+                let tokens = lex_line(rest).map_err(|e| at_line(e, number))?;
+                Some(parse_all_expr(&tokens).map_err(|e| at_line(e, number))?)
+            };
+            asm_state = Some((number, addr, Vec::new()));
+            continue;
+        }
         let tokens = lex_line(body)?;
         if tokens.is_empty() {
             map.insert(number, vec![Stmt::Nop]);
@@ -81,6 +108,9 @@ pub fn parse_program(source: &str) -> Result<Program> {
         map.insert(number, stmts);
     }
 
+    if let Some((start, _, _)) = asm_state {
+        return Err(at_line(BasicError::new("Mistake"), start));
+    }
     let lines = map
         .into_iter()
         .map(|(number, statements)| Line { number, statements })
@@ -176,6 +206,8 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "DIM" => parse_dim(&tokens[1..]),
         "INPUT" => parse_input(&tokens[1..]),
         "CLOSE" => parse_close(&tokens[1..]),
+        "CPU" => parse_cpu(tokens),
+        "CALL" => Ok(Stmt::Call(parse_all_expr(&tokens[1..])?)),
         "DEF" => parse_def(&tokens[1..]),
         "ENDPROC" | "ENDFUNCTION" => Ok(Stmt::EndDef),
         "DATA" => parse_data(&tokens[1..]),
@@ -655,6 +687,24 @@ fn parse_close(tokens: &[Token]) -> Result<Stmt> {
     Ok(Stmt::CloseHash(channel))
 }
 
+fn parse_cpu(tokens: &[Token]) -> Result<Stmt> {
+    let rest = &tokens[1..];
+    if rest.is_empty() {
+        return Ok(Stmt::Cpu(None));
+    }
+    let mut name = String::new();
+    for token in rest {
+        match token {
+            Token::Ident(s) => name.push_str(s),
+            Token::Number(n) => name.push_str(&crate::value::format_number(*n)),
+            Token::Sym(c) => name.push(*c),
+            Token::Op(s) => name.push_str(s),
+            Token::Str(s) => name.push_str(s),
+        }
+    }
+    Ok(Stmt::Cpu(Some(name.to_ascii_uppercase())))
+}
+
 fn parse_if(tokens: &[Token]) -> Result<Stmt> {
     let mut parser = Parser::new(&tokens[1..]);
     let cond = parser.parse_expr()?;
@@ -783,6 +833,22 @@ fn parse_input(tokens: &[Token]) -> Result<Stmt> {
 }
 
 fn parse_assignment(tokens: &[Token]) -> Result<Stmt> {
+    if tokens
+        .first()
+        .is_some_and(|t| t.is_sym('?') || t.is_sym('!'))
+    {
+        let mut parser = Parser::new(tokens);
+        let width = if parser.accept_sym('?') {
+            1
+        } else {
+            parser.accept_sym('!');
+            4
+        };
+        let addr = parser.parse_atom()?;
+        parser.expect_sym('=')?;
+        let value = parser.parse_expr()?;
+        return Ok(Stmt::Poke { width, addr, value });
+    }
     let mut parser = Parser::new(tokens);
     let name = parser
         .next_ident()
@@ -1003,6 +1069,15 @@ impl<'a> Parser<'a> {
         let Some(token) = self.tokens.get(self.pos) else {
             return Err(BasicError::new("Mistake"));
         };
+        if token.is_sym('?') || token.is_sym('!') {
+            let width = if token.is_sym('?') { 1 } else { 4 };
+            self.pos += 1;
+            let addr = self.parse_atom()?;
+            return Ok(Expr::Peek {
+                width,
+                addr: Box::new(addr),
+            });
+        }
         let expr = match token {
             Token::Number(n) => {
                 self.pos += 1;
