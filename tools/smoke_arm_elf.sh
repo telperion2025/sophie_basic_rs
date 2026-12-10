@@ -427,6 +427,31 @@ BAS
     printf 'got: [%s]\n' "$out"
     exit 1
   fi
+  cat > "$TMP/arena.bas" <<'BAS'
+10 A$="HELLO"
+20 PRINT A$+"!"
+30 PRINT STRING$(3,"X")
+40 PRINT LEFT$(A$+"?",2)
+50 B$=A$+" WORLD"
+60 PRINT B$
+70 PRINT MID$(B$,7,3)
+80 C$=STRING$(4,"Z")+"!"
+90 PRINT C$
+100 FOR I=1 TO 3
+110 PRINT A$+A$
+120 NEXT
+130 END
+BAS
+  "$BIN" "$flag" "$TMP/arena.bas" "$TMP/arena.$arch"
+  out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/arena.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="${out%__SOPHIE_CAPTURE_END__}"
+  expected=$'HELLO!\nXXX\nHE\nHELLO WORLD\nWOR\nZZZZ!\nHELLOHELLO\nHELLOHELLO\nHELLOHELLO\n'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL $arch baremetal-arena"
+    printf 'expected: [%s]\n' "$expected"
+    printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
   echo "ok $arch baremetal"
 }
 

@@ -1177,9 +1177,15 @@ fn arm32_baremetal_elf_has_virt_entry() {
 }
 
 #[test]
-fn arm64_baremetal_rejects_concat() {
-    let source = "10 PRINT \"A\"+\"B\"\n20 END\n";
-    assert!(sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).is_err());
+fn arm64_baremetal_compiles_concat_and_repeat() {
+    let source = "10 A$=\"HELLO\"\n20 PRINT A$+\"!\";STRING$(3,\"X\");LEFT$(A$+\"?\",2)\n30 END\n";
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_baremetal_compiles_concat_and_repeat() {
+    let source = "10 A$=\"HELLO\"\n20 PRINT A$+\"!\";STRING$(3,\"X\");LEFT$(A$+\"?\",2)\n30 END\n";
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm32).unwrap();
 }
 
 #[test]

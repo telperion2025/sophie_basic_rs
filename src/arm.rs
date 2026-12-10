@@ -65,6 +65,8 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         current_line: 0,
         rng_state_offset: None,
         baremetal: false,
+        string_arena_offset: None,
+        string_arena_cur_offset: 0,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -142,6 +144,8 @@ struct Compiler {
     current_line: u32,                 // line being compiled (for ERL)
     rng_state_offset: Option<usize>,   // .data offset of the 64-bit RND state
     baremetal: bool,                   // emit UART/semihosting instead of Linux syscalls
+    string_arena_offset: Option<usize>, // .data baremetal string arena base
+    string_arena_cur_offset: usize,    // .data offset of arena bump cursor cell
 }
 
 impl Compiler {
@@ -1536,6 +1540,10 @@ impl Compiler {
     }
 
     fn emit_munmap_regs(&mut self, ptr_reg: u32, len_reg: u32, result_reg: u32) -> Result<()> {
+        if self.baremetal {
+            return Ok(());
+        }
+
         let skip = self.new_label();
         let done = self.new_label();
         // Preserve result_reg (usually already contains output length) across munmap.
@@ -1562,6 +1570,10 @@ impl Compiler {
     }
 
     fn emit_munmap_slots(&mut self, ptr_slot: usize, len_slot: usize) -> Result<()> {
+        if self.baremetal {
+            return Ok(());
+        }
+
         let skip = self.new_label();
         let done = self.new_label();
         self.emit_load(0, ptr_slot)?;
@@ -1585,6 +1597,10 @@ impl Compiler {
     }
 
     fn emit_munmap_output(&mut self) -> Result<()> {
+        if self.baremetal {
+            return Ok(());
+        }
+
         // regs10/11 hold original output ptr/len saved by emit_write.
         let skip = self.new_label();
         let done = self.new_label();
@@ -2318,11 +2334,6 @@ impl Compiler {
     }
 
     fn emit_concat(&mut self, left: &Expr, right: &Expr) -> Result<()> {
-        if self.baremetal {
-            return Err(BasicError::new(
-                "ARM compiler: string concatenation not available baremetal",
-            ));
-        }
         let saved_cursor = self.temp_cursor;
         let base = self.temp_base + self.temp_cursor;
         let left_ptr_slot = base;
@@ -2349,26 +2360,30 @@ impl Compiler {
         let empty_done = self.new_label();
         self.emit_cmp_imm(6, 0);
         self.emit_bcond_label(0, empty_done); // eq: empty output
-                                              // allocate output_len bytes with Linux anonymous mmap.
-        self.emit_imm(0, 0)?; // address hint
-        match self.mode {
-            ArmMode::Arm64 => {
-                self.emit_load(1, total_len_slot)?; // length
-                self.emit_imm(2, 3)?; // PROT_READ | PROT_WRITE
-                self.emit_imm(3, 0x22)?; // MAP_PRIVATE | MAP_ANONYMOUS
-                self.emit_imm(4, -1)?;
-                self.emit_imm(5, 0)?; // offset
-                self.emit_imm(8, 222)?; // __NR_mmap
-                self.emit_word(0xD400_0001, "svc #0");
-            }
-            ArmMode::Arm32 => {
-                self.emit_load(1, total_len_slot)?; // length
-                self.emit_imm(2, 3)?; // PROT_READ | PROT_WRITE
-                self.emit_imm(3, 0x22)?; // MAP_PRIVATE | MAP_ANONYMOUS
-                self.emit_imm(4, -1)?;
-                self.emit_imm(5, 0)?; // page offset
-                self.emit_imm(7, 192)?; // __NR_mmap2
-                self.emit_word(0xEF00_0000, "svc #0");
+                                              // Allocate output_len bytes: static arena on baremetal, else mmap.
+        if self.baremetal {
+            self.emit_bump_alloc(6)?;
+        } else {
+            self.emit_imm(0, 0)?; // address hint
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_load(1, total_len_slot)?; // length
+                    self.emit_imm(2, 3)?; // PROT_READ | PROT_WRITE
+                    self.emit_imm(3, 0x22)?; // MAP_PRIVATE | MAP_ANONYMOUS
+                    self.emit_imm(4, -1)?;
+                    self.emit_imm(5, 0)?; // offset
+                    self.emit_imm(8, 222)?; // __NR_mmap
+                    self.emit_word(0xD400_0001, "svc #0");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_load(1, total_len_slot)?; // length
+                    self.emit_imm(2, 3)?; // PROT_READ | PROT_WRITE
+                    self.emit_imm(3, 0x22)?; // MAP_PRIVATE | MAP_ANONYMOUS
+                    self.emit_imm(4, -1)?;
+                    self.emit_imm(5, 0)?; // page offset
+                    self.emit_imm(7, 192)?; // __NR_mmap2
+                    self.emit_word(0xEF00_0000, "svc #0");
+                }
             }
         }
         self.emit_move(1, 0)?; // output ptr
@@ -2563,24 +2578,28 @@ impl Compiler {
             self.emit_cmp_imm(11, 0);
             self.emit_bcond_label(0, empty_done); // eq
                                                   // allocate independent output
-            self.emit_imm(0, 0)?;
-            self.emit_move(1, 11)?;
-            match self.mode {
-                ArmMode::Arm64 => {
-                    self.emit_imm(2, 3)?;
-                    self.emit_imm(3, 0x22)?;
-                    self.emit_imm(4, -1)?;
-                    self.emit_imm(5, 0)?;
-                    self.emit_imm(8, 222)?;
-                    self.emit_word(0xD400_0001, "svc #0");
-                }
-                ArmMode::Arm32 => {
-                    self.emit_imm(2, 3)?;
-                    self.emit_imm(3, 0x22)?;
-                    self.emit_imm(4, -1)?;
-                    self.emit_imm(5, 0)?;
-                    self.emit_imm(7, 192)?;
-                    self.emit_word(0xEF00_0000, "svc #0");
+            if self.baremetal {
+                self.emit_bump_alloc(11)?;
+            } else {
+                self.emit_imm(0, 0)?;
+                self.emit_move(1, 11)?;
+                match self.mode {
+                    ArmMode::Arm64 => {
+                        self.emit_imm(2, 3)?;
+                        self.emit_imm(3, 0x22)?;
+                        self.emit_imm(4, -1)?;
+                        self.emit_imm(5, 0)?;
+                        self.emit_imm(8, 222)?;
+                        self.emit_word(0xD400_0001, "svc #0");
+                    }
+                    ArmMode::Arm32 => {
+                        self.emit_imm(2, 3)?;
+                        self.emit_imm(3, 0x22)?;
+                        self.emit_imm(4, -1)?;
+                        self.emit_imm(5, 0)?;
+                        self.emit_imm(7, 192)?;
+                        self.emit_word(0xEF00_0000, "svc #0");
+                    }
                 }
             }
             self.emit_move(1, 0)?; // new output ptr
@@ -2632,11 +2651,6 @@ impl Compiler {
     }
 
     fn emit_string_repeat(&mut self, args: &[Expr]) -> Result<()> {
-        if self.baremetal {
-            return Err(BasicError::new(
-                "ARM compiler: STRING$ not available baremetal",
-            ));
-        }
         let saved_cursor = self.temp_cursor;
         let base = self.temp_base + self.temp_cursor;
         let n_slot = base;
@@ -2697,25 +2711,30 @@ impl Compiler {
         }
 
         let valid_done = self.new_label();
-        self.emit_imm(0, 0)?; // mmap address hint
-        match self.mode {
-            ArmMode::Arm64 => {
-                self.emit_load(1, n_slot)?; // output length
-                self.emit_imm(2, 3)?;
-                self.emit_imm(3, 0x22)?;
-                self.emit_imm(4, -1)?;
-                self.emit_imm(5, 0)?;
-                self.emit_imm(8, 222)?;
-                self.emit_word(0xD400_0001, "svc #0");
-            }
-            ArmMode::Arm32 => {
-                self.emit_load(1, n_slot)?;
-                self.emit_imm(2, 3)?;
-                self.emit_imm(3, 0x22)?;
-                self.emit_imm(4, -1)?;
-                self.emit_imm(5, 0)?;
-                self.emit_imm(7, 192)?;
-                self.emit_word(0xEF00_0000, "svc #0");
+        if self.baremetal {
+            self.emit_load(3, n_slot)?;
+            self.emit_bump_alloc(3)?;
+        } else {
+            self.emit_imm(0, 0)?; // mmap address hint
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_load(1, n_slot)?; // output length
+                    self.emit_imm(2, 3)?;
+                    self.emit_imm(3, 0x22)?;
+                    self.emit_imm(4, -1)?;
+                    self.emit_imm(5, 0)?;
+                    self.emit_imm(8, 222)?;
+                    self.emit_word(0xD400_0001, "svc #0");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_load(1, n_slot)?;
+                    self.emit_imm(2, 3)?;
+                    self.emit_imm(3, 0x22)?;
+                    self.emit_imm(4, -1)?;
+                    self.emit_imm(5, 0)?;
+                    self.emit_imm(7, 192)?;
+                    self.emit_word(0xEF00_0000, "svc #0");
+                }
             }
         }
         self.emit_move(1, 0)?; // output ptr
@@ -4425,6 +4444,37 @@ impl Compiler {
         Ok(())
     }
 
+    fn ensure_string_arena(&mut self) -> (usize, usize) {
+        // Baremetal string allocation arena: 64 KiB of .data plus a bump
+        // cursor cell. Returns (cursor cell offset, arena base offset).
+        if let Some(base) = self.string_arena_offset {
+            return (self.string_arena_cur_offset, base);
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let base = self.data.len();
+        self.data.extend_from_slice(&vec![0; 64 * 1024]);
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let cursor = self.data.len();
+        self.data.extend_from_slice(&vec![0; slot_size]);
+        self.string_arena_offset = Some(base);
+        self.string_arena_cur_offset = cursor;
+        (cursor, base)
+    }
+
+    fn emit_bump_alloc(&mut self, len_reg: u32) -> Result<()> {
+        // Result pointer in r0; cursor advances by len_reg bytes (string
+        // copies are byte-wise, so no alignment rounding is needed).
+        let (cursor, _) = self.ensure_string_arena();
+        self.emit_adr(12, cursor);
+        self.emit_load_base(0, 12)?;
+        self.emit_move(2, 0)?;
+        self.emit_add_regs(2, 2, len_reg);
+        self.emit_store_base(2, 12)
+    }
+
     fn emit_load_private_num(&mut self, reg: u32, data_offset: usize) -> Result<()> {
         let addr = 12u32;
         self.emit_adr(addr, data_offset);
@@ -5025,6 +5075,8 @@ fn compile_native_program_inner(
         current_line: 0,
         rng_state_offset: None,
         baremetal,
+        string_arena_offset: None,
+        string_arena_cur_offset: 0,
     };
     let done_label = c.new_label();
     c.done_label = Some(done_label);
@@ -5055,6 +5107,10 @@ fn compile_native_program_inner(
                 c.emit_imm(13, 0x4800_0000)?;
             }
         }
+        // Initialise the string arena bump cursor to the arena base.
+        let (arena_cursor, arena_base) = c.ensure_string_arena();
+        c.emit_adr(0, arena_base);
+        c.emit_store_private_num(0, arena_cursor)?;
     }
     match mode {
         ArmMode::Arm64 => c.emit_word(

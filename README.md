@@ -141,8 +141,8 @@ input queue and accumulated output string.
 2. Emulation backends for non-ARM CPUs.
 3. Shared Python/Rust conformance expansion.
 5. Serial/framebuffer backend on the `no_std` core (baremetal ARM ELF
-   variant with PL011 UART output/input already available via
-   `--elf-arm32-bare`/`--elf-arm64-bare`).
+   variant with PL011 UART output/input and a static string-allocation
+   arena already available via `--elf-arm32-bare`/`--elf-arm64-bare`).
 6. Baremetal bring-up.
 
 The Python SOPHIE BASIC repository remains the reference implementation and
