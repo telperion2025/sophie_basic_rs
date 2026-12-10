@@ -199,6 +199,16 @@ cat > "$TMP/strarray.bas" <<'BAS'
 BAS
 
 
+# Writes $3 as $4 little-endian bytes at offset $2 of file $1.
+patch_int() {
+  local file="$1" off="$2" val="$3" n="$4" i byte hex=""
+  for ((i = 0; i < n; i++)); do
+    byte=$(( (val >> (8 * i)) & 255 ))
+    hex="$hex$(printf '\\%03o' "$byte")"
+  done
+  printf "$hex" | dd of="$file" seek="$off" conv=notrunc bs=1 status=none
+}
+
 capture() {
   local qemu="$1" bin="$2"
   "$qemu" "$bin"
@@ -450,6 +460,53 @@ BAS
     echo "FAIL $arch baremetal-arena"
     printf 'expected: [%s]\n' "$expected"
     printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
+  # CALL/USR against a stub appended just past the emitted code:
+  # compile to a fixpoint so the literal address == 0x40000000 +
+  # aligned ELF size, append `mov r0/x0, #42; ret/bx lr`, grow PT_LOAD.
+  local stub_hex addr=0 size newaddr newsize pad usr_out
+  if [ "$arch" = arm64 ]; then
+    stub_hex='\x40\x05\x80\xd2\xc0\x03\x5f\xd6'
+  else
+    stub_hex='\x2a\x00\xa0\xe3\x1e\xff\x2f\xe1'
+  fi
+  for _try in 1 2 3 4; do
+    cat > "$TMP/usr.bas" <<BAS
+10 PRINT USR($addr)
+20 CALL $addr
+30 PRINT 7
+40 END
+BAS
+    "$BIN" "$flag" "$TMP/usr.bas" "$TMP/usr.$arch"
+    size=$(wc -c < "$TMP/usr.$arch")
+    newaddr=$((0x40000000 + ((size + 15) & ~15)))
+    if [ "$newaddr" = "$addr" ]; then
+      break
+    fi
+    addr=$newaddr
+  done
+  pad=$((addr - 0x40000000 - size))
+  while [ "$pad" -gt 0 ]; do
+    printf '\x00' >> "$TMP/usr.$arch"
+    pad=$((pad - 1))
+  done
+  printf "$stub_hex" >> "$TMP/usr.$arch"
+  newsize=$((addr - 0x40000000 + 8))
+  if [ "$arch" = arm64 ]; then
+    patch_int "$TMP/usr.$arch" 96 "$newsize" 8
+    patch_int "$TMP/usr.$arch" 104 "$newsize" 8
+  else
+    patch_int "$TMP/usr.$arch" 68 "$newsize" 4
+    patch_int "$TMP/usr.$arch" 72 "$newsize" 4
+  fi
+  chmod +x "$TMP/usr.$arch"
+  usr_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/usr.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  usr_out="${usr_out%__SOPHIE_CAPTURE_END__}"
+  if [ "$usr_out" != $'42\n7\n' ]; then
+    echo "FAIL $arch baremetal-usr/call"
+    printf 'expected: [42\n7\n]\n'
+    printf 'got: [%s]\n' "$usr_out"
     exit 1
   fi
   echo "ok $arch baremetal"

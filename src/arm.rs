@@ -562,6 +562,16 @@ impl Compiler {
                         }
                     }
                 }
+                if upper == "USR" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: USR takes 1 arg"));
+                    }
+                    self.emit_usr_call(&args[0])?;
+                    if reg != 0 {
+                        self.emit_move(reg, 0)?;
+                    }
+                    return Ok(());
+                }
                 if self.arrays.contains_key(&upper) {
                     return self.emit_array_load(name, args, reg);
                 }
@@ -1443,6 +1453,16 @@ impl Compiler {
     }
 
     fn patch_data(&mut self) -> Result<()> {
+        // Align the .data region to 8 bytes so 64-bit slots are
+        // naturally aligned (strict-alignment targets fault on
+        // unaligned accesses; QEMU TCG tolerates them). The ELF
+        // headers are 120 (Arm64) / 84 (Arm32) bytes, so padding the
+        // code here keeps Arm64 data 8-aligned and Arm32 data
+        // 4-aligned (its slots are 4 bytes wide). The padding sits
+        // past the last emitted instruction and is never executed.
+        while !self.bytes.len().is_multiple_of(8) {
+            self.emit_word(0, ".fill 0");
+        }
         let code_len = self.bytes.len();
         for (at, data_offset, reg) in self.data_fixups.clone() {
             let target = code_len + data_offset;
@@ -2230,6 +2250,38 @@ impl Compiler {
                 });
             }
         }
+    }
+
+    /// Branch-with-link to the address held in `reg` (genuine
+    /// machine-code call for `CALL`/`USR`; the callee follows the
+    /// platform calling convention and returns a value in r0/x0).
+    fn emit_call_register(&mut self, reg: u32) {
+        match self.mode {
+            ArmMode::Arm64 => {
+                let word = 0xD63F_0000 | (reg << 5);
+                self.emit_word(word, format!("blr x{}", reg));
+            }
+            ArmMode::Arm32 => {
+                let word = 0xE12F_FF30 | reg;
+                self.emit_word(word, format!("blx r{}", reg));
+            }
+        }
+    }
+
+    /// Evaluates `addr`, calls it as a subroutine, and leaves the
+    /// callee's r0/x0 result in r0. The address is staged through a
+    /// temp slot so nested calls in the address expression cannot
+    /// clobber it, and loaded into r11/x11 for the register branch.
+    fn emit_usr_call(&mut self, addr: &Expr) -> Result<()> {
+        let base_cursor = self.temp_cursor;
+        let slot = self.temp_base + base_cursor;
+        self.temp_cursor += 1;
+        self.emit_expr(addr, 0)?;
+        self.emit_store(0, slot)?;
+        self.emit_load(11, slot)?;
+        self.temp_cursor = base_cursor;
+        self.emit_call_register(11);
+        Ok(())
     }
 
     fn string_fn_key(name: &str) -> String {
@@ -5638,6 +5690,10 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
                 compile_native_stmt(c, nested)?;
             }
             c.place_label(end_label);
+            Ok(())
+        }
+        Stmt::Call(addr) => {
+            c.emit_usr_call(addr)?;
             Ok(())
         }
         _ => Err(BasicError::new("ARM compiler: statement is not native yet")),

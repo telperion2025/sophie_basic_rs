@@ -1199,3 +1199,34 @@ fn arm32_baremetal_compiles_input() {
     let source = "10 INPUT A\n20 INPUT B$\n30 PRINT A;B$\n40 END\n";
     sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_usr_and_call() {
+    let source = "10 PRINT USR(0)\n20 CALL 0\n30 PRINT 7\n40 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("blr x11"), "{asm}");
+}
+
+#[test]
+fn arm32_compiles_usr_and_call() {
+    let source = "10 PRINT USR(0)\n20 CALL 0\n30 PRINT 7\n40 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("blx r11"), "{asm}");
+}
+
+#[test]
+fn arm64_compiles_usr_in_expression_and_baremetal() {
+    let source = "10 A=USR(0)+1\n20 PRINT A\n30 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    assert!(code.asm.join("\n").contains("blr x11"));
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn usr_rejects_wrong_arg_count() {
+    assert!(sophie_basic::arm::compile_program("10 PRINT USR(0,1)\n", ArmMode::Arm64).is_err());
+    assert!(sophie_basic::arm::compile_program("10 PRINT USR()\n", ArmMode::Arm32).is_err());
+}

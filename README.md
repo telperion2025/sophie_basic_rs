@@ -59,10 +59,10 @@ Not yet implemented:
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
-- full native ARM ABI: string params/ops, more output-parameter forms, and native `CALL`
+- full native ARM ABI: string params/ops, more output-parameter forms
 - float formatting
-- CPU cabinet / emulation backends beyond the 6502/Z80/8086 cores (`ARM` emulation, native-code `CALL`)
-- inline assembler beyond the 6502/Z80/8086 subsets (`ASM`/`CPU`/`USR`/`?&`/`!&` hosted support exists for those three CPUs only)
+- CPU cabinet / emulation backends beyond the 6502/Z80/8086 cores (`ARM` emulation)
+- inline assembler beyond the 6502/Z80/8086 subsets (`ASM`/`CPU`/`?&`/`!&` hosted support exists for those three CPUs only; native-ARM `CALL`/`USR` take a runtime address and branch to it with genuine machine code)
 - SOPHIE libraries
 - REPL
 - `no_std` / baremetal platform layer
@@ -114,7 +114,7 @@ The native ARM path is intentionally a genuine compiler: it emits ARM/AArch64
 machine code rather than emulating an ARM CPU. Non-ARM CPU targets will use
 emulation backends.
 
-The current native ARM subset also includes `ABS`, `SGN`, `INT`, `ROUND`, literal-string `EVAL`, `NOT`, `AND`, `OR`, integer `DIV`/`MOD`, integer `^` (non-negative exponents), `RND(n)` (exact hosted LCG sequence for `n != 0`), numeric comparisons as expressions, `TRUE`/`FALSE`, `EXIT FOR/WHILE/REPEAT/PROC/FN`, and `CASE` (numeric and string value/range/compare tests), plus `DATA`/`READ`/`RESTORE` (integer numeric data; string data converted by leading-integer parse when read into numeric variables), console `INPUT` (line-based, 255-byte stored cap), `GOTO`/`GOSUB`/`RETURN`/`END` line control flow, file channels (`OPENIN`/`OPENOUT`/`OPENUP`/`PRINT#`/`INPUT#`/`CLOSE#`, 16 channels), `ON ERROR`/`ERROR` with `ERR`/`ERL`/`REPORT$` (top-level handlers), with shared top-level scalar/string globals and arrays in `.data` (PROC/FN bodies read/write the same cells; parameters, `LOCAL`, and `PRIVATE` shadow scalars; `DIM` inside a PROC/FN remains frame-scoped). The current native ARM string subset includes literal/variable printing, `LEN`,
+The current native ARM subset also includes `ABS`, `SGN`, `INT`, `ROUND`, literal-string `EVAL`, `NOT`, `AND`, `OR`, integer `DIV`/`MOD`, integer `^` (non-negative exponents), `RND(n)` (exact hosted LCG sequence for `n != 0`), numeric comparisons as expressions, `TRUE`/`FALSE`, `EXIT FOR/WHILE/REPEAT/PROC/FN`, and `CASE` (numeric and string value/range/compare tests), plus `DATA`/`READ`/`RESTORE` (integer numeric data; string data converted by leading-integer parse when read into numeric variables), console `INPUT` (line-based, 255-byte stored cap), `GOTO`/`GOSUB`/`RETURN`/`END` line control flow, `CALL address`/`USR(address)` (genuine `BLR`/`BLX` to a runtime-evaluated address; result in r0/x0), file channels (`OPENIN`/`OPENOUT`/`OPENUP`/`PRINT#`/`INPUT#`/`CLOSE#`, 16 channels), `ON ERROR`/`ERROR` with `ERR`/`ERL`/`REPORT$` (top-level handlers), with shared top-level scalar/string globals and arrays in `.data` (PROC/FN bodies read/write the same cells; parameters, `LOCAL`, and `PRIVATE` shadow scalars; `DIM` inside a PROC/FN remains frame-scoped). The current native ARM string subset includes literal/variable printing, `LEN`,
 string equality/inequality + lexicographic ordering, `CHR$`, `ASC`, integer `STR$`, integer `VAL`,
 `LEFT$`, `RIGHT$`, `MID$`, `INSTR`, `STRING$`, string concatenation,
 comma `PRINT` zones, 1-D/2-D string arrays, numeric/string `SWAP`, whole-array `SWAP`, `LOCAL`,
