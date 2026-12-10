@@ -5384,9 +5384,15 @@ fn compile_native_program_inner(
                 name,
                 params,
                 is_fn,
+                body,
                 ..
             } = stmt
             {
+                if !body.is_empty() {
+                    return Err(BasicError::new(
+                        "ARM compiler: DEF with same-line body not native yet",
+                    ));
+                }
                 let end = find_native_def_end(program, index);
                 let label = c.new_label();
                 if *is_fn {

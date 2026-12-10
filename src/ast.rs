@@ -149,6 +149,9 @@ pub enum Stmt {
         ret_params: Vec<String>,
         is_fn: bool,
         inline: Option<Expr>,
+        /// Statements written on the DEF line itself (after the
+        /// parameter list), executed before following body lines.
+        body: Vec<Stmt>,
     },
     EndDef,
     ProcCall {

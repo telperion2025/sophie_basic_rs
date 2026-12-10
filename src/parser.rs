@@ -329,12 +329,18 @@ fn parse_def(tokens: &[Token]) -> Result<Stmt> {
     } else {
         None
     };
+    let body = if inline.is_none() && !parser.eof() {
+        parse_inline(parser.tokens_at())?
+    } else {
+        Vec::new()
+    };
     Ok(Stmt::Def {
         name,
         params,
         ret_params,
         is_fn: kind == "FN",
         inline,
+        body,
     })
 }
 
@@ -787,8 +793,25 @@ fn parse_if(tokens: &[Token]) -> Result<Stmt> {
         return Ok(Stmt::IfBlock { cond });
     }
     let (then_tokens, else_tokens) = split_else(rest);
-    let then_body = parse_inline(&then_tokens)?;
-    let else_body = parse_inline(&else_tokens)?;
+    // BBC shorthand: THEN <line number> means GOTO that line.
+    let then_line = |tokens: &[Token]| -> Option<Stmt> {
+        if tokens.len() == 1 {
+            if let Token::Number(n) = &tokens[0] {
+                if *n >= 0.0 && *n <= u32::MAX as f64 && *n == (*n as i64) as f64 {
+                    return Some(Stmt::Goto(*n as u32));
+                }
+            }
+        }
+        None
+    };
+    let then_body = match then_line(&then_tokens) {
+        Some(stmt) => vec![stmt],
+        None => parse_inline(&then_tokens)?,
+    };
+    let else_body = match then_line(&else_tokens) {
+        Some(stmt) => vec![stmt],
+        None => parse_inline(&else_tokens)?,
+    };
     Ok(Stmt::If {
         cond,
         then_body,

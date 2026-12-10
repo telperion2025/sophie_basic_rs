@@ -325,8 +325,12 @@ fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
             name,
             inline,
             params,
+            body,
             ..
         } => {
+            for nested in body {
+                rename_stmt(nested, names, prefix)?;
+            }
             *name = format!("{}{}", prefix, name);
             params.iter_mut().for_each(|param| {
                 if names.iter().any(|n| n.eq_ignore_ascii_case(param)) {

@@ -82,6 +82,66 @@ fn for_next() {
 }
 
 #[test]
+fn same_line_loops_run() {
+    // Whole loop on one line (found by external review of the port).
+    assert_eq!(
+        run("10 FOR I=1 TO 3:PRINT I:NEXT\n20 PRINT \"DONE\";I\n"),
+        "         1\n         2\n         3\nDONE4\n"
+    );
+    // Two nested loops on one line.
+    assert_eq!(
+        run("10 FOR I=1 TO 2:FOR J=1 TO 2:PRINT I;J:NEXT:NEXT\n"),
+        "         11\n         12\n         21\n         22\n"
+    );
+    // Same-line WHILE and REPEAT.
+    assert_eq!(
+        run("10 K=0:WHILE K<3:K=K+1:PRINT \"W\";K:ENDWHILE:PRINT \"WDONE\"\n"),
+        "W1\nW2\nW3\nWDONE\n"
+    );
+    assert_eq!(
+        run("10 R=0:REPEAT:R=R+1:UNTIL R>=3:PRINT \"R=\";R\n"),
+        "R=3\n"
+    );
+}
+
+#[test]
+fn goto_out_of_for_loop() {
+    let source = r#"
+10 FOR I=1 TO 5
+20 IF I=3 THEN GOTO 50
+30 NEXT
+40 END
+50 PRINT "jumped"
+60 END
+"#;
+    assert_eq!(run(source), "jumped\n");
+}
+
+#[test]
+fn then_line_number_is_goto() {
+    let source = r#"
+10 X=1
+20 IF X THEN 50
+30 PRINT "no"
+40 END
+50 PRINT "yes"
+60 END
+"#;
+    assert_eq!(run(source), "yes\n");
+}
+
+#[test]
+fn def_same_line_body() {
+    let source = r#"
+10 PRINT FNf(1)
+20 PRINT FNf(5)
+30 END
+100 DEF FNf(N) IF N<2 THEN =N ELSE =9
+"#;
+    assert_eq!(run(source), "         1\n         9\n");
+}
+
+#[test]
 fn while_and_repeat() {
     let source = r#"
 10 W=0

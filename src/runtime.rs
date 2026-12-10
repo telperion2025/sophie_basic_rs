@@ -83,6 +83,7 @@ struct FunctionDef {
     ret_params: Vec<String>,
     is_fn: bool,
     inline: Option<Expr>,
+    inline_stmts: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -821,6 +822,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         ret_params,
                         is_fn,
                         inline,
+                        body,
                     } => {
                         let end = if inline.is_some() {
                             line_index
@@ -836,6 +838,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 ret_params: ret_params.clone(),
                                 is_fn: *is_fn,
                                 inline: inline.clone(),
+                                inline_stmts: body.clone(),
                             },
                         );
                     }
@@ -943,8 +946,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 if self.steps > 10_000_000 {
                     return Err(BasicError::at("Program step limit", number));
                 }
-                let mut handler_goto = false;
-                let flow = match self.exec_stmt(stmt, index) {
+                let flow = match self.exec_stmt(stmt, index, si) {
                     Ok(flow) => flow,
                     Err(error) => {
                         let error = error.with_line(number);
@@ -964,8 +966,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         self.error_active = true;
                         let mut flow = Flow::End;
                         let mut completed = true;
-                        for handler_stmt in &handler {
-                            match self.exec_stmt(handler_stmt, index) {
+                        for (handler_idx, handler_stmt) in handler.iter().enumerate() {
+                            match self.exec_stmt(handler_stmt, index, handler_idx) {
                                 Ok(Flow::Next) => {}
                                 Ok(other) => {
                                     flow = other;
@@ -987,8 +989,6 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             self.restore_error_from_frame_save();
                             if completed {
                                 flow = Flow::Return;
-                            } else if matches!(flow, Flow::Goto(_)) {
-                                handler_goto = true;
                             }
                         }
                         flow
@@ -1007,9 +1007,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         // activation like the original. (Other gotos keep
                         // the existing range behaviour, e.g. the internal
                         // DEF-skip jump.)
-                        if handler_goto
-                            && stop_on_return
-                            && !(start_line..end_line).contains(&target_index)
+                        if stop_on_return && (target_index < start_line || target_index > end_line)
                         {
                             return Ok(Flow::Goto(target));
                         }
@@ -1048,7 +1046,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(Flow::Next)
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt, line_index: usize) -> Result<Flow> {
+    fn exec_stmt(&mut self, stmt: &Stmt, line_index: usize, stmt_index: usize) -> Result<Flow> {
         match stmt {
             Stmt::Nop => Ok(Flow::Next),
             Stmt::Print { items, newline } => {
@@ -1096,13 +1094,19 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 then_body,
                 else_body,
             } => {
-                let branch = if self.eval(cond)?.truthy() {
-                    then_body
+                let (branch, offset) = if self.eval(cond)?.truthy() {
+                    (then_body, stmt_index + 1)
                 } else {
-                    else_body
+                    (else_body, stmt_index + 1 + then_body.len())
                 };
-                for nested in branch {
-                    match self.exec_stmt(nested, line_index)? {
+                // The original's inline-IF executor rejects NEXT as a
+                // branch statement (block-form NEXT still exits the
+                // loop via the NEXT flow below).
+                if branch.iter().any(|s| matches!(s, Stmt::Next(_))) {
+                    return Err(BasicError::new("Mistake"));
+                }
+                for (pos, nested) in branch.iter().enumerate() {
+                    match self.exec_stmt(nested, line_index, offset + pos)? {
                         Flow::Next => {}
                         other => return Ok(other),
                     }
@@ -1114,7 +1118,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 start,
                 end,
                 step,
-            } => self.exec_for(var, start, end, step.as_ref(), line_index),
+            } => self.exec_for(var, start, end, step.as_ref(), line_index, stmt_index),
             Stmt::Swap(a, b) => {
                 let av = self.get_var(a)?;
                 let bv = self.get_var(b)?;
@@ -1218,10 +1222,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::When { .. } | Stmt::Otherwise { .. } | Stmt::EndCase => Ok(Flow::Next),
             Stmt::IfBlock { cond } => self.exec_if_block(cond, line_index),
             Stmt::Else | Stmt::ElseWithIf(_) | Stmt::EndIf => Ok(Flow::Next),
-            Stmt::Next(_) => Ok(Flow::Next),
-            Stmt::While(cond) => self.exec_while(cond, line_index),
+            Stmt::Next(_) => Ok(Flow::Exit("NEXT".to_string())),
+            Stmt::While(cond) => self.exec_while(cond, line_index, stmt_index),
             Stmt::EndWhile => Ok(Flow::Next),
-            Stmt::Repeat => self.exec_repeat(line_index),
+            Stmt::Repeat => self.exec_repeat(line_index, stmt_index),
             Stmt::Until(_) => Ok(Flow::Next),
             Stmt::Goto(line) => {
                 if self.program.index_of(*line).is_none() {
@@ -1642,8 +1646,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         }
                     }
                     if matched {
-                        for stmt in body {
-                            match self.exec_stmt(stmt, *clause_index)? {
+                        for (pos, stmt) in body.iter().enumerate() {
+                            match self.exec_stmt(stmt, *clause_index, pos + 1)? {
                                 Flow::Next => {}
                                 other => return Ok(other),
                             }
@@ -1656,8 +1660,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     }
                 }
                 Stmt::Otherwise { body } => {
-                    for stmt in body {
-                        match self.exec_stmt(stmt, *clause_index)? {
+                    for (pos, stmt) in body.iter().enumerate() {
+                        match self.exec_stmt(stmt, *clause_index, pos + 1)? {
                             Flow::Next => {}
                             other => return Ok(other),
                         }
@@ -1932,16 +1936,26 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
+    fn else_line_stmt_index(&self, else_index: usize) -> usize {
+        self.program.lines[else_index]
+            .statements
+            .iter()
+            .position(|stmt| matches!(stmt, Stmt::ElseWithIf(_)))
+            .unwrap_or(0)
+    }
+
     fn exec_else_if(&mut self, inner: &Stmt, else_index: usize, end_index: usize) -> Result<Flow> {
         match inner {
             Stmt::IfBlock { cond } => self.exec_if_block(cond, else_index),
-            other => match self.exec_stmt(other, else_index)? {
-                Flow::Next => match self.program.line_number(end_index + 1) {
-                    Some(line) => Ok(Flow::Goto(line)),
-                    None => Ok(Flow::End),
-                },
-                flow => Ok(flow),
-            },
+            other => {
+                match self.exec_stmt(other, else_index, self.else_line_stmt_index(else_index))? {
+                    Flow::Next => match self.program.line_number(end_index + 1) {
+                        Some(line) => Ok(Flow::Goto(line)),
+                        None => Ok(Flow::End),
+                    },
+                    flow => Ok(flow),
+                }
+            }
         }
     }
 
@@ -2037,7 +2051,19 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         self.data_saves.push(None);
         self.call_stack.push((false, lookup.clone()));
         self.private_calls.push(Vec::new());
-        let result = self.exec_lines(def.start + 1, def.end, true);
+        let mut result: Result<Flow> = Ok(Flow::Next);
+        for (idx, stmt) in def.inline_stmts.iter().enumerate() {
+            match self.exec_stmt(stmt, def.start, idx) {
+                Ok(Flow::Next) => {}
+                other => {
+                    result = other;
+                    break;
+                }
+            }
+        }
+        if matches!(result, Ok(Flow::Next)) {
+            result = self.exec_lines(def.start + 1, def.end, true);
+        }
         let mut out_values = Vec::with_capacity(outputs.len());
         for (index, caller) in &outputs {
             let param = &def.params[*index];
@@ -2081,7 +2107,21 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let result = if let Some(inline) = &def.inline {
             self.eval(inline)
         } else {
-            let flow = self.exec_lines(def.start + 1, def.end, true);
+            // Same-line body statements (DEF FNf(N) IF ...) run first;
+            // fall through to the following body lines if they complete.
+            let mut flow: Result<Flow> = Ok(Flow::Next);
+            for (idx, stmt) in def.inline_stmts.iter().enumerate() {
+                match self.exec_stmt(stmt, def.start, idx) {
+                    Ok(Flow::Next) => {}
+                    other => {
+                        flow = other;
+                        break;
+                    }
+                }
+            }
+            if matches!(flow, Ok(Flow::Next)) {
+                flow = self.exec_lines(def.start + 1, def.end, true);
+            }
             match flow {
                 Ok(Flow::Return | Flow::Next | Flow::Exit(_)) => Ok(self
                     .return_value
@@ -2141,14 +2181,6 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
-    fn stmt_index_of(&self, line_index: usize, pred: fn(&Stmt) -> bool) -> usize {
-        self.program.lines[line_index]
-            .statements
-            .iter()
-            .position(pred)
-            .unwrap_or(0)
-    }
-
     fn exec_for(
         &mut self,
         var: &str,
@@ -2156,9 +2188,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         end: &Expr,
         step: Option<&Expr>,
         line_index: usize,
+        for_stmt: usize,
     ) -> Result<Flow> {
         let (next_line, next_stmt) = self.find_matching(line_index, "NEXT")?;
-        let for_stmt = self.stmt_index_of(line_index, is_for);
         let start_value = self.eval(start)?.as_num()?;
         let end_value = self.eval(end)?.as_num()?;
         let step_value = match step {
@@ -2180,8 +2212,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 break;
             }
             self.set_var(var, Value::Num(value))?;
-            match self.exec_span(line_index, for_stmt + 1, next_line, next_stmt, true)? {
+            let body_flow = self.exec_span(line_index, for_stmt + 1, next_line, next_stmt, true)?;
+            match body_flow {
                 Flow::Next => {}
+                Flow::Exit(ref kind) if kind == "NEXT" => {}
                 Flow::Exit(kind) if kind == "FOR" => {
                     exited = true;
                     break;
@@ -2197,9 +2231,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(Flow::JumpTo(next_line, next_stmt + 1))
     }
 
-    fn exec_while(&mut self, cond: &Expr, line_index: usize) -> Result<Flow> {
+    fn exec_while(&mut self, cond: &Expr, line_index: usize, while_stmt: usize) -> Result<Flow> {
         let (end_line, end_stmt) = self.find_matching(line_index, "ENDWHILE")?;
-        let while_stmt = self.stmt_index_of(line_index, is_while);
         while self.eval(cond)?.truthy() {
             match self.exec_span(line_index, while_stmt + 1, end_line, end_stmt, true)? {
                 Flow::Next => {}
@@ -2210,9 +2243,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(Flow::JumpTo(end_line, end_stmt + 1))
     }
 
-    fn exec_repeat(&mut self, line_index: usize) -> Result<Flow> {
+    fn exec_repeat(&mut self, line_index: usize, repeat_stmt: usize) -> Result<Flow> {
         let (until_line, until_stmt) = self.find_matching(line_index, "UNTIL")?;
-        let repeat_stmt = self.stmt_index_of(line_index, is_repeat);
         let until_cond = match self.program.lines[until_line].statements.get(until_stmt) {
             Some(Stmt::Until(expr)) => expr.clone(),
             _ => return Err(BasicError::new("Mistake")),
@@ -2646,7 +2678,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     .first()
                     .ok_or_else(|| BasicError::new("Mistake"))?
                     .as_num()?;
-                if n < -1.0 || n > 1.0 {
+                if !(-1.0..=1.0).contains(&n) {
                     Err(BasicError::new("Negative root"))
                 } else if upper == "ACS" {
                     Ok(Value::Num(float_acos(n)))
