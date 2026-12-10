@@ -341,33 +341,206 @@ fn float_log10(x: f64) -> f64 {
     x.log10()
 }
 
+fn split_hi(value: f64) -> (f64, f64) {
+    let hi = f64::from_bits(value.to_bits() & !0xFFFF_FFFFu64);
+    (hi, value - hi)
+}
+
+fn round_half_away(x: f64) -> f64 {
+    trunc_f64(if x >= 0.0 { x + 0.5 } else { x - 0.5 })
+}
+
+#[allow(dead_code)]
+fn sin_poly(r: f64) -> f64 {
+    let r2 = r * r;
+    let mut term = r;
+    let mut sum = r;
+    for i in 1..=6 {
+        term *= -r2 / ((2 * i * (2 * i + 1)) as f64);
+        sum += term;
+    }
+    sum
+}
+
+#[allow(dead_code)]
+fn cos_poly(r: f64) -> f64 {
+    let r2 = r * r;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for i in 1..=6 {
+        term *= -r2 / (((2 * i - 1) * (2 * i)) as f64);
+        sum += term;
+    }
+    sum
+}
+
+fn approx_sin_cos(x: f64) -> (f64, f64) {
+    // Reduce modulo pi/2 (split constant keeps the remainder accurate for
+    // moderately large |x|), then pick the quadrant polynomial.
+    let (half_pi_hi, half_pi_lo) = split_hi(core::f64::consts::FRAC_PI_2);
+    let turns = round_half_away(x * core::f64::consts::FRAC_2_PI);
+    let r = x - turns * half_pi_hi - turns * half_pi_lo;
+    let quadrant = ((turns as i64) % 4 + 4) % 4;
+    let (s, c) = (sin_poly(r), cos_poly(r));
+    match quadrant {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+#[allow(dead_code)]
+fn approx_sin(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    approx_sin_cos(x).0
+}
+
+#[allow(dead_code)]
+fn approx_cos(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    approx_sin_cos(x).1
+}
+
+#[allow(dead_code)]
+fn approx_tan(x: f64) -> f64 {
+    let (s, c) = approx_sin_cos(x);
+    s / c
+}
+
+#[allow(dead_code)]
+fn approx_atan(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if !x.is_finite() {
+        return if x > 0.0 {
+            core::f64::consts::FRAC_PI_2
+        } else {
+            -core::f64::consts::FRAC_PI_2
+        };
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let mut v = x.abs();
+    let mut doublings = 0u32;
+    // atan(v) = pi/2 - atan(1/v) for v > 1; then halve the argument twice
+    // via atan(v) = 2*atan(v / (1 + sqrt(1+v^2))) to reach the fast
+    // convergence range of the Taylor series.
+    let complement = v > 1.0;
+    if complement {
+        v = 1.0 / v;
+    }
+    for _ in 0..2 {
+        v = v / (1.0 + sqrt_f64(1.0 + v * v));
+        doublings += 1;
+    }
+    let v2 = v * v;
+    let mut term = v;
+    let mut sum = v;
+    for i in 1..=10u32 {
+        term *= -v2;
+        sum += term / (2 * i + 1) as f64;
+    }
+    let mut result = sum * (1u32 << doublings) as f64;
+    if complement {
+        result = core::f64::consts::FRAC_PI_2 - result;
+    }
+    sign * result
+}
+
+#[allow(dead_code)]
+fn approx_exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
+    if x < -745.0 {
+        return 0.0;
+    }
+    let (ln2_hi, ln2_lo) = split_hi(core::f64::consts::LN_2);
+    let k = round_half_away(x * core::f64::consts::LOG2_E);
+    let r = x - k * ln2_hi - k * ln2_lo;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for i in 1..=18u32 {
+        term *= r / i as f64;
+        sum += term;
+    }
+    let ki = k as i64;
+    if ki > 1023 {
+        return f64::INFINITY;
+    }
+    if ki < -1022 {
+        return 0.0;
+    }
+    let scale = f64::from_bits(((ki + 1023) as u64) << 52);
+    sum * scale
+}
+
+#[allow(dead_code)]
+fn approx_ln(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if !x.is_finite() {
+        return f64::INFINITY;
+    }
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7FF) as i64 - 1023;
+    let mantissa = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | (1023u64 << 52));
+    // ln(mantissa) via 2*atanh((m-1)/(m+1)), m in [1, 2).
+    let t = (mantissa - 1.0) / (mantissa + 1.0);
+    let t2 = t * t;
+    let mut term = t;
+    let mut sum = t;
+    for i in 1..=8u32 {
+        term *= t2;
+        sum += term / (2 * i + 1) as f64;
+    }
+    exponent as f64 * core::f64::consts::LN_2 + 2.0 * sum
+}
+
+#[allow(dead_code)]
+fn approx_log10(x: f64) -> f64 {
+    approx_ln(x) / core::f64::consts::LN_10
+}
+
 #[cfg(not(feature = "std"))]
-fn float_sin(_x: f64) -> f64 {
-    0.0
+fn float_sin(x: f64) -> f64 {
+    approx_sin(x)
 }
 #[cfg(not(feature = "std"))]
-fn float_cos(_x: f64) -> f64 {
-    0.0
+fn float_cos(x: f64) -> f64 {
+    approx_cos(x)
 }
 #[cfg(not(feature = "std"))]
-fn float_tan(_x: f64) -> f64 {
-    0.0
+fn float_tan(x: f64) -> f64 {
+    approx_tan(x)
 }
 #[cfg(not(feature = "std"))]
-fn float_atan(_x: f64) -> f64 {
-    0.0
+fn float_atan(x: f64) -> f64 {
+    approx_atan(x)
 }
 #[cfg(not(feature = "std"))]
-fn float_exp(_x: f64) -> f64 {
-    0.0
+fn float_exp(x: f64) -> f64 {
+    approx_exp(x)
 }
 #[cfg(not(feature = "std"))]
-fn float_ln(_x: f64) -> f64 {
-    0.0
+fn float_ln(x: f64) -> f64 {
+    approx_ln(x)
 }
 #[cfg(not(feature = "std"))]
-fn float_log10(_x: f64) -> f64 {
-    0.0
+fn float_log10(x: f64) -> f64 {
+    approx_log10(x)
 }
 
 /// Hosted console backed by an injected input queue and an output buffer.
@@ -1697,13 +1870,6 @@ impl<'a> Runtime<'a> {
         for arg in args {
             values.push(self.eval(arg)?);
         }
-        #[cfg(not(feature = "std"))]
-        if matches!(
-            upper.as_str(),
-            "SIN" | "COS" | "TAN" | "ATN" | "EXP" | "LN" | "LOG"
-        ) {
-            return Err(BasicError::new("float functions unavailable without std"));
-        }
         match upper.as_str() {
             "ABS" => one_num(&values, f64::abs),
             "INT" => one_num(&values, trunc_f64),
@@ -2055,4 +2221,59 @@ pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
     let program = crate::parser::parse_program(&expanded)?;
     let program = crate::library::merge_use_program(program, base)?;
     run_program(&program, input)
+}
+
+#[cfg(test)]
+mod approx_float_tests {
+    use super::*;
+
+    fn close(actual: f64, expected: f64, tol: f64) {
+        assert!(
+            (actual - expected).abs() <= tol * expected.abs().max(1.0),
+            "{actual} vs {expected} (tol {tol})"
+        );
+    }
+
+    #[test]
+    fn approx_trig_matches_libm() {
+        for x in [-100.0, -10.0, -1.0, -0.1, 0.0, 0.3, 1.0, 3.0, 42.0, 100.0] {
+            close(approx_sin(x), x.sin(), 1e-12);
+            close(approx_cos(x), x.cos(), 1e-12);
+        }
+        for x in [-1.0, -0.2, 0.0, 0.5, 1.2] {
+            close(approx_tan(x), x.tan(), 1e-12);
+        }
+        assert!(approx_sin(f64::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn approx_atan_matches_libm() {
+        for x in [-1000.0, -10.0, -1.0, -0.1, 0.0, 0.2, 1.0, 5.0, 1000.0] {
+            close(approx_atan(x), x.atan(), 1e-12);
+        }
+        close(
+            approx_atan(f64::INFINITY),
+            std::f64::consts::FRAC_PI_2,
+            1e-15,
+        );
+    }
+
+    #[test]
+    fn approx_exp_matches_libm() {
+        for x in [-20.0, -5.0, -1.0, 0.0, 0.5, 1.0, 10.0, 20.0] {
+            close(approx_exp(x), x.exp(), 1e-12);
+        }
+        assert_eq!(approx_exp(1000.0), f64::INFINITY);
+        assert_eq!(approx_exp(-1000.0), 0.0);
+    }
+
+    #[test]
+    fn approx_ln_log10_matches_libm() {
+        for x in [1e-8, 0.01, 0.5, 1.0, 2.0, 42.0, 1e8] {
+            close(approx_ln(x), x.ln(), 1e-12);
+            close(approx_log10(x), x.log10(), 1e-12);
+        }
+        assert_eq!(approx_ln(0.0), f64::NEG_INFINITY);
+        assert!(approx_ln(-1.0).is_nan());
+    }
 }
