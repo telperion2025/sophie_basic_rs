@@ -1239,3 +1239,78 @@ fn usr_rejects_wrong_arg_count() {
     assert!(sophie_basic::arm::compile_program("10 PRINT USR(0,1)\n", ArmMode::Arm64).is_err());
     assert!(sophie_basic::arm::compile_program("10 PRINT USR()\n", ArmMode::Arm32).is_err());
 }
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[test]
+fn arm64_native_asm_explicit_address() {
+    let source = "10 DIM code 64\n20 ASM code\n30 MOV X0,#42\n40 RET\n50 ENDASM\n60 PRINT USR(code)\n70 CALL code\n80 PRINT 7\n90 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    // Runtime byte-copy loop staging the assembled blob.
+    assert!(asm.contains("ldrb w4, [x1]"), "{asm}");
+    assert!(asm.contains("strb w4, [x2]"), "{asm}");
+    assert!(asm.contains("blr x11"), "{asm}");
+    // MOV X0,#42 (movz) followed by RET, staged in the image.
+    assert!(contains_bytes(&code.bytes, &[0x40, 0x05, 0x80, 0xD2]));
+    assert!(contains_bytes(&code.bytes, &[0xC0, 0x03, 0x5F, 0xD6]));
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_native_asm_explicit_address() {
+    let source = "10 DIM code 64\n20 ASM code\n30 MOV R0,#42\n40 BX LR\n50 ENDASM\n60 PRINT USR(code)\n70 CALL code\n80 PRINT 7\n90 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldrb r4, [r1]"), "{asm}");
+    assert!(asm.contains("strb r4, [r2]"), "{asm}");
+    assert!(asm.contains("blx r11"), "{asm}");
+    assert!(contains_bytes(&code.bytes, &[0x2A, 0x00, 0xA0, 0xE3]));
+    assert!(contains_bytes(&code.bytes, &[0x1E, 0xFF, 0x2F, 0xE1]));
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_native_asm_p_percent_cave() {
+    // P% readable before any ASM; S% captures the cave base; the
+    // no-address ASM copies there and advances P% past the block.
+    let source = "10 PRINT P%\n20 S%=P%\n30 ASM\n40 MOV X0,#9\n50 RET\n60 ENDASM\n70 PRINT USR(S%)\n80 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("ldrb w4, [x1]"), "{asm}");
+    assert!(asm.contains("blr x11"), "{asm}");
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_native_asm_p_percent_cave() {
+    let source = "10 PRINT P%\n20 S%=P%\n30 ASM\n40 MOV R0,#9\n50 BX LR\n60 ENDASM\n70 PRINT USR(S%)\n80 END\n";
+    let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+    let asm = code.asm.join("\n");
+    assert!(asm.contains("strb r4, [r2]"), "{asm}");
+    assert!(asm.contains("blx r11"), "{asm}");
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn native_asm_rejects_other_mode_mnemonics() {
+    // X0 is not an ARM32 register: assembly must fail at compile time.
+    let source = "10 DIM code 64\n20 ASM code\n30 MOV X0,#1\n40 ENDASM\n50 END\n";
+    assert!(sophie_basic::arm::compile_program(source, ArmMode::Arm32).is_err());
+    // And R0 is not an AArch64 register.
+    let source = "10 DIM code 64\n20 ASM code\n30 MOV R0,#1\n40 ENDASM\n50 END\n";
+    assert!(sophie_basic::arm::compile_program(source, ArmMode::Arm64).is_err());
+}
+
+#[test]
+fn native_dim_bytes_requires_positive_constant_size() {
+    assert!(
+        sophie_basic::arm::compile_program("10 N=64\n20 DIM code N\n30 END\n", ArmMode::Arm64)
+            .is_err()
+    );
+    assert!(sophie_basic::arm::compile_program("10 DIM code 0\n20 END\n", ArmMode::Arm32).is_err());
+}

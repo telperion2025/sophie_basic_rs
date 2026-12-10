@@ -363,6 +363,48 @@ run_one() {
     printf 'got: [%s]\n' "$out16"
     exit 1
   fi
+  if [ "$arch" = arm64 ]; then
+    cat > "$TMP/nasm.bas" <<'BAS'
+10 DIM code 64
+20 ASM code
+30 MOV X0,#42
+40 RET
+50 ENDASM
+60 PRINT USR(code)
+70 S%=P%
+80 ASM
+90 MOV X0,#9
+100 RET
+110 ENDASM
+120 PRINT USR(S%)
+130 END
+BAS
+  else
+    cat > "$TMP/nasm.bas" <<'BAS'
+10 DIM code 64
+20 ASM code
+30 MOV R0,#42
+40 BX LR
+50 ENDASM
+60 PRINT USR(code)
+70 S%=P%
+80 ASM
+90 MOV R0,#9
+100 BX LR
+110 ENDASM
+120 PRINT USR(S%)
+130 END
+BAS
+  fi
+  "$BIN" "$flag" "$TMP/nasm.bas" "$TMP/nasm.$arch"
+  chmod +x "$TMP/nasm.$arch"
+  out17="$(capture "$qemu" "$TMP/nasm.$arch")"
+  out17="${out17%__SOPHIE_CAPTURE_END__}"
+  if [ "$out17" != $'42\n9\n' ]; then
+    echo "FAIL $arch native-asm"
+    printf 'got: [%s]\n' "$out17"
+    exit 1
+  fi
   echo "ok $arch"
 }
 
@@ -507,6 +549,53 @@ BAS
     echo "FAIL $arch baremetal-usr/call"
     printf 'expected: [42\n7\n]\n'
     printf 'got: [%s]\n' "$usr_out"
+    exit 1
+  fi
+  # Native ASM placement: explicit DIM address and the P% cave.
+  if [ "$arch" = arm64 ]; then
+    cat > "$TMP/nasm.bas" <<'BAS'
+10 DIM code 64
+20 ASM code
+30 MOV X0,#42
+40 RET
+50 ENDASM
+60 PRINT USR(code)
+70 CALL code
+80 PRINT 7
+90 S%=P%
+100 ASM
+110 MOV X0,#9
+120 RET
+130 ENDASM
+140 PRINT USR(S%)
+150 END
+BAS
+  else
+    cat > "$TMP/nasm.bas" <<'BAS'
+10 DIM code 64
+20 ASM code
+30 MOV R0,#42
+40 BX LR
+50 ENDASM
+60 PRINT USR(code)
+70 CALL code
+80 PRINT 7
+90 S%=P%
+100 ASM
+110 MOV R0,#9
+120 BX LR
+130 ENDASM
+140 PRINT USR(S%)
+150 END
+BAS
+  fi
+  "$BIN" "$flag" "$TMP/nasm.bas" "$TMP/nasm.$arch"
+  asm_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/nasm.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  asm_out="${asm_out%__SOPHIE_CAPTURE_END__}"
+  if [ "$asm_out" != $'42\n7\n9\n' ]; then
+    echo "FAIL $arch baremetal-native-asm"
+    printf 'expected: [42\n7\n9\n]\n'
+    printf 'got: [%s]\n' "$asm_out"
     exit 1
   fi
   echo "ok $arch baremetal"
