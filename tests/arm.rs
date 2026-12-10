@@ -1129,3 +1129,21 @@ fn arm32_compiles_rnd() {
     let source = "10 PRINT RND(6);RND(100);RND(-6);RND()\n20 X=RND(10)\n30 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
+
+#[test]
+fn arm64_compiles_round_and_eval() {
+    let source = "10 PRINT ROUND(42);ROUND(12350,-2);ROUND(1234,2);EVAL(\"3*4+1\")\n20 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_compiles_round_and_eval() {
+    let source = "10 PRINT ROUND(42);ROUND(12350,-2);ROUND(1234,2);EVAL(\"3*4+1\")\n20 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm64_rejects_nonliteral_eval() {
+    let source = "10 A$=\"1+2\"\n20 PRINT EVAL(A$)\n30 END\n";
+    assert!(sophie_basic::arm::compile_program(source, ArmMode::Arm64).is_err());
+}

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
-use crate::parser::{parse_program, Program};
+use crate::parser::{parse_expression, parse_program, Program};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArmMode {
@@ -184,7 +184,7 @@ impl Compiler {
                         self.emit_word(word, format!("neg x{}, x{}", reg, reg));
                     }
                     ArmMode::Arm32 => {
-                        let word = 0xE260_0000 | (reg << 12) | reg;
+                        let word = 0xE260_0000 | (reg << 16) | (reg << 12);
                         self.emit_word(word, format!("rsb r{}, r{}, #0", reg, reg));
                     }
                 }
@@ -334,7 +334,7 @@ impl Compiler {
                             format!("neg x{}, x{}", reg, reg),
                         ),
                         ArmMode::Arm32 => self.emit_word(
-                            0xE260_0000 | (reg << 12) | reg,
+                            0xE260_0000 | (reg << 16) | (reg << 12),
                             format!("rsb r{}, r{}, #0", reg, reg),
                         ),
                     }
@@ -383,6 +383,27 @@ impl Compiler {
                         return Err(BasicError::new("ARM compiler: RND takes 0 or 1 args"));
                     }
                     self.emit_rnd(args.first(), reg)?;
+                    return Ok(());
+                }
+                if upper == "ROUND" {
+                    self.emit_round(args, reg)?;
+                    return Ok(());
+                }
+                if upper == "EVAL" {
+                    if args.len() != 1 {
+                        return Err(BasicError::new("ARM compiler: EVAL takes 1 arg"));
+                    }
+                    match &args[0] {
+                        Expr::Str(text) => {
+                            let parsed = parse_expression(text)?;
+                            self.emit_expr(&parsed, reg)?;
+                        }
+                        _ => {
+                            return Err(BasicError::new(
+                                "ARM compiler: EVAL requires a string literal",
+                            ))
+                        }
+                    }
                     return Ok(());
                 }
                 if upper == "VAL" {
@@ -4226,6 +4247,99 @@ impl Compiler {
             }
         }
         self.place_label(done_label);
+        self.temp_cursor = saved_cursor;
+        Ok(())
+    }
+
+    fn emit_neg_reg(&mut self, reg: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xCB00_0000 | (reg << 16) | (0x1F << 5) | reg,
+                format!("neg x{}, x{}", reg, reg),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE260_0000 | (reg << 16) | (reg << 12),
+                format!("rsb r{}, r{}, #0", reg, reg),
+            ),
+        }
+        Ok(())
+    }
+
+    fn emit_round(&mut self, args: &[Expr], reg: u32) -> Result<()> {
+        if args.len() == 1 {
+            // ROUND(x) rounds half away from zero; identity for integers.
+            return self.emit_expr(&args[0], reg);
+        }
+        if args.len() != 2 {
+            return Err(BasicError::new("ARM compiler: ROUND takes 1 or 2 args"));
+        }
+        let saved_cursor = self.temp_cursor;
+        let x_slot = self.temp_base + self.temp_cursor;
+        let q_slot = x_slot + 1;
+        self.temp_cursor += 2;
+        let identity_label = self.new_label();
+        let loop_label = self.new_label();
+        let loop_done = self.new_label();
+        let skip_neg = self.new_label();
+        let round_up = self.new_label();
+        let q_dec = self.new_label();
+        let result_label = self.new_label();
+        let done_label = self.new_label();
+
+        self.emit_expr(&args[0], 0)?;
+        self.emit_store(0, x_slot)?;
+        self.emit_expr(&args[1], 0)?; // places
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(0xA, identity_label); // ge => identity for integers
+        self.emit_neg_reg(0)?; // kk = -places in r0
+        self.emit_move(2, 0)?; // kk in r2
+        self.emit_imm(1, 1)?; // f = 1 in r1
+        self.place_label(loop_label);
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0xD, loop_done); // le
+        self.emit_imm(3, 10)?;
+        self.emit_binop(BinOp::Mul, 1, 3)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_branch(loop_label);
+        self.place_label(loop_done);
+        // q = x / f (truncating)
+        self.emit_load(0, x_slot)?;
+        self.emit_binop(BinOp::IDiv, 0, 1)?;
+        self.emit_store(0, q_slot)?;
+        // rem = x % f in r0 -> r2, made absolute
+        self.emit_load(0, x_slot)?;
+        self.emit_binop(BinOp::Mod, 0, 1)?;
+        self.emit_move(2, 0)?;
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0xA, skip_neg); // ge
+        self.emit_neg_reg(2)?;
+        self.place_label(skip_neg);
+        self.emit_imm(3, 2)?;
+        self.emit_binop(BinOp::Mul, 2, 3)?; // 2*|rem|
+        self.emit_cmp_reg(2, 1);
+        self.emit_bcond_label(0xA, round_up); // ge => round half away from zero
+        self.emit_load(0, q_slot)?;
+        self.emit_branch(result_label);
+        self.place_label(round_up);
+        self.emit_load(0, q_slot)?;
+        self.emit_load(3, x_slot)?;
+        self.emit_cmp_imm(3, 0);
+        self.emit_bcond_label(0xB, q_dec); // lt
+        self.emit_add_imm(0, 0, 1)?;
+        self.emit_branch(result_label);
+        self.place_label(q_dec);
+        self.emit_sub_imm(0, 0, 1)?;
+        self.place_label(result_label);
+        self.emit_store(0, q_slot)?;
+        self.emit_load(0, q_slot)?;
+        self.emit_binop(BinOp::Mul, 0, 1)?; // q * f
+        self.emit_branch(done_label);
+        self.place_label(identity_label);
+        self.emit_load(0, x_slot)?;
+        self.place_label(done_label);
+        if reg != 0 {
+            self.emit_move(reg, 0)?;
+        }
         self.temp_cursor = saved_cursor;
         Ok(())
     }
