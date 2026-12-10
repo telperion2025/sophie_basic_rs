@@ -21,7 +21,7 @@ use alloc::{
 type HashMap<K, V> = BTreeMap<K, V>;
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
-use crate::cpu::{assemble_6502, Cpu, Mos6502};
+use crate::cpu::{assemble_6502, assemble_z80, Cpu, Mos6502, Z80};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::platform::{ConsoleIO, FileError, FileIO};
@@ -402,6 +402,7 @@ impl ConsoleIO for QueueConsole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AsmCpu {
     M6502,
+    Z80,
 }
 
 pub struct Runtime<'a> {
@@ -879,16 +880,20 @@ impl<'a> Runtime<'a> {
                     None => {
                         let current = match self.asm_cpu {
                             Some(AsmCpu::M6502) => "6502",
+                            Some(AsmCpu::Z80) => "Z80",
                             None => "none",
                         };
                         self.console.write(format!("CPU {current}\n").as_bytes());
                     }
                     Some(n) if n == "?" || n == "LIST" => {
-                        self.console.write(b"CPUs: 6502\n");
+                        self.console.write(b"CPUs: 6502 Z80\n");
                     }
                     Some(n) => match n {
                         "6502" | "6502A" => {
                             self.asm_cpu = Some(AsmCpu::M6502);
+                        }
+                        "Z80" | "Z80A" => {
+                            self.asm_cpu = Some(AsmCpu::Z80);
                         }
                         _ => return Err(BasicError::new("Bad CPU")),
                     },
@@ -913,7 +918,12 @@ impl<'a> Runtime<'a> {
                     Some(expr) => self.eval(expr)?.as_int()?,
                     None => self.p_percent,
                 };
-                let bytes = assemble_6502(lines, target as u16).map_err(BasicError::new)?;
+                let bytes = match self.asm_cpu {
+                    Some(AsmCpu::M6502) => assemble_6502(lines, target as u16),
+                    Some(AsmCpu::Z80) => assemble_z80(lines, target as u16),
+                    None => unreachable!("checked above"),
+                }
+                .map_err(BasicError::new)?;
                 for (offset, byte) in bytes.iter().enumerate() {
                     let index = (target as usize + offset) & 0xFFFF;
                     self.mem[index] = *byte;
@@ -1590,14 +1600,40 @@ impl<'a> Runtime<'a> {
     }
 
     fn run_native_code(&mut self, addr: i64) -> Result<u8> {
-        if self.asm_cpu.is_none() {
+        let Some(kind) = self.asm_cpu else {
             return Err(BasicError::new("No CPU selected"));
-        }
+        };
+        // Execute until RTS/RET reaches a sentinel halt instruction planted
+        // at 0xFFFE (the byte there is restored afterwards).
         let memory = core::mem::replace(&mut self.mem, vec![0; 65536]);
-        let mut cpu = Mos6502::with_memory(memory, addr as u16);
-        cpu.run(1_000_000);
-        let result = cpu.a;
-        self.mem = cpu.into_memory();
+        let result = match kind {
+            AsmCpu::M6502 => {
+                let mut cpu = Mos6502::with_memory(memory, addr as u16);
+                let saved = cpu.read(0xFFFE);
+                cpu.write(0xFFFE, 0x00); // BRK
+                cpu.stack_push(0xFF);
+                cpu.stack_push(0xFE);
+                cpu.run(1_000_000);
+                let result = cpu.a;
+                let mut mem = cpu.into_memory();
+                mem[0xFFFE] = saved;
+                self.mem = mem;
+                result
+            }
+            AsmCpu::Z80 => {
+                let mut cpu = Z80::with_memory(memory, addr as u16);
+                let saved = cpu.read(0xFFFE);
+                cpu.write(0xFFFE, 0x76); // HALT
+                cpu.stack_push(0xFF);
+                cpu.stack_push(0xFE);
+                cpu.run(1_000_000);
+                let result = cpu.a;
+                let mut mem = cpu.into_memory();
+                mem[0xFFFE] = saved;
+                self.mem = mem;
+                result
+            }
+        };
         Ok(result)
     }
 

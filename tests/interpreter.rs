@@ -305,6 +305,51 @@ fn poke_and_peek_indirection() {
 }
 
 #[test]
+fn asm_and_call_z80() {
+    let source = r#"
+10 CPU Z80
+20 C=P%
+30 ASM
+40 LD A,65
+50 LD ($1000),A
+60 RET
+70 ENDASM
+80 CALL C
+90 PRINT ?&1000
+100 END
+"#;
+    assert_eq!(run(source), "        65\n");
+}
+
+#[test]
+fn asm_labels_loop_z80() {
+    let source = r#"
+10 CPU Z80
+20 C=P%
+30 ASM
+40 LD A,0
+50 LD (0x1000),A
+60 loop: INC A
+70 LD (0x1000),A
+80 CP 3
+90 JR NZ,loop
+100 RET
+110 ENDASM
+120 CALL C
+130 PRINT ?&1000
+140 PRINT USR(C)
+150 END
+"#;
+    assert_eq!(run(source), "         3\n         3\n");
+}
+
+#[test]
+fn cpu_z80_statement() {
+    assert_eq!(run("10 CPU Z80\n20 CPU\n"), "CPU Z80\n");
+    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 Z80\n");
+}
+
+#[test]
 fn reports_errors_with_line() {
     let error = run_source("10 PRINT 1/0\n", Vec::new()).unwrap_err();
     assert_eq!(error.line, Some(10));

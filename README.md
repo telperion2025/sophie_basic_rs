@@ -61,8 +61,8 @@ Not yet implemented:
 - events, graphics, sound
 - full native ARM ABI: string params/ops, more output-parameter forms, and native `CALL`
 - float formatting
-- CPU cabinet / emulation backends beyond the 6502 core (`Z80`/`8086`/`ARM` emulation, native-code `CALL`)
-- inline assembler beyond the 6502 subset (`ASM`/`CPU`/`USR`/`?&`/`!&` hosted support exists for 6502 only)
+- CPU cabinet / emulation backends beyond the 6502/Z80 cores (`8086`/`ARM` emulation, native-code `CALL`)
+- inline assembler beyond the 6502/Z80 subsets (`ASM`/`CPU`/`USR`/`?&`/`!&` hosted support exists for 6502 and Z80 only)
 - SOPHIE libraries
 - REPL
 - `no_std` / baremetal platform layer
