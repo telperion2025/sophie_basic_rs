@@ -201,6 +201,22 @@ fn private_stores_are_per_definition() {
 }
 
 #[test]
+fn console_io_queue_round_trip() {
+    use sophie_basic::platform::ConsoleIO;
+    use sophie_basic::runtime::{QueueConsole, Runtime};
+
+    let mut console = QueueConsole::new(vec!["x".to_string()]);
+    console.write(b"hi");
+    assert_eq!(console.read_line(), Some("x".to_string()));
+    assert_eq!(console.read_line(), None);
+    assert_eq!(console.into_output(), "hi");
+
+    let program = sophie_basic::parse_program("10 INPUT A\n20 PRINT A\n").unwrap();
+    let runtime = Runtime::with_console(&program, QueueConsole::new(vec!["7".to_string()]));
+    assert_eq!(runtime.run().unwrap(), "         7\n");
+}
+
+#[test]
 fn reports_errors_with_line() {
     let error = run_source("10 PRINT 1/0\n", Vec::new()).unwrap_err();
     assert_eq!(error.line, Some(10));

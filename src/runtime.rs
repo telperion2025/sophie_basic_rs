@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
-use crate::platform::{FileError, FileIO};
+use crate::platform::{ConsoleIO, FileError, FileIO};
 use crate::value::{compare, format_number, Value};
 
 #[derive(Debug, Clone)]
@@ -158,12 +158,40 @@ impl FileIO for StdFiles {
     }
 }
 
+/// Hosted console backed by an injected input queue and an output buffer.
+pub struct QueueConsole {
+    input: VecDeque<String>,
+    output: Vec<u8>,
+}
+
+impl QueueConsole {
+    pub fn new(input: Vec<String>) -> Self {
+        Self {
+            input: input.into(),
+            output: Vec::new(),
+        }
+    }
+
+    pub fn into_output(self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+}
+
+impl ConsoleIO for QueueConsole {
+    fn write(&mut self, bytes: &[u8]) {
+        self.output.extend_from_slice(bytes);
+    }
+
+    fn read_line(&mut self) -> Option<String> {
+        self.input.pop_front()
+    }
+}
+
 pub struct Runtime<'a> {
     program: &'a Program,
     vars: HashMap<String, Value>,
     arrays: HashMap<String, Array>,
-    input: VecDeque<String>,
-    output: String,
+    console: QueueConsole,
     rng: u64,
     steps: usize,
     functions: HashMap<String, FunctionDef>,
@@ -184,12 +212,15 @@ pub struct Runtime<'a> {
 
 impl<'a> Runtime<'a> {
     pub fn new(program: &'a Program, input: Vec<String>) -> Self {
+        Self::with_console(program, QueueConsole::new(input))
+    }
+
+    pub fn with_console(program: &'a Program, console: QueueConsole) -> Self {
         let mut runtime = Self {
             program,
             vars: HashMap::new(),
             arrays: HashMap::new(),
-            input: input.into(),
-            output: String::new(),
+            console,
             rng: 0x5EED_1234_ABCD_0001,
             steps: 0,
             functions: HashMap::new(),
@@ -281,11 +312,11 @@ impl<'a> Runtime<'a> {
 
     pub fn run(mut self) -> Result<String> {
         if self.program.lines.is_empty() {
-            return Ok(self.output);
+            return Ok(self.console.into_output());
         }
         let flow = self.exec_lines(0, self.program.lines.len(), false)?;
         match flow {
-            Flow::End | Flow::Next | Flow::Return => Ok(self.output),
+            Flow::End | Flow::Next | Flow::Return => Ok(self.console.into_output()),
             Flow::Goto(line) => Err(BasicError::at(format!("No such line {}", line), line)),
             Flow::Exit(kind) => Err(BasicError::new(format!("EXIT {} outside loop", kind))),
         }
@@ -363,7 +394,7 @@ impl<'a> Runtime<'a> {
             Stmt::Nop => Ok(Flow::Next),
             Stmt::Print { items, newline } => {
                 let text = self.render_print(items, *newline)?;
-                self.output.push_str(&text);
+                self.console.write(text.as_bytes());
                 Ok(Flow::Next)
             }
             Stmt::PrintHash {
@@ -580,8 +611,8 @@ impl<'a> Runtime<'a> {
             Stmt::Input(names) => {
                 for name in names {
                     let raw = self
-                        .input
-                        .pop_front()
+                        .console
+                        .read_line()
                         .ok_or_else(|| BasicError::new("End of input"))?;
                     let value = if name.ends_with('$') {
                         Value::Str(raw)

@@ -132,8 +132,8 @@ into a runnable QEMU `virt` image (panic handler, bump allocator, PL011
 output, FP/SIMD enabled at entry);
 `src/platform.rs` defines the console/file traits forming the platform
 boundary; the hosted runtime implements file I/O behind `FileIO`
-(`StdFiles`), while console input/output already go through an injected
-input queue and accumulated output string.
+(`StdFiles`) and console I/O behind `ConsoleIO` (`QueueConsole`, an injected
+input queue plus accumulated output buffer).
 
 ## Roadmap
 
