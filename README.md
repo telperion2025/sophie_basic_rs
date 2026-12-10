@@ -133,7 +133,8 @@ into runnable QEMU images executing an interpreted program (AArch64 `virt`
 and Cortex-M `mps2-an385`; panic handler, bump allocator, UART output,
 FP/SIMD enabled at entry);
 `src/platform.rs` defines the console/file traits forming the platform
-boundary; the hosted runtime implements file I/O behind `FileIO`
+boundary, and `src/cpu.rs` defines the CPU emulation trait with a MOS 6502
+core for non-ARM targets; the hosted runtime implements file I/O behind `FileIO`
 (`StdFiles`) and console I/O behind `ConsoleIO` (`QueueConsole`, an injected
 input queue plus accumulated output buffer).
 
