@@ -1,0 +1,2 @@
+10 A$=GET$:B=GET:C$=INKEY$
+20 PRINT A$;B;C$

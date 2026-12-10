@@ -32,7 +32,10 @@ fn runtime_runs_on_custom_console() {
     let output = Runtime::with_console_io(&program, console).run().unwrap();
     // Rendering consoles buffer no output of their own.
     assert_eq!(output, "");
-    assert_eq!(String::from_utf8_lossy(&captured.borrow()), "        42\n");
+    assert_eq!(
+        String::from_utf8_lossy(&captured.borrow()),
+        "?         42\n"
+    );
 }
 
 fn run(source: &str) -> String {
@@ -51,7 +54,8 @@ fn prints_arithmetic_and_strings() {
 fn variables_and_suffixes() {
     assert_eq!(
         run("10 A=2:B=3\n20 S$=\"SOPHIE\"\n30 PRINT A+B;S$\n40 N%=3.9\n50 PRINT N%\n"),
-        "         5SOPHIE\n         3\n"
+        // % variables round half-up (3.9 -> 4), as in the original.
+        "         5SOPHIE\n         4\n"
     );
 }
 
@@ -138,7 +142,8 @@ fn input_values() {
 30 PRINT A;B$
 "#;
     let output = run_source(source, vec!["7".into(), "hello".into()]).unwrap();
-    assert_eq!(output, "         7hello\n");
+    // Each physical line read is preceded by the "? " marker.
+    assert_eq!(output, "? ?          7hello\n");
 }
 
 #[test]
@@ -248,7 +253,7 @@ fn console_io_queue_round_trip() {
 
     let program = sophie_basic::parse_program("10 INPUT A\n20 PRINT A\n").unwrap();
     let runtime = Runtime::with_console(&program, QueueConsole::new(vec!["7".to_string()]));
-    assert_eq!(runtime.run().unwrap(), "         7\n");
+    assert_eq!(runtime.run().unwrap(), "?          7\n");
 }
 
 #[test]

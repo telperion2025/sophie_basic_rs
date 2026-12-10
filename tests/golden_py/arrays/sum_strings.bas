@@ -1,0 +1,4 @@
+10 DIM S$(2)
+20 S$(0)="AB":S$(1)="CDE":S$(2)="F"
+30 PRINT SUM(S$())
+40 PRINT SUMLEN(S$())

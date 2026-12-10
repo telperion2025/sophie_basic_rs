@@ -1,0 +1,9 @@
+10 F=OPENOUT("v031.tmp")
+20 PUT#F,"A"+CHR$(13)+CHR$(10)+"B"+CHR$(10)+"C"
+30 CLOSE#F
+40 G=OPENIN("v031.tmp")
+50 GET#G,A$
+60 GET#G,B$
+70 GET#G,C$
+80 PRINT "[";A$;"][";B$;"][";C$;"]"
+90 CLOSE#G

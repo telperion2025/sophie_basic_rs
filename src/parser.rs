@@ -199,8 +199,20 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         }
         "FOR" => parse_for(tokens),
         "NEXT" => {
-            let tail = tokens.get(1).and_then(|t| t.ident()).map(str::to_string);
-            Ok(Stmt::Next(tail))
+            // NEXT [var[, var...]] - one Stmt::Next per variable is
+            // modelled as a single multi-var statement.
+            let mut vars = Vec::new();
+            let mut pos = 1;
+            while let Some(name) = tokens.get(pos).and_then(|t| t.ident()) {
+                vars.push(name.to_string());
+                pos += 1;
+                if tokens.get(pos).is_some_and(|t| t.is_sym(',')) {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            Ok(Stmt::Next(vars))
         }
         "WHILE" => Ok(Stmt::While(parse_all_expr(&tokens[1..])?)),
         "ENDWHILE" => Ok(Stmt::EndWhile),
@@ -214,6 +226,28 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "DIM" => parse_dim(&tokens[1..]),
         "INPUT" => parse_input(&tokens[1..]),
         "HW" => parse_hw_call(tokens),
+        "PTR" => {
+            if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
+                parse_ptr_hash_assign(tokens)
+            } else {
+                parse_assignment(tokens)
+            }
+        }
+        "BPUT" => parse_bput(tokens),
+        "GET" => {
+            if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
+                parse_get_hash(tokens)
+            } else {
+                parse_assignment(tokens)
+            }
+        }
+        "PUT" => {
+            if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
+                parse_put_hash(tokens)
+            } else {
+                parse_assignment(tokens)
+            }
+        }
         "LINE" => parse_line_input(tokens),
         "CLOSE" => parse_close(&tokens[1..]),
         "CPU" => parse_cpu(tokens),
@@ -483,7 +517,30 @@ fn parse_restore(tokens: &[Token]) -> Result<Stmt> {
 
 fn parse_on(tokens: &[Token]) -> Result<Stmt> {
     if !tokens.get(1).is_some_and(|t| t.is_ident("ERROR")) {
-        return Err(BasicError::new("Mistake"));
+        // ON expr GOTO/GOSUB target,...
+        let mut parser = Parser::new(&tokens[1..]);
+        let index = parser.parse_expr()?;
+        let keyword = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        let gosub = match keyword.as_str() {
+            "GOTO" => false,
+            "GOSUB" => true,
+            _ => return Err(BasicError::new("Mistake")),
+        };
+        let mut targets = Vec::new();
+        loop {
+            targets.push(parser.parse_expr()?);
+            if !parser.accept_sym(',') {
+                break;
+            }
+        }
+        return Ok(Stmt::OnDispatch {
+            index: Box::new(index),
+            gosub,
+            targets,
+        });
     }
     let mut pos = 2;
     if tokens.get(pos).is_some_and(|t| t.is_ident("OFF")) {
@@ -789,11 +846,36 @@ fn parse_for(tokens: &[Token]) -> Result<Stmt> {
 fn parse_dim(tokens: &[Token]) -> Result<Stmt> {
     let mut parser = Parser::new(tokens);
     let mut defs = Vec::new();
+    // BBC-style bare form: DIM name size[, name size...]
+    let first_name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    if !parser.peek().is_some_and(|t| t.is_sym('(')) {
+        let mut bare = Vec::new();
+        let mut name = first_name;
+        loop {
+            let size = parser.parse_expr()?;
+            bare.push((name, size));
+            if !parser.accept_sym(',') {
+                break;
+            }
+            name = parser
+                .next_ident()
+                .ok_or_else(|| BasicError::new("Mistake"))?
+                .to_ascii_uppercase();
+        }
+        return Ok(Stmt::DimBytes(bare));
+    }
     loop {
-        let name = parser
-            .next_ident()
-            .ok_or_else(|| BasicError::new("Mistake"))?
-            .to_ascii_uppercase();
+        let name = if defs.is_empty() {
+            first_name.clone()
+        } else {
+            parser
+                .next_ident()
+                .ok_or_else(|| BasicError::new("Mistake"))?
+                .to_ascii_uppercase()
+        };
         parser.expect_sym('(')?;
         let mut dims = Vec::new();
         loop {
@@ -890,6 +972,76 @@ fn parse_hw_call(tokens: &[Token]) -> Result<Stmt> {
     Ok(Stmt::HwCall(args))
 }
 
+fn parse_ptr_hash_assign(tokens: &[Token]) -> Result<Stmt> {
+    // tokens: PTR # channel = value
+    let mut parser = Parser::new(&tokens[2..]);
+    let channel = parser.parse_atom()?;
+    parser.expect_sym('=')?;
+    let value = parser.parse_expr()?;
+    Ok(Stmt::PtrHashAssign {
+        channel: Box::new(channel),
+        value: Box::new(value),
+    })
+}
+
+fn parse_bput(tokens: &[Token]) -> Result<Stmt> {
+    // BPUT#channel,byte[,byte...]
+    let mut parser = Parser::new(&tokens[1..]);
+    parser.expect_sym('#')?;
+    let channel = parser.parse_expr()?;
+    parser.expect_sym(',')?;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.push(parser.parse_expr()?);
+        if !parser.accept_sym(',') {
+            break;
+        }
+    }
+    Ok(Stmt::BputHash {
+        channel: Box::new(channel),
+        bytes,
+    })
+}
+
+fn parse_get_hash(tokens: &[Token]) -> Result<Stmt> {
+    // GET#channel,var$
+    let mut parser = Parser::new(&tokens[2..]);
+    let channel = parser.parse_expr()?;
+    parser.expect_sym(',')?;
+    let name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let mut indices = Vec::new();
+    if parser.accept_sym('(') {
+        loop {
+            indices.push(parser.parse_expr()?);
+            if parser.accept_sym(',') {
+                continue;
+            }
+            parser.expect_sym(')')?;
+            break;
+        }
+    }
+    Ok(Stmt::GetHash {
+        channel: Box::new(channel),
+        name,
+        indices,
+    })
+}
+
+fn parse_put_hash(tokens: &[Token]) -> Result<Stmt> {
+    // PUT#channel,string
+    let mut parser = Parser::new(&tokens[2..]);
+    let channel = parser.parse_expr()?;
+    parser.expect_sym(',')?;
+    let value = parser.parse_expr()?;
+    Ok(Stmt::PutHash {
+        channel: Box::new(channel),
+        value: Box::new(value),
+    })
+}
+
 fn parse_input(tokens: &[Token]) -> Result<Stmt> {
     let mut parser = Parser::new(tokens);
     let hash = parser.accept_sym('#');
@@ -900,19 +1052,46 @@ fn parse_input(tokens: &[Token]) -> Result<Stmt> {
     } else {
         None
     };
-    let mut names = Vec::new();
+    let mut names: Vec<(Option<String>, String, Vec<Expr>)> = Vec::new();
+    let mut prompt = String::new();
+    let mut has_prompt = false;
     while !parser.eof() {
-        if let Some(Token::Str(_)) = parser.peek() {
+        if let Some(Token::Str(s)) = parser.peek() {
+            prompt.push_str(s);
+            has_prompt = true;
             parser.pos += 1;
             parser.accept_sym(';');
+            continue;
+        }
+        if parser.accept_sym(',') || parser.accept_sym(';') {
             continue;
         }
         let name = parser
             .next_ident()
             .ok_or_else(|| BasicError::new("Mistake"))?
             .to_ascii_uppercase();
-        names.push(name);
-        if !parser.accept_sym(',') {
+        let mut indices = Vec::new();
+        if parser.accept_sym('(') {
+            loop {
+                indices.push(parser.parse_expr()?);
+                if parser.accept_sym(',') {
+                    continue;
+                }
+                parser.expect_sym(')')?;
+                break;
+            }
+        }
+        names.push((
+            if has_prompt {
+                Some(core::mem::take(&mut prompt))
+            } else {
+                None
+            },
+            name,
+            indices,
+        ));
+        has_prompt = false;
+        if !parser.accept_sym(',') && !parser.accept_sym(';') {
             break;
         }
     }
@@ -920,7 +1099,13 @@ fn parse_input(tokens: &[Token]) -> Result<Stmt> {
         return Err(BasicError::new("Mistake"));
     }
     if let Some(channel) = channel {
-        Ok(Stmt::InputHash { channel, names })
+        Ok(Stmt::InputHash {
+            channel,
+            names: names
+                .into_iter()
+                .map(|(_, name, indices)| (name, indices))
+                .collect(),
+        })
     } else {
         Ok(Stmt::Input(names))
     }
@@ -1184,10 +1369,12 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => {
                 self.pos += 1;
                 let mut upper = name.to_ascii_uppercase();
-                if upper == "EOF" && self.peek().is_some_and(|t| t.is_sym('#')) {
+                if matches!(upper.as_str(), "EOF" | "PTR" | "BGET" | "EXT")
+                    && self.peek().is_some_and(|t| t.is_sym('#'))
+                {
                     self.pos += 1;
                     let channel = self.parse_atom()?;
-                    return Ok(Expr::Call("EOF#".to_string(), vec![channel]));
+                    return Ok(Expr::Call(format!("{upper}#"), vec![channel]));
                 }
                 if upper == "FN" {
                     let next = self
@@ -1202,6 +1389,12 @@ impl<'a> Parser<'a> {
                         .ok_or_else(|| BasicError::new("Mistake"))?
                         .to_ascii_uppercase();
                     upper = format!("{}.{}", upper, member);
+                }
+                // Bare character-input builtins need no parentheses.
+                if matches!(upper.as_str(), "GET$" | "GET" | "INKEY$")
+                    && !self.peek().is_some_and(|t| t.is_sym('('))
+                {
+                    return Ok(Expr::Call(upper, Vec::new()));
                 }
                 if self.accept_sym('(') {
                     let mut args = Vec::new();

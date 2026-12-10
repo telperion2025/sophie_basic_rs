@@ -1,0 +1,13 @@
+10 p=NEW(Point)
+20 p.set(3,4)
+30 PRINT p.sum()
+40 END
+100 CLASS Point
+110 PUBLIC x,y
+120 SUB set(a,b)
+130 x=a:y=b
+140 ENDSUB
+150 FUNCTION sum()
+160 =x+y
+170 ENDFUNCTION
+180 ENDCLASS

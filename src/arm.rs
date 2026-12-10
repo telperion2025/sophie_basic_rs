@@ -5650,13 +5650,31 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             }
         }
         Stmt::Read(names) => c.emit_read(names),
-        Stmt::Input(names) => c.emit_input(names),
+        Stmt::Input(items) => {
+            // Native INPUT reads one line per variable; prompts and
+            // array-element targets are not modelled natively.
+            if items.iter().any(|(_, _, indices)| !indices.is_empty()) {
+                return Err(BasicError::new(
+                    "ARM compiler: INPUT array element not native yet",
+                ));
+            }
+            let names: Vec<String> = items.iter().map(|(_, name, _)| name.clone()).collect();
+            c.emit_input(&names)
+        }
         Stmt::PrintHash {
             channel,
             items,
             newline,
         } => c.emit_print_hash(channel, items, *newline),
-        Stmt::InputHash { channel, names } => c.emit_input_hash(channel, names),
+        Stmt::InputHash { channel, names } => {
+            if names.iter().any(|(_, indices)| !indices.is_empty()) {
+                return Err(BasicError::new(
+                    "ARM compiler: INPUT# array element not native yet",
+                ));
+            }
+            let plain: Vec<String> = names.iter().map(|(name, _)| name.clone()).collect();
+            c.emit_input_hash(channel, &plain)
+        }
         Stmt::CloseHash(channel) => c.emit_close_hash(channel),
         Stmt::OnError { handler, local: _ } => {
             // Native handlers are compile-time: LOCAL is accepted and
@@ -5810,7 +5828,7 @@ fn collect_native_slots(
             }
         }
         Stmt::InputHash { names, .. } => {
-            for name in names {
+            for (name, _) in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
                     if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
@@ -5824,7 +5842,7 @@ fn collect_native_slots(
                 }
             }
         }
-        Stmt::Read(names) | Stmt::Input(names) => {
+        Stmt::Read(names) => {
             for name in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
@@ -5841,6 +5859,21 @@ fn collect_native_slots(
         }
         Stmt::Swap(left, right) => {
             for name in [left, right] {
+                let key = name.to_ascii_uppercase();
+                if key.ends_with('$') {
+                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                        let base = *next_slot;
+                        e.insert(base);
+                        *next_slot += 2;
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    e.insert(*next_slot);
+                    *next_slot += 1;
+                }
+            }
+        }
+        Stmt::Input(items) => {
+            for (_, name, _) in items {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
                     if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {

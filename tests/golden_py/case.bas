@@ -1,0 +1,6 @@
+10 N=2
+20 CASE N OF
+30 WHEN 1:PRINT "one"
+40 WHEN 2,3:PRINT "two or three"
+50 OTHERWISE:PRINT "other"
+60 ENDCASE

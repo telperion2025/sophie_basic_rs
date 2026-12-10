@@ -20,7 +20,7 @@ pub mod library;
 pub use error::{BasicError, Result};
 pub use parser::{parse_program, Program};
 #[cfg(feature = "std")]
-pub use runtime::{run_file, run_file_with_input};
+pub use runtime::{run_file, run_file_capturing, run_file_with_input};
 pub use runtime::{run_program, run_source};
 pub use value::Value;
 

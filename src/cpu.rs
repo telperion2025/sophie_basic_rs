@@ -6300,6 +6300,819 @@ fn arm_encode_sized(
     Ok(encoded.len())
 }
 
+// ---- AArch64 assembler (subset, for native ASM blocks) ----
+//
+// Covers the instruction shapes typical in handwritten ASM snippets:
+// MOV/MOVZ/MOVK/MOVN, ADD/SUB/ADC/SBC/AND/ORR/EOR (imm + shifted
+// reg), CMP/CMN/TST, MUL/MADD/MSUB, LDR/STR (unsigned imm, unscaled,
+// pre/post-index, register offset, literal), LDRSB/LDRSH/LDRSW,
+// ADR/ADRP, B/BL/B.cond/CBZ/CBNZ, BR/BLR/RET, CLZ/REV/RBIT, SVC,
+// NOP, DB/DW/DD. Sizing is stable: MOV imm64 always emits
+// MOVZ+MOVK*3 (MOVK*1 for W), ADR always ADRP+ADD.
+
+const A64_BASES: &[&str] = &[
+    "MOV", "MOVZ", "MOVK", "MOVN", "ADD", "SUB", "ADC", "SBC", "AND", "ORR", "EOR", "CMP", "CMN",
+    "TST", "MUL", "MADD", "MSUB", "LDR", "STR", "LDRB", "STRB", "LDRH", "STRH", "LDRSB", "LDRSH",
+    "LDRSW", "B", "BL", "BR", "BLR", "RET", "CBZ", "CBNZ", "ADR", "ADRP", "CLZ", "REV", "RBIT",
+    "SVC", "NOP",
+];
+
+fn a64_reg(token: &str) -> Option<u32> {
+    match token {
+        "SP" | "WSP" | "XZR" | "WZR" => Some(31),
+        "FP" => Some(29),
+        "LR" => Some(30),
+        _ => {
+            let rest = token
+                .strip_prefix('X')
+                .or_else(|| token.strip_prefix('W'))?;
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            match rest.parse::<u32>() {
+                Ok(n) if n <= 30 => Some(n),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn a64_is_wide(token: &str) -> bool {
+    token.starts_with('X') || matches!(token, "SP" | "XZR" | "FP" | "LR")
+}
+
+fn a64_bitmask_decode(n: u32, immr: u32, imms: u32, size: u32) -> Option<u64> {
+    let x = (n << 6) | (!imms & 0x3F);
+    if x == 0 {
+        return None;
+    }
+    let len = 31 - x.leading_zeros() as i32;
+    if len < 1 {
+        return None;
+    }
+    let esize = 1u32 << len;
+    if esize > size {
+        return None;
+    }
+    let levels = esize - 1;
+    let s = imms & levels;
+    let r = immr & levels;
+    let welem: u64 = (((1u128 << (s + 1)) - 1) & ((1u128 << esize) - 1)) as u64;
+    let mask: u64 = if esize == 64 {
+        u64::MAX
+    } else {
+        (1u64 << esize) - 1
+    };
+    let elem = if r == 0 {
+        welem & mask
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & mask
+    };
+    let mut out = 0u64;
+    let mut shift = 0;
+    while shift < size {
+        out |= elem << shift;
+        shift += esize;
+    }
+    Some(out)
+}
+
+fn a64_encode_bitmask(value: u64, size: u32) -> Option<u32> {
+    // Brute-force search preferring larger element sizes.
+    for esize_log in [6i32, 5, 4, 3, 2, 1].iter() {
+        let esize = 1u32 << *esize_log;
+        if esize > size {
+            continue;
+        }
+        for n in [0u32, 1] {
+            for immr in 0..64u32 {
+                for imms in 0..64u32 {
+                    if let Some(v) = a64_bitmask_decode(n, immr, imms, size) {
+                        if v == value {
+                            return Some((n << 22) | (immr << 16) | (imms << 10));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum A64Mem {
+    Unsigned {
+        rn: u32,
+        offset: i64,
+    },
+    Unscaled {
+        rn: u32,
+        offset: i64,
+        idx: u32,
+    }, // idx: 0 unscaled, 1 post, 3 pre
+    RegOffset {
+        rn: u32,
+        rm: u32,
+        option: u32,
+        s: u32,
+    },
+    Literal {
+        target: i64,
+    },
+}
+
+struct A64Parsed {
+    label: Option<alloc::string::String>,
+    base: alloc::string::String,
+    cond: u32,
+    s_flag: bool,
+    ops: alloc::vec::Vec<alloc::string::String>,
+    directive: Option<u32>,
+    mnemonic: alloc::string::String,
+}
+
+fn a64_split_mnemonic(token: &str) -> Option<(alloc::string::String, u32, bool)> {
+    if let Some(cond_name) = token.strip_prefix("B.") {
+        let cond = arm_cond_code(cond_name)?;
+        return Some(("B.cond".to_string(), cond, false));
+    }
+    if A64_BASES.contains(&token) {
+        return Some((token.to_string(), 0xE, false));
+    }
+    if let Some(rest) = token.strip_suffix('S') {
+        if A64_BASES.contains(&rest) {
+            return Some((rest.to_string(), 0xE, true));
+        }
+    }
+    None
+}
+
+fn a64_parse_shift(
+    text: &str,
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+) -> Result<(u32, u32), alloc::string::String> {
+    // Returns (shift_type, amount) for LSL/LSR/ASR/ROR #imm operands.
+    for (name, typ) in [("LSL", 0u32), ("LSR", 1), ("ASR", 2), ("ROR", 3)] {
+        if let Some(rest) = text.strip_prefix(name) {
+            let digits = rest.strip_prefix('#').ok_or_else(|| a64_bad(text))?;
+            let amount = arm_value(digits, labels)?;
+            if !(0..=63).contains(&amount) {
+                return Err(a64_bad(text));
+            }
+            return Ok((typ, amount as u32));
+        }
+    }
+    Err(a64_bad(text))
+}
+
+fn a64_bad(mnemonic: &str) -> alloc::string::String {
+    alloc::format!("bad operands for {mnemonic}")
+}
+
+fn a64_parse_mem(
+    ops: &[alloc::string::String],
+    idx: usize,
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+    mnemonic: &str,
+    scale: u32,
+) -> Result<(A64Mem, usize), alloc::string::String> {
+    let err = || a64_bad(mnemonic);
+    let first = ops.get(idx).ok_or_else(err)?.clone();
+    if !first.starts_with('[') {
+        // Literal form: bare label/number operand.
+        let target = arm_value(&first, labels)?;
+        return Ok((A64Mem::Literal { target }, 1));
+    }
+    let (inner, trailing) = {
+        let close = first.find(']').ok_or_else(err)?;
+        (first[1..close].to_string(), first[close + 1..].to_string())
+    };
+    let parts = a_split_top(&inner);
+    let rn = a64_reg(&parts[0]).ok_or_else(err)?;
+    let post = ops.len() > idx + 1;
+    if post {
+        // [Rn], #imm  (post-indexed, unscaled form)
+        let off_text = &ops[idx + 1];
+        let digits = off_text.strip_prefix('#').ok_or_else(err)?;
+        let offset = arm_value(digits, labels)?;
+        if !(-256..=255).contains(&offset) {
+            return Err(err());
+        }
+        return Ok((A64Mem::Unscaled { rn, offset, idx: 1 }, 2));
+    }
+    let wb = trailing == "!";
+    if !trailing.is_empty() && !wb {
+        return Err(err());
+    }
+    if parts.len() == 1 {
+        return Ok((A64Mem::Unsigned { rn, offset: 0 }, 1));
+    }
+    let off_text = &parts[1];
+    if let Some(digits) = off_text.strip_prefix('#') {
+        let offset = arm_value(digits, labels)?;
+        if wb {
+            if !(-256..=255).contains(&offset) {
+                return Err(err());
+            }
+            return Ok((A64Mem::Unscaled { rn, offset, idx: 3 }, 1));
+        }
+        if offset < 0 {
+            if !(-256..=255).contains(&offset) {
+                return Err(err());
+            }
+            return Ok((A64Mem::Unscaled { rn, offset, idx: 0 }, 1));
+        }
+        return Ok((A64Mem::Unsigned { rn, offset }, 1));
+    }
+    // Register offset: [Rn, Rm] or [Rn, Rm, LSL #amount] where the
+    // amount is 0 or the access-size log2 (the S bit). Extend forms
+    // are not in the subset.
+    if off_text.starts_with('-') {
+        return Err(err());
+    }
+    let rm_token = off_text.strip_prefix('+').unwrap_or(off_text);
+    let rm = a64_reg(rm_token).ok_or_else(err)?;
+    let option = 3u32; // UXTX / LSL
+    let mut s = 0u32;
+    if parts.len() > 2 {
+        let shift_text = &parts[2];
+        if let Some(rest) = shift_text.strip_prefix("LSL") {
+            let amount = if rest.is_empty() {
+                0
+            } else {
+                let digits = rest.strip_prefix('#').ok_or_else(err)?;
+                arm_value(digits, labels)?
+            };
+            if amount == 0 {
+                s = 0;
+            } else if amount == scale as i64 {
+                s = 1;
+            } else {
+                return Err(err());
+            }
+        } else {
+            return Err(err());
+        }
+    }
+    if wb {
+        return Err(err());
+    }
+    Ok((A64Mem::RegOffset { rn, rm, option, s }, 1))
+}
+
+fn a64_encode(
+    base: &str,
+    cond: u32,
+    s_flag: bool,
+    ops: &[alloc::string::String],
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+    pc: u32,
+) -> Result<alloc::vec::Vec<u32>, alloc::string::String> {
+    let err = || a64_bad(base);
+    let reg = |i: usize| -> Result<u32, alloc::string::String> {
+        ops.get(i).and_then(|t| a64_reg(t)).ok_or_else(&err)
+    };
+    let reg_wide = |i: usize| -> bool { ops.get(i).is_some_and(|t| a64_is_wide(t)) };
+    let val = |i: usize| -> Result<i64, alloc::string::String> {
+        let text = ops.get(i).ok_or_else(&err)?;
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        arm_value(digits, labels)
+    };
+    let mut words: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    match base {
+        "NOP" => {
+            if !ops.is_empty() {
+                return Err(err());
+            }
+            words.push(0xD503_201F);
+        }
+        "RET" => {
+            let rn = if ops.is_empty() {
+                30
+            } else if ops.len() == 1 {
+                reg(0)?
+            } else {
+                return Err(err());
+            };
+            words.push(0xD65F_0000 | (rn << 5));
+        }
+        "BR" | "BLR" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            let base_word: u32 = if base == "BR" {
+                0xD61F_0000
+            } else {
+                0xD63F_0000
+            };
+            words.push(base_word | (reg(0)? << 5));
+        }
+        "B" | "BL" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            let delta = val(0)? - pc as i64;
+            if delta % 4 != 0 || !(-(1i64 << 27)..(1i64 << 27)).contains(&delta) {
+                return Err(err());
+            }
+            let base_word: u32 = if base == "B" {
+                0x1400_0000
+            } else {
+                0x9400_0000
+            };
+            words.push(base_word | ((delta >> 2) as u32 & 0x3FF_FFFF));
+        }
+        "B.cond" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            let delta = val(0)? - pc as i64;
+            if delta % 4 != 0 || !(-(1i64 << 20)..(1i64 << 20)).contains(&delta) {
+                return Err(err());
+            }
+            words.push(0x5400_0000 | (((delta >> 2) as u32 & 0x7FFFF) << 5) | cond);
+        }
+        "CBZ" | "CBNZ" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let delta = val(1)? - pc as i64;
+            if delta % 4 != 0 || !(-(1i64 << 20)..(1i64 << 20)).contains(&delta) {
+                return Err(err());
+            }
+            let wide = reg_wide(0);
+            let base_word: u32 = match (wide, base) {
+                (true, "CBZ") => 0xB400_0000,
+                (true, _) => 0xB500_0000,
+                (false, "CBZ") => 0x3400_0000,
+                _ => 0x3500_0000,
+            };
+            words.push(base_word | (((delta >> 2) as u32 & 0x7FFFF) << 5) | reg(0)?);
+        }
+        "ADR" | "ADRP" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let target = val(1)? as u64;
+            let page_delta = ((target & !0xFFF) as i64) - ((pc as u64 & !0xFFF) as i64);
+            let page = page_delta >> 12;
+            if !(-(1i64 << 20)..(1i64 << 20)).contains(&page) {
+                return Err(err());
+            }
+            let imm21 = page as u32 & 0x1F_FFFF;
+            words.push(
+                0x9000_0000 | (((imm21 >> 2) & 0x3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd,
+            );
+            if base == "ADR" {
+                let low = (target & 0xFFF) as u32;
+                words.push(0x9100_0000 | (low << 10) | (rd << 5) | rd);
+            }
+        }
+        "MOV" => {
+            if ops.len() < 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let wide = reg_wide(0);
+            if let Some(rm) = ops.get(1).and_then(|t| a64_reg(t)) {
+                if ops.len() != 2 {
+                    return Err(err());
+                }
+                // MOV (register) = ORR Rd, XZR, Rm
+                let base_word: u32 = if wide { 0xAA00_0000 } else { 0x2A00_0000 };
+                words.push(base_word | (rm << 16) | (31 << 5) | rd);
+            } else {
+                let value = val(1)? as u64;
+                let value = if wide { value } else { value & 0xFFFF_FFFF };
+                let chunks = if wide { 4 } else { 2 };
+                for chunk in 0..chunks {
+                    let imm16 = ((value >> (16 * chunk)) & 0xFFFF) as u32;
+                    let base_word: u32 = match (wide, chunk) {
+                        (true, 0) => 0xD280_0000,
+                        (true, _) => 0xF280_0000,
+                        (false, 0) => 0x5280_0000,
+                        _ => 0x7280_0000,
+                    };
+                    words.push(base_word | ((chunk as u32) << 21) | (imm16 << 5) | rd);
+                }
+            }
+        }
+        "MOVZ" | "MOVK" | "MOVN" => {
+            if ops.len() != 2 && ops.len() != 3 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let wide = reg_wide(0);
+            let imm16 = (val(1)? & 0xFFFF) as u32;
+            let mut hw = 0u32;
+            if ops.len() == 3 {
+                let shift_text = &ops[2];
+                let (typ, amount) = a64_parse_shift(shift_text, labels)?;
+                if typ != 0 || amount % 16 != 0 || amount > if wide { 48 } else { 16 } {
+                    return Err(err());
+                }
+                hw = amount / 16;
+            }
+            let base_word: u32 = match (base, wide) {
+                ("MOVZ", true) => 0xD280_0000,
+                ("MOVZ", false) => 0x5280_0000,
+                ("MOVK", true) => 0xF280_0000,
+                ("MOVK", false) => 0x7280_0000,
+                (_, true) => 0x9280_0000,
+                _ => 0x1280_0000,
+            };
+            words.push(base_word | (hw << 21) | (imm16 << 5) | rd);
+        }
+        "ADD" | "SUB" | "ADC" | "SBC" | "AND" | "ORR" | "EOR" | "CMP" | "CMN" | "TST" => {
+            let is_test = matches!(base, "CMP" | "CMN" | "TST");
+            let (rd, rn, op_idx) = if is_test {
+                (
+                    31u32,
+                    if ops.is_empty() {
+                        return Err(err());
+                    } else {
+                        reg(0)?
+                    },
+                    1usize,
+                )
+            } else {
+                if ops.len() < 3 {
+                    return Err(err());
+                }
+                (reg(0)?, reg(1)?, 2usize)
+            };
+            let wide = reg_wide(0);
+            let size_bits: u32 = if wide { 1 << 31 } else { 0 };
+            let op_name = match base {
+                "CMP" => "SUB",
+                "CMN" => "ADD",
+                "TST" => "AND",
+                other => other,
+            };
+            let s_bit = s_flag || is_test;
+            let op2_text = ops.get(op_idx).ok_or_else(&err)?.clone();
+            if let Some(digits) = op2_text.strip_prefix('#') {
+                let value = arm_value(digits, labels)?;
+                match op_name {
+                    "ADD" | "SUB" => {
+                        // Optional ,LSL #12 as next operand.
+                        let (imm12, sh) = if ops.len() > op_idx + 1 {
+                            let (typ, amount) = a64_parse_shift(&ops[op_idx + 1], labels)?;
+                            if typ != 0 || amount != 12 {
+                                return Err(err());
+                            }
+                            if value < 0 || value & 0xFFF != 0 || (value >> 12) > 0xFFF {
+                                return Err(err());
+                            }
+                            ((value >> 12) as u32, 1u32)
+                        } else {
+                            if !(0..=0xFFF).contains(&value) {
+                                return Err(err());
+                            }
+                            (value as u32, 0u32)
+                        };
+                        let base_word: u32 = match (op_name, wide, s_bit) {
+                            ("ADD", true, true) => 0xB100_0000,
+                            ("ADD", true, false) => 0x9100_0000,
+                            ("ADD", false, true) => 0x3100_0000,
+                            ("ADD", false, false) => 0x1100_0000,
+                            ("SUB", true, true) => 0xF100_0000,
+                            ("SUB", true, false) => 0xD100_0000,
+                            ("SUB", false, true) => 0x7100_0000,
+                            _ => 0x5100_0000,
+                        };
+                        words.push(base_word | (sh << 22) | (imm12 << 10) | (rn << 5) | rd);
+                    }
+                    "ADC" | "SBC" => return Err(err()),
+                    _ => {
+                        let size = if wide { 64 } else { 32 };
+                        let enc = a64_encode_bitmask(
+                            value as u64 & if wide { u64::MAX } else { 0xFFFF_FFFF },
+                            size,
+                        )
+                        .ok_or_else(&err)?;
+                        let base_word: u32 = match (op_name, wide, s_bit) {
+                            ("AND", true, true) => 0xF200_0000,
+                            ("AND", true, false) => 0x9200_0000,
+                            ("AND", false, true) => 0x7200_0000,
+                            ("AND", false, false) => 0x1200_0000,
+                            ("ORR", true, _) => 0xB200_0000,
+                            ("ORR", false, _) => 0x3200_0000,
+                            ("EOR", true, _) => 0xD200_0000,
+                            ("EOR", false, _) => 0x5200_0000,
+                            _ => 0x9200_0000,
+                        };
+                        words.push(base_word | enc | (rn << 5) | rd);
+                    }
+                }
+            } else {
+                let rm = a64_reg(&op2_text).ok_or_else(&err)?;
+                let (shift_type, shift_amt) = if ops.len() > op_idx + 1 {
+                    a64_parse_shift(&ops[op_idx + 1], labels)?
+                } else {
+                    (0, 0)
+                };
+                if shift_amt > if wide { 63 } else { 31 } {
+                    return Err(err());
+                }
+                let base_word: u32 = match (op_name, wide, s_bit) {
+                    ("ADD", true, true) => 0xAB00_0000,
+                    ("ADD", true, false) => 0x8B00_0000,
+                    ("ADD", false, true) => 0x2B00_0000,
+                    ("ADD", false, false) => 0x0B00_0000,
+                    ("SUB", true, true) => 0xEB00_0000,
+                    ("SUB", true, false) => 0xCB00_0000,
+                    ("SUB", false, true) => 0x6B00_0000,
+                    ("SUB", false, false) => 0x4B00_0000,
+                    ("ADC", true, _) => 0x9A00_0000,
+                    ("ADC", false, _) => 0x1A00_0000,
+                    ("SBC", true, _) => 0xDA00_0000,
+                    ("SBC", false, _) => 0x5A00_0000,
+                    ("AND", true, true) => 0xEA00_0000,
+                    ("AND", true, false) => 0x8A00_0000,
+                    ("AND", false, true) => 0x6A00_0000,
+                    ("AND", false, false) => 0x0A00_0000,
+                    ("ORR", true, _) => 0xAA00_0000,
+                    ("ORR", false, _) => 0x2A00_0000,
+                    ("EOR", true, _) => 0xCA00_0000,
+                    ("EOR", false, _) => 0x4A00_0000,
+                    _ => 0x4A00_0000,
+                };
+                let _ = size_bits;
+                words.push(
+                    base_word
+                        | (rm << 16)
+                        | (shift_type << 22)
+                        | (shift_amt << 10)
+                        | (rn << 5)
+                        | rd,
+                );
+            }
+        }
+        "MUL" | "MADD" | "MSUB" => {
+            if ops.len() < 3 || ops.len() > 4 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let rn = reg(1)?;
+            let rm = reg(2)?;
+            let ra = if base == "MUL" {
+                if ops.len() != 3 {
+                    return Err(err());
+                }
+                31
+            } else {
+                if ops.len() != 4 {
+                    return Err(err());
+                }
+                reg(3)?
+            };
+            let base_word: u32 = if base == "MSUB" {
+                0x1B80_0000
+            } else {
+                0x1B00_0000
+            };
+            words.push(base_word | (rm << 16) | (ra << 12) | (rn << 5) | rd);
+        }
+        "CLZ" | "REV" | "RBIT" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let wide = reg_wide(0);
+            let base_word: u32 = match (base, wide) {
+                ("CLZ", true) => 0xDAC0_1000,
+                ("CLZ", false) => 0x5AC0_1000,
+                ("REV", true) => 0xDAC0_0C00,
+                ("REV", false) => 0x5AC0_0800,
+                ("RBIT", true) => 0xDAC0_0000,
+                _ => 0x5AC0_0000,
+            };
+            words.push(base_word | (reg(1)? << 5) | reg(0)?);
+        }
+        "LDR" | "STR" | "LDRB" | "STRB" | "LDRH" | "STRH" | "LDRSB" | "LDRSH" | "LDRSW" => {
+            if ops.len() < 2 {
+                return Err(err());
+            }
+            let rt = reg(0)?;
+            let wide = reg_wide(0);
+            let load = base.starts_with("LDR");
+            // (size, opc) per mnemonic: size bits31-30, opc bits23-22.
+            let (size, opc): (u32, u32) = match base {
+                "STRB" => (0, 0),
+                "LDRB" => (0, 1),
+                "LDRSB" => (0, if wide { 2 } else { 3 }),
+                "STRH" => (1, 0),
+                "LDRH" => (1, 1),
+                "LDRSH" => (1, if wide { 2 } else { 3 }),
+                "STR" => (if wide { 3 } else { 2 }, 0),
+                "LDR" => (if wide { 3 } else { 2 }, 1),
+                _ => (2, 2), // LDRSW
+            };
+            let scale = size;
+            let (mem, consumed) = a64_parse_mem(ops, 1, labels, base, scale)?;
+            if consumed != ops.len() - 1 {
+                return Err(err());
+            }
+            let unsigned_base: u32 = (size << 30) | 0x3900_0000 | (opc << 22);
+            let word = match mem {
+                A64Mem::Unsigned { .. } | A64Mem::Unscaled { .. } if base == "LDRSW" => {
+                    return Err(err())
+                }
+                A64Mem::Unsigned { rn, offset } => {
+                    if offset < 0 || offset % (1i64 << scale) != 0 || (offset >> scale) > 0xFFF {
+                        return Err(err());
+                    }
+                    unsigned_base | (((offset >> scale) as u32) << 10) | (rn << 5) | rt
+                }
+                A64Mem::Unscaled { rn, offset, idx } => {
+                    let base_word: u32 = (size << 30) | 0x3800_0000 | (opc << 22);
+                    base_word | ((offset as u32 & 0x1FF) << 12) | (idx << 10) | (rn << 5) | rt
+                }
+                A64Mem::RegOffset { rn, rm, option, s } => {
+                    let base_word: u32 = (size << 30) | 0x3820_0000 | (opc << 22);
+                    base_word | (rm << 16) | (option << 13) | (s << 12) | (rn << 5) | rt
+                }
+                A64Mem::Literal { target } => {
+                    if !load && base != "LDR" {
+                        return Err(err());
+                    }
+                    let delta = target - pc as i64;
+                    if delta % 4 != 0 || !(-(1i64 << 20)..(1i64 << 20)).contains(&(delta >> 2)) {
+                        return Err(err());
+                    }
+                    let lit_base: u32 = match (base, wide) {
+                        ("LDR", true) => 0x5800_0000,
+                        ("LDR", false) => 0x1800_0000,
+                        ("LDRSW", _) => 0x9800_0000,
+                        _ => return Err(err()),
+                    };
+                    lit_base | (((delta >> 2) as u32 & 0x7FFFF) << 5) | rt
+                }
+            };
+            let _ = load;
+            words.push(word);
+        }
+        "SVC" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            words.push(0xD400_0001 | (((val(0)? as u32) & 0xFFFF) << 5));
+        }
+        _ => return Err(err()),
+    }
+    Ok(words)
+}
+
+/// Assembles the AArch64 subset at `base` (see module notes above).
+/// Pass 1 sizes with dummy label resolution to the current pc; all
+/// instruction sizes are value-stable by construction.
+pub fn assemble_aarch64(
+    lines: &[alloc::string::String],
+    base: u16,
+) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    use alloc::collections::BTreeMap;
+    use alloc::format;
+    use alloc::vec::Vec;
+
+    fn normalize(token: &str) -> alloc::string::String {
+        token
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<alloc::string::String>()
+            .to_ascii_uppercase()
+    }
+
+    let mut parsed: Vec<A64Parsed> = Vec::new();
+    for line in lines {
+        let without_comment = line.split(';').next().unwrap_or("");
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (label, rest) = match trimmed.split_once(':') {
+            Some((candidate, rest))
+                if !candidate.trim().is_empty()
+                    && candidate
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !candidate.contains('[') =>
+            {
+                (Some(normalize(candidate)), rest.trim())
+            }
+            _ => (None, trimmed),
+        };
+        if rest.is_empty() {
+            parsed.push(A64Parsed {
+                label,
+                base: String::new(),
+                cond: 0xE,
+                s_flag: false,
+                ops: Vec::new(),
+                directive: None,
+                mnemonic: String::new(),
+            });
+            continue;
+        }
+        let first_word = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(first_word.as_str(), "DB" | "DW" | "DD") {
+            let size = match first_word.as_str() {
+                "DB" => 1,
+                "DW" => 2,
+                _ => 4,
+            };
+            let operand_text = &rest[first_word.len()..];
+            let ops = if operand_text.trim().is_empty() {
+                Vec::new()
+            } else {
+                a_split_top(&normalize(operand_text))
+            };
+            parsed.push(A64Parsed {
+                label,
+                base: String::new(),
+                cond: 0xE,
+                s_flag: false,
+                ops,
+                directive: Some(size),
+                mnemonic: first_word,
+            });
+            continue;
+        }
+        let split = a64_split_mnemonic(&first_word);
+        let Some((base_name, cond, s_flag)) = split else {
+            return Err(format!("bad operands for {first_word}"));
+        };
+        let operand_text = normalize(&rest[first_word.len()..]);
+        let ops = if operand_text.is_empty() {
+            Vec::new()
+        } else {
+            let trimmed = operand_text.strip_prefix(',').unwrap_or(&operand_text);
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                a_split_top(trimmed)
+            }
+        };
+        parsed.push(A64Parsed {
+            label,
+            base: base_name,
+            cond,
+            s_flag,
+            ops,
+            directive: None,
+            mnemonic: first_word,
+        });
+    }
+
+    let mut labels: BTreeMap<String, u32> = BTreeMap::new();
+    let mut pc = base as u32;
+    for line in &parsed {
+        if let Some(label) = &line.label {
+            if labels.insert(label.clone(), pc).is_some() {
+                return Err(format!("duplicate label {label}"));
+            }
+        }
+        if let Some(size) = line.directive {
+            pc += size * line.ops.len() as u32;
+        } else if !line.mnemonic.is_empty() {
+            let mut sized = labels.clone();
+            for op in &line.ops {
+                for token in op.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if !token.is_empty() && !token.starts_with('#') {
+                        sized.insert(token.to_string(), pc);
+                    }
+                }
+            }
+            let encoded = a64_encode(&line.base, line.cond, line.s_flag, &line.ops, &sized, pc)?;
+            pc = pc.wrapping_add(4 * encoded.len() as u32);
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut pc = base as u32;
+    for line in &parsed {
+        if let Some(size) = line.directive {
+            for op in &line.ops {
+                let value = arm_value(op, &labels)? as u64;
+                out.extend_from_slice(&(value as u32).to_le_bytes()[..size as usize]);
+                pc += size;
+            }
+        } else if !line.mnemonic.is_empty() {
+            let encoded = a64_encode(&line.base, line.cond, line.s_flag, &line.ops, &labels, pc)?;
+            pc = pc.wrapping_add(4 * encoded.len() as u32);
+            for word in encoded {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -90,7 +90,7 @@ pub enum Stmt {
         end: Expr,
         step: Option<Expr>,
     },
-    Next(Option<String>),
+    Next(Vec<String>),
     While(Expr),
     EndWhile,
     Repeat,
@@ -101,10 +101,15 @@ pub enum Stmt {
     End,
     Stop,
     Dim(Vec<(String, Vec<Expr>)>),
-    Input(Vec<String>),
+    /// BBC-style `DIM name size`: reserve `size` bytes in the code
+    /// arena and bind `name` to the reserved address.
+    DimBytes(Vec<(String, Expr)>),
+    /// Console INPUT items: (prompt printed before the variable,
+    /// variable name, array indices if any).
+    Input(Vec<(Option<String>, String, Vec<Expr>)>),
     InputHash {
         channel: Expr,
-        names: Vec<String>,
+        names: Vec<(String, Vec<Expr>)>,
     },
     CloseHash(Expr),
     /// Host hardware bridge call as a statement: `HW handle, "cmd", ...`
@@ -113,6 +118,27 @@ pub enum Stmt {
     /// effects/errors and the result discarded (expression form
     /// returns 0).
     HwCall(Vec<Expr>),
+    /// `BPUT#channel,byte[,byte...]`
+    BputHash {
+        channel: Box<Expr>,
+        bytes: Vec<Expr>,
+    },
+    /// `GET#channel, var$` - read one record (until CR/LF/EOF).
+    GetHash {
+        channel: Box<Expr>,
+        name: String,
+        indices: Vec<Expr>,
+    },
+    /// `PUT#channel, string` - write raw string bytes.
+    PutHash {
+        channel: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `PTR#channel = pos`
+    PtrHashAssign {
+        channel: Box<Expr>,
+        value: Box<Expr>,
+    },
     LineInput {
         channel: Option<Box<Expr>>,
         targets: Vec<(String, Vec<Expr>)>,
@@ -154,6 +180,13 @@ pub enum Stmt {
     },
     OnErrorOff,
     RestoreError,
+    /// `ON expr GOTO/GOSUB target,...` (1-based selection;
+    /// out-of-range falls through).
+    OnDispatch {
+        index: Box<Expr>,
+        gosub: bool,
+        targets: Vec<Expr>,
+    },
     Error {
         code: Option<Expr>,
         message: Expr,

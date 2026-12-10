@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Read};
 
 use sophie_basic::arm::{compile_numeric, ArmMode};
 use sophie_basic::parser::parse_expression;
-use sophie_basic::{run_file_with_input, run_source, VERSION};
+use sophie_basic::{run_file_capturing, run_source, VERSION};
 
 const SMOKE: &str = r#"
 10 REM SOPHIE BASIC Rust smoke test
@@ -149,12 +149,11 @@ fn main() {
         text.lines().map(str::to_string).collect()
     };
 
-    match run_file_with_input(file, input) {
-        Ok(output) => print!("{output}"),
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
+    let (output, error) = run_file_capturing(file, input);
+    print!("{output}");
+    if let Some(error) = error {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
 }
 

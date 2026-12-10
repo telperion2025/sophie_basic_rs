@@ -1,0 +1,4 @@
+10 A$="ABC":B$="DEF"
+20 PRINT A$+B$
+30 PRINT A$<B$
+40 PRINT A$=B$

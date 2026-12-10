@@ -741,6 +741,41 @@ impl ConsoleIO for FrameBufferConsole<'_> {
         self.gpu.write_text(bytes);
     }
 
+    fn read_char(&mut self) -> Option<char> {
+        #[cfg(target_os = "none")]
+        {
+            const UART_DR: *const u32 = 0x0900_0000 as *const u32;
+            const UART_FR: *const u32 = 0x0900_0018 as *const u32;
+            while unsafe { core::ptr::read_volatile(UART_FR) } & 0x10 != 0 {
+                core::hint::spin_loop();
+            }
+            let byte = (unsafe { core::ptr::read_volatile(UART_DR) } & 0xFF) as u8;
+            Some(byte as char)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            None
+        }
+    }
+
+    fn poll_char(&mut self) -> Option<char> {
+        #[cfg(target_os = "none")]
+        {
+            const UART_DR: *const u32 = 0x0900_0000 as *const u32;
+            const UART_FR: *const u32 = 0x0900_0018 as *const u32;
+            if unsafe { core::ptr::read_volatile(UART_FR) } & 0x10 != 0 {
+                None
+            } else {
+                let byte = (unsafe { core::ptr::read_volatile(UART_DR) } & 0xFF) as u8;
+                Some(byte as char)
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            None
+        }
+    }
+
     fn read_line(&mut self) -> Option<String> {
         #[cfg(target_os = "none")]
         {

@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 #[cfg(feature = "std")]
 use std::fs::{File, OpenOptions};
 #[cfg(feature = "std")]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
 use alloc::collections::BTreeMap;
 #[cfg(not(feature = "std"))]
@@ -89,6 +89,9 @@ struct FunctionDef {
 enum Flow {
     Next,
     Goto(u32),
+    /// Resume at (line index, statement index) - used by loop tails
+    /// so statements after NEXT/ENDWHILE/UNTIL on the same line run.
+    JumpTo(usize, usize),
     Return,
     Exit(String),
     End,
@@ -124,6 +127,41 @@ impl StdFiles {
 }
 
 #[cfg(feature = "std")]
+#[cfg(feature = "std")]
+fn read_one_byte<R: Read>(reader: &mut R) -> std::result::Result<Option<u8>, FileError> {
+    let mut buf = [0u8; 1];
+    match reader.read(&mut buf) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(buf[0])),
+        Err(_) => Err(FileError::Io),
+    }
+}
+
+#[cfg(feature = "std")]
+fn read_line_from<R: Read>(reader: &mut R) -> std::result::Result<Option<String>, FileError> {
+    let mut line = String::new();
+    let mut buf = [0u8; 1];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                return if line.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(line))
+                }
+            }
+            Ok(_) => {
+                line.push(buf[0] as char);
+                if buf[0] == b'\n' {
+                    return Ok(Some(line));
+                }
+            }
+            Err(_) => return Err(FileError::Io),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
 impl FileIO for StdFiles {
     fn open_read(&mut self, path: &str) -> Option<u32> {
         let id = self.take_id();
@@ -135,20 +173,21 @@ impl FileIO for StdFiles {
 
     fn open_write(&mut self, path: &str) -> Option<u32> {
         let id = self.take_id();
-        let file = File::create(path).ok()?;
+        // w+b semantics: readable after seeking, like the original.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .ok()?;
         self.files.insert(id, FileChannel::Write(file));
         Some(id)
     }
 
     fn open_update(&mut self, path: &str) -> Option<u32> {
         let id = self.take_id();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .ok()?;
+        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
         self.files.insert(id, FileChannel::Write(file));
         Some(id)
     }
@@ -156,6 +195,7 @@ impl FileIO for StdFiles {
     fn write(&mut self, handle: u32, bytes: &[u8]) -> std::result::Result<(), FileError> {
         match self.files.get_mut(&handle) {
             Some(FileChannel::Write(file)) => file.write_all(bytes).map_err(|_| FileError::Io),
+            Some(FileChannel::Read(_)) => Err(FileError::AccessDenied),
             _ => Err(FileError::BadHandle),
         }
     }
@@ -170,6 +210,7 @@ impl FileIO for StdFiles {
                     Err(_) => Err(FileError::Io),
                 }
             }
+            Some(FileChannel::Write(file)) => read_line_from(file),
             _ => Err(FileError::BadHandle),
         }
     }
@@ -179,6 +220,69 @@ impl FileIO for StdFiles {
             Some(FileChannel::Read(file)) => file.fill_buf().map(|b| b.is_empty()).unwrap_or(false),
             _ => false,
         }
+    }
+
+    fn tell(&mut self, handle: u32) -> std::result::Result<i64, FileError> {
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Read(file)) => file
+                .stream_position()
+                .map(|p| p as i64)
+                .map_err(|_| FileError::Io),
+            Some(FileChannel::Write(file)) => file
+                .stream_position()
+                .map(|p| p as i64)
+                .map_err(|_| FileError::Io),
+            None => Err(FileError::BadHandle),
+        }
+    }
+
+    fn seek(&mut self, handle: u32, pos: i64) -> std::result::Result<(), FileError> {
+        if pos < 0 {
+            return Err(FileError::Io);
+        }
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Read(file)) => file
+                .seek(SeekFrom::Start(pos as u64))
+                .map(|_| ())
+                .map_err(|_| FileError::Io),
+            Some(FileChannel::Write(file)) => file
+                .seek(SeekFrom::Start(pos as u64))
+                .map(|_| ())
+                .map_err(|_| FileError::Io),
+            None => Err(FileError::BadHandle),
+        }
+    }
+
+    fn read_byte(&mut self, handle: u32) -> std::result::Result<Option<u8>, FileError> {
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Read(file)) => read_one_byte(file),
+            Some(FileChannel::Write(file)) => read_one_byte(file),
+            _ => Err(FileError::BadHandle),
+        }
+    }
+
+    fn write_byte(&mut self, handle: u32, byte: u8) -> std::result::Result<(), FileError> {
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Write(file)) => file.write_all(&[byte]).map_err(|_| FileError::Io),
+            _ => Err(FileError::BadHandle),
+        }
+    }
+
+    fn file_len(&mut self, handle: u32) -> std::result::Result<i64, FileError> {
+        let pos = self.tell(handle)?;
+        let len = match self.files.get_mut(&handle) {
+            Some(FileChannel::Read(file)) => file
+                .seek(SeekFrom::End(0))
+                .map(|p| p as i64)
+                .map_err(|_| FileError::Io),
+            Some(FileChannel::Write(file)) => file
+                .seek(SeekFrom::End(0))
+                .map(|p| p as i64)
+                .map_err(|_| FileError::Io),
+            None => return Err(FileError::BadHandle),
+        }?;
+        self.seek(handle, pos)?;
+        Ok(len)
     }
 
     fn close(&mut self, handle: u32) -> bool {
@@ -237,16 +341,17 @@ fn trunc_f64(x: f64) -> f64 {
 }
 
 #[cfg(feature = "std")]
-fn round_f64(x: f64) -> f64 {
-    x.round()
+fn floor_f64(x: f64) -> f64 {
+    x.floor()
 }
 
 #[cfg(not(feature = "std"))]
-fn round_f64(x: f64) -> f64 {
-    if x >= 0.0 {
-        trunc_f64(x + 0.5)
+fn floor_f64(x: f64) -> f64 {
+    let t = trunc_f64(x);
+    if x < 0.0 && t != x {
+        t - 1.0
     } else {
-        -trunc_f64(0.5 - x)
+        t
     }
 }
 
@@ -302,26 +407,6 @@ fn sqrt_f64(x: f64) -> f64 {
 }
 
 #[cfg(feature = "std")]
-fn pow10_f64(places: i32) -> f64 {
-    10f64.powi(places)
-}
-
-#[cfg(not(feature = "std"))]
-fn pow10_f64(places: i32) -> f64 {
-    let mut result = 1.0f64;
-    let mut count = places.unsigned_abs();
-    while count > 0 {
-        result *= 10.0;
-        count -= 1;
-    }
-    if places < 0 {
-        1.0 / result
-    } else {
-        result
-    }
-}
-
-#[cfg(feature = "std")]
 fn float_sin(x: f64) -> f64 {
     x.sin()
 }
@@ -336,6 +421,14 @@ fn float_tan(x: f64) -> f64 {
 #[cfg(feature = "std")]
 fn float_atan(x: f64) -> f64 {
     x.atan()
+}
+#[cfg(feature = "std")]
+fn float_asin(x: f64) -> f64 {
+    x.asin()
+}
+#[cfg(feature = "std")]
+fn float_acos(x: f64) -> f64 {
+    x.acos()
 }
 #[cfg(feature = "std")]
 fn float_exp(x: f64) -> f64 {
@@ -540,6 +633,20 @@ fn float_atan(x: f64) -> f64 {
     approx_atan(x)
 }
 #[cfg(not(feature = "std"))]
+fn float_asin(x: f64) -> f64 {
+    if x <= -1.0 {
+        -core::f64::consts::FRAC_PI_2
+    } else if x >= 1.0 {
+        core::f64::consts::FRAC_PI_2
+    } else {
+        approx_atan(x / sqrt_f64(1.0 - x * x))
+    }
+}
+#[cfg(not(feature = "std"))]
+fn float_acos(x: f64) -> f64 {
+    core::f64::consts::FRAC_PI_2 - float_asin(x)
+}
+#[cfg(not(feature = "std"))]
 fn float_exp(x: f64) -> f64 {
     approx_exp(x)
 }
@@ -555,6 +662,7 @@ fn float_log10(x: f64) -> f64 {
 /// Hosted console backed by an injected input queue and an output buffer.
 pub struct QueueConsole {
     input: VecDeque<String>,
+    char_buf: VecDeque<char>,
     output: Vec<u8>,
 }
 
@@ -562,6 +670,7 @@ impl QueueConsole {
     pub fn new(input: Vec<String>) -> Self {
         Self {
             input: input.into(),
+            char_buf: VecDeque::new(),
             output: Vec::new(),
         }
     }
@@ -577,7 +686,30 @@ impl ConsoleIO for QueueConsole {
     }
 
     fn read_line(&mut self) -> Option<String> {
+        if !self.char_buf.is_empty() {
+            let mut line = String::new();
+            while let Some(c) = self.char_buf.pop_front() {
+                if c == '\n' {
+                    break;
+                }
+                line.push(c);
+            }
+            return Some(line);
+        }
         self.input.pop_front()
+    }
+
+    fn read_char(&mut self) -> Option<char> {
+        if self.char_buf.is_empty() {
+            let line = self.input.pop_front()?;
+            self.char_buf.extend(line.chars());
+            self.char_buf.push_back('\n');
+        }
+        self.char_buf.pop_front()
+    }
+
+    fn poll_char(&mut self) -> Option<char> {
+        self.read_char()
     }
 }
 
@@ -611,6 +743,10 @@ pub struct Runtime<'a, C = QueueConsole> {
     call_stack: Vec<(bool, String)>,
     private_calls: Vec<Vec<String>>,
     at_pct: u32,
+    #[cfg(feature = "std")]
+    start_time: std::time::Instant,
+    #[cfg(not(feature = "std"))]
+    start_time: u64,
     on_error: Option<Vec<Stmt>>,
     on_error_local: bool,
     on_error_prev: Option<Vec<Stmt>>,
@@ -618,6 +754,8 @@ pub struct Runtime<'a, C = QueueConsole> {
     error_saves: Vec<Option<ErrorTriple>>,
     // Per-frame saved (data_pos, data) pairs for LOCAL DATA.
     data_saves: Vec<Option<DataSave>>,
+    // Leftover INPUT# fields per channel (one line split across reads).
+    file_input_buf: HashMap<u32, VecDeque<String>>,
     error_active: bool,
     err: i64,
     erl: u32,
@@ -626,6 +764,7 @@ pub struct Runtime<'a, C = QueueConsole> {
     mem: Vec<u8>,
     asm_cpu: Option<AsmCpu>,
     p_percent: i64,
+    asm_next: i64,
 }
 
 impl<'a, C: ConsoleIO> Runtime<'a, C> {
@@ -648,11 +787,16 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             call_stack: Vec::new(),
             private_calls: Vec::new(),
             at_pct: crate::value::DEFAULT_AT_PCT,
+            #[cfg(feature = "std")]
+            start_time: std::time::Instant::now(),
+            #[cfg(not(feature = "std"))]
+            start_time: 0,
             on_error: None,
             on_error_local: false,
             on_error_prev: None,
             error_saves: Vec::new(),
             data_saves: Vec::new(),
+            file_input_buf: HashMap::new(),
             error_active: false,
             err: 0,
             erl: 0,
@@ -661,6 +805,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             mem: vec![0; 65536],
             asm_cpu: None,
             p_percent: 0x8000,
+            asm_next: 0x8000,
         };
         runtime.collect_defs_and_data();
         runtime
@@ -734,25 +879,66 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         self.program.lines.len()
     }
 
-    pub fn run(mut self) -> Result<String> {
+    pub fn run(self) -> Result<String> {
+        let (output, result) = self.run_capturing();
+        result.map(|()| output)
+    }
+
+    /// Runs the program and returns (captured output, outcome), so
+    /// output produced before an error is not lost (the original
+    /// interpreter renders errors onto the same screen as output).
+    pub fn run_capturing(mut self) -> (String, Result<()>) {
         if self.program.lines.is_empty() {
-            return Ok(self.console.into_output());
+            return (self.console.into_output(), Ok(()));
         }
-        let flow = self.exec_lines(0, self.program.lines.len(), false)?;
-        match flow {
-            Flow::End | Flow::Next | Flow::Return => Ok(self.console.into_output()),
-            Flow::Goto(line) => Err(BasicError::at(format!("No such line {}", line), line)),
-            Flow::Exit(kind) => Err(BasicError::new(format!("EXIT {} outside loop", kind))),
+        match self.exec_lines(0, self.program.lines.len(), false) {
+            Ok(Flow::End | Flow::Next | Flow::Return | Flow::JumpTo(_, _)) => {
+                (self.console.into_output(), Ok(()))
+            }
+            Ok(Flow::Goto(line)) => (
+                self.console.into_output(),
+                Err(BasicError::at(format!("No such line {}", line), line)),
+            ),
+            Ok(Flow::Exit(kind)) => (
+                self.console.into_output(),
+                Err(BasicError::new(format!("EXIT {} outside loop", kind))),
+            ),
+            Err(error) => (self.console.into_output(), Err(error)),
         }
     }
 
     fn exec_lines(&mut self, start: usize, end: usize, stop_on_return: bool) -> Result<Flow> {
-        let mut index = start;
-        'lines: while index < end && index < self.program.lines.len() {
+        self.exec_span(start, 0, end, usize::MAX, stop_on_return)
+    }
+
+    /// Executes a statement span (line, stmt) .. (end_line, end_stmt):
+    /// whole lines from the first, a suffix of the first line, a
+    /// prefix of the last line. Whole-line execution is the special
+    /// case used by exec_lines. This is what makes same-line loop
+    /// bodies (`FOR I=1 TO 3:PRINT I:NEXT`) run.
+    fn exec_span(
+        &mut self,
+        start_line: usize,
+        start_stmt: usize,
+        end_line: usize,
+        end_stmt: usize,
+        stop_on_return: bool,
+    ) -> Result<Flow> {
+        let mut index = start_line;
+        let mut stmt_from = start_stmt;
+        'lines: while index < self.program.lines.len() {
+            if index > end_line || (index == end_line && stmt_from >= end_stmt) {
+                break;
+            }
             let line = &self.program.lines[index];
             let number = line.number;
             let statements = line.statements.clone();
-            for stmt in &statements {
+            let mut si = stmt_from;
+            while si < statements.len() {
+                if index == end_line && si >= end_stmt {
+                    break;
+                }
+                let stmt = &statements[si];
                 self.steps += 1;
                 if self.steps > 10_000_000 {
                     return Err(BasicError::at("Program step limit", number));
@@ -770,7 +956,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         };
                         let was_local = self.on_error_local;
                         self.on_error = None;
-                        self.err = error.code.unwrap_or(0);
+                        self.err = error
+                            .code
+                            .unwrap_or_else(|| crate::error::error_code_for(&error.message));
                         self.erl = error.line.unwrap_or(number);
                         self.report = error.message.clone();
                         self.error_active = true;
@@ -807,7 +995,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     }
                 };
                 match flow {
-                    Flow::Next => {}
+                    Flow::Next => {
+                        si += 1;
+                    }
                     Flow::Goto(target) => {
                         let target_index = self.program.index_of(target).ok_or_else(|| {
                             BasicError::at(format!("No such line {}", target), number)
@@ -817,11 +1007,30 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         // activation like the original. (Other gotos keep
                         // the existing range behaviour, e.g. the internal
                         // DEF-skip jump.)
-                        if handler_goto && stop_on_return && !(start..end).contains(&target_index) {
+                        if handler_goto
+                            && stop_on_return
+                            && !(start_line..end_line).contains(&target_index)
+                        {
                             return Ok(Flow::Goto(target));
                         }
                         index = target_index;
+                        stmt_from = 0;
                         continue 'lines;
+                    }
+                    Flow::JumpTo(line_idx, stmt_idx) => {
+                        if (line_idx, stmt_idx) >= (end_line, end_stmt) {
+                            // Reached/passed this span's end (an inner
+                            // loop's tail landing exactly on the closing
+                            // statement): signal span completion so the
+                            // owning loop can advance its counter.
+                            return Ok(Flow::Next);
+                        }
+                        if (start_line, start_stmt) <= (line_idx, stmt_idx) {
+                            index = line_idx;
+                            stmt_from = stmt_idx;
+                            continue 'lines;
+                        }
+                        return Ok(Flow::JumpTo(line_idx, stmt_idx));
                     }
                     Flow::Return => {
                         if stop_on_return {
@@ -834,6 +1043,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
             index += 1;
+            stmt_from = 0;
         }
         Ok(Flow::Next)
     }
@@ -858,7 +1068,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     .write(handle, text.as_bytes())
                     .map_err(|e| match e {
                         FileError::BadHandle => BasicError::new("Bad channel"),
-                        FileError::Io => BasicError::new("Cannot write file"),
+                        FileError::Io | FileError::AccessDenied => BasicError::new("Access denied"),
                     })?;
                 Ok(Flow::Next)
             }
@@ -969,6 +1179,33 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 self.on_error_local = false;
                 Ok(Flow::Next)
             }
+            Stmt::OnDispatch {
+                index,
+                gosub,
+                targets,
+            } => {
+                let sel = self.eval(index)?.as_int()?;
+                if sel >= 1 && (sel as usize) <= targets.len() {
+                    let target = self.eval(&targets[(sel - 1) as usize])?.as_int()? as u32;
+                    if *gosub {
+                        let target_index = self
+                            .program
+                            .index_of(target)
+                            .ok_or_else(|| BasicError::new(format!("No such line {}", target)))?;
+                        match self.exec_lines(target_index, self.program.lines.len(), true)? {
+                            Flow::Return | Flow::Next => Ok(Flow::Next),
+                            other => Ok(other),
+                        }
+                    } else {
+                        if self.program.index_of(target).is_none() {
+                            return Err(BasicError::new(format!("No such line {}", target)));
+                        }
+                        Ok(Flow::Goto(target))
+                    }
+                } else {
+                    Ok(Flow::Next)
+                }
+            }
             Stmt::Error { code, message } => {
                 let code = match code {
                     Some(expr) => self.eval(expr)?.as_int()?,
@@ -986,7 +1223,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::EndWhile => Ok(Flow::Next),
             Stmt::Repeat => self.exec_repeat(line_index),
             Stmt::Until(_) => Ok(Flow::Next),
-            Stmt::Goto(line) => Ok(Flow::Goto(*line)),
+            Stmt::Goto(line) => {
+                if self.program.index_of(*line).is_none() {
+                    return Err(BasicError::new(format!("No such line {}", line)));
+                }
+                Ok(Flow::Goto(*line))
+            }
             Stmt::Gosub(line) => {
                 let target = self
                     .program
@@ -1034,7 +1276,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         .data
                         .get(self.data_pos)
                         .cloned()
-                        .ok_or_else(|| BasicError::new("Out of DATA"))?;
+                        .ok_or_else(|| BasicError::new("No more DATA"))?;
                     self.data_pos += 1;
                     self.set_var(name, value)?;
                 }
@@ -1068,46 +1310,98 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
                 Ok(Flow::Next)
             }
-            Stmt::Input(names) => {
-                for name in names {
-                    let raw = self
-                        .console
-                        .read_line()
-                        .ok_or_else(|| BasicError::new("End of input"))?;
+            Stmt::DimBytes(defs) => {
+                for (name, size_expr) in defs {
+                    if name.ends_with('$') {
+                        return Err(BasicError::new("Mistake"));
+                    }
+                    let size = self.eval(size_expr)?.as_int()?;
+                    if size <= 0 {
+                        return Err(BasicError::new("Bad subscript"));
+                    }
+                    let addr = self.asm_next;
+                    if addr + size > 0x10000 {
+                        return Err(BasicError::new("No room"));
+                    }
+                    for offset in 0..size {
+                        self.mem[(addr + offset) as usize] = 0;
+                    }
+                    self.asm_next = addr + size;
+                    self.set_var(name, Value::Num(addr as f64))?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Input(items) => {
+                // Original model: prompts print verbatim, each
+                // physical line is split on commas into a field queue
+                // (a "? " marker precedes every line read), and fields
+                // are coerced per variable type.
+                let mut fields: VecDeque<String> = VecDeque::new();
+                for (prompt, name, indices) in items {
+                    if let Some(prompt) = prompt {
+                        self.console.write(prompt.as_bytes());
+                    }
+                    if fields.is_empty() {
+                        self.console.write(b"? ");
+                        let line = self.console.read_line().unwrap_or_default();
+                        fields = line
+                            .split(',')
+                            .map(|field| field.trim().to_string())
+                            .collect();
+                    }
+                    let token = fields.pop_front().unwrap_or_default();
                     let value = if name.ends_with('$') {
-                        Value::Str(raw)
+                        Value::Str(token)
+                    } else if name.ends_with('%') {
+                        let n: f64 = token
+                            .parse()
+                            .map_err(|_| BasicError::new("Type mismatch"))?;
+                        if !n.is_finite() {
+                            return Err(BasicError::new("Type mismatch"));
+                        }
+                        Value::Num(floor_f64(n + 0.5))
                     } else {
-                        Value::Num(
-                            raw.trim()
-                                .parse::<f64>()
-                                .map_err(|_| BasicError::new("Bad number"))?,
-                        )
+                        let n: f64 = token
+                            .parse()
+                            .map_err(|_| BasicError::new("Type mismatch"))?;
+                        if !n.is_finite() {
+                            return Err(BasicError::new("Type mismatch"));
+                        }
+                        Value::Num(n)
                     };
-                    self.set_var(name, value)?;
+                    self.assign_input_value(name, indices, value)?;
                 }
                 Ok(Flow::Next)
             }
             Stmt::InputHash { channel, names } => {
                 let channel = self.eval(channel)?.as_int()?;
                 let handle = u32::try_from(channel).map_err(|_| BasicError::new("Bad channel"))?;
-                let line = match self.files.read_line(handle) {
-                    Ok(Some(line)) => line,
-                    Ok(None) => String::new(),
-                    Err(FileError::BadHandle) => return Err(BasicError::new("Bad channel")),
-                    Err(FileError::Io) => return Err(BasicError::new("Cannot read file")),
-                };
-                let fields: Vec<&str> = line.trim_end_matches(['\n', '\r']).split(',').collect();
-                for (index, name) in names.iter().enumerate() {
-                    let raw = fields.get(index).copied().unwrap_or("").trim();
+                for (name, indices) in names {
+                    let buffer = self.file_input_buf.entry(handle).or_default();
+                    if buffer.is_empty() {
+                        let line = match self.files.read_line(handle) {
+                            Ok(Some(line)) => line,
+                            Ok(None) => return Err(BasicError::new("No more DATA")),
+                            Err(FileError::BadHandle) => {
+                                return Err(BasicError::new("Bad channel"))
+                            }
+                            Err(FileError::Io) | Err(FileError::AccessDenied) => {
+                                return Err(BasicError::new("Cannot read file"))
+                            }
+                        };
+                        *buffer = line
+                            .trim_end_matches(['\n', '\r'])
+                            .split(',')
+                            .map(|field| field.trim().to_string())
+                            .collect();
+                    }
+                    let token = buffer.pop_front().unwrap_or_default();
                     let value = if name.ends_with('$') {
-                        Value::Str(raw.to_string())
+                        Value::Str(token)
                     } else {
-                        Value::Num(
-                            raw.parse::<f64>()
-                                .map_err(|_| BasicError::new("Bad number"))?,
-                        )
+                        Value::Num(token.parse::<f64>().unwrap_or(0.0))
                     };
-                    self.set_var(name, value)?;
+                    self.assign_input_value(name, indices, value)?;
                 }
                 Ok(Flow::Next)
             }
@@ -1123,7 +1417,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 Err(FileError::BadHandle) => {
                                     return Err(BasicError::new("Bad channel"))
                                 }
-                                Err(FileError::Io) => {
+                                Err(FileError::Io) | Err(FileError::AccessDenied) => {
                                     return Err(BasicError::new("Cannot read file"))
                                 }
                             }
@@ -1153,6 +1447,79 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 for arg in args {
                     self.eval(arg)?;
                 }
+                Ok(Flow::Next)
+            }
+            Stmt::BputHash { channel, bytes } => {
+                let handle = u32::try_from(self.eval(channel)?.as_int()?)
+                    .map_err(|_| BasicError::new("Bad channel"))?;
+                for byte_expr in bytes {
+                    let byte = (self.eval(byte_expr)?.as_int()? & 0xFF) as u8;
+                    self.files.write_byte(handle, byte).map_err(|e| match e {
+                        FileError::BadHandle => BasicError::new("Bad channel"),
+                        FileError::Io | FileError::AccessDenied => BasicError::new("Access denied"),
+                    })?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::PtrHashAssign { channel, value } => {
+                let handle = u32::try_from(self.eval(channel)?.as_int()?)
+                    .map_err(|_| BasicError::new("Bad channel"))?;
+                let pos = self.eval(value)?.as_int()?;
+                self.files.seek(handle, pos).map_err(|e| match e {
+                    FileError::BadHandle => BasicError::new("Bad channel"),
+                    FileError::Io | FileError::AccessDenied => BasicError::new("Bad number"),
+                })?;
+                Ok(Flow::Next)
+            }
+            Stmt::GetHash {
+                channel,
+                name,
+                indices,
+            } => {
+                let handle = u32::try_from(self.eval(channel)?.as_int()?)
+                    .map_err(|_| BasicError::new("Bad channel"))?;
+                let map_read_err = |e: FileError| match e {
+                    FileError::BadHandle => BasicError::new("Bad channel"),
+                    FileError::Io | FileError::AccessDenied => BasicError::new("Access denied"),
+                };
+                let mut bytes: Vec<u8> = Vec::new();
+                loop {
+                    match self.files.read_byte(handle).map_err(map_read_err)? {
+                        None => break,
+                        Some(b'\r') => {
+                            // Consume the LF of a CRLF pair as one break.
+                            match self.files.read_byte(handle).map_err(map_read_err)? {
+                                Some(b'\n') | None => {}
+                                Some(_) => {
+                                    let pos = self.files.tell(handle).map_err(map_read_err)?;
+                                    self.files.seek(handle, pos - 1).map_err(map_read_err)?;
+                                }
+                            }
+                            break;
+                        }
+                        Some(b'\n') => break,
+                        Some(b) => bytes.push(b),
+                    }
+                }
+                let text: String = bytes.iter().map(|b| *b as char).collect();
+                self.assign_input_value(name, indices, Value::Str(text))?;
+                Ok(Flow::Next)
+            }
+            Stmt::PutHash { channel, value } => {
+                let handle = u32::try_from(self.eval(channel)?.as_int()?)
+                    .map_err(|_| BasicError::new("Bad channel"))?;
+                let text = match self.eval(value)? {
+                    Value::Str(s) => s,
+                    _ => return Err(BasicError::new("Type mismatch")),
+                };
+                let bytes: Vec<u8> = text
+                    .chars()
+                    .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                    .collect();
+                self.files.write(handle, &bytes).map_err(|e| match e {
+                    FileError::BadHandle => BasicError::new("Bad channel"),
+                    FileError::Io | FileError::AccessDenied => BasicError::new("Access denied"),
+                })?;
                 Ok(Flow::Next)
             }
             Stmt::Cpu(name) => {
@@ -1721,6 +2088,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     .take()
                     .unwrap_or_else(|| Value::default_for_name(name))),
                 Ok(Flow::Goto(target)) => Err(BasicError::new(format!("GOTO {} from FN", target))),
+                Ok(Flow::JumpTo(line_idx, _)) => Err(BasicError::new(format!(
+                    "GOTO {} from FN",
+                    self.program.line_number(line_idx).unwrap_or(0)
+                ))),
                 Ok(Flow::End) => Err(BasicError::new("END from FN")),
                 Err(error) => Err(error),
             }
@@ -1770,6 +2141,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
+    fn stmt_index_of(&self, line_index: usize, pred: fn(&Stmt) -> bool) -> usize {
+        self.program.lines[line_index]
+            .statements
+            .iter()
+            .position(pred)
+            .unwrap_or(0)
+    }
+
     fn exec_for(
         &mut self,
         var: &str,
@@ -1778,7 +2157,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         step: Option<&Expr>,
         line_index: usize,
     ) -> Result<Flow> {
-        let next_index = self.find_matching(line_index, "NEXT")?;
+        let (next_line, next_stmt) = self.find_matching(line_index, "NEXT")?;
+        let for_stmt = self.stmt_index_of(line_index, is_for);
         let start_value = self.eval(start)?.as_num()?;
         let end_value = self.eval(end)?.as_num()?;
         let step_value = match step {
@@ -1789,6 +2169,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             return Err(BasicError::new("Mistake"));
         }
         let mut value = start_value;
+        let mut exited = false;
         loop {
             let keep_going = if step_value > 0.0 {
                 value <= end_value
@@ -1799,44 +2180,45 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 break;
             }
             self.set_var(var, Value::Num(value))?;
-            match self.exec_lines(line_index + 1, next_index, true)? {
+            match self.exec_span(line_index, for_stmt + 1, next_line, next_stmt, true)? {
                 Flow::Next => {}
-                Flow::Exit(kind) if kind == "FOR" => break,
+                Flow::Exit(kind) if kind == "FOR" => {
+                    exited = true;
+                    break;
+                }
                 other => return Ok(other),
             }
             value += step_value;
         }
-        let after = self.program.line_number(next_index + 1);
-        match after {
-            Some(line) => Ok(Flow::Goto(line)),
-            None => Ok(Flow::End),
+        if !exited {
+            // Loop variable ends at the first failing value.
+            self.set_var(var, Value::Num(value))?;
         }
+        Ok(Flow::JumpTo(next_line, next_stmt + 1))
     }
 
     fn exec_while(&mut self, cond: &Expr, line_index: usize) -> Result<Flow> {
-        let end_index = self.find_matching(line_index, "ENDWHILE")?;
+        let (end_line, end_stmt) = self.find_matching(line_index, "ENDWHILE")?;
+        let while_stmt = self.stmt_index_of(line_index, is_while);
         while self.eval(cond)?.truthy() {
-            match self.exec_lines(line_index + 1, end_index, true)? {
+            match self.exec_span(line_index, while_stmt + 1, end_line, end_stmt, true)? {
                 Flow::Next => {}
                 Flow::Exit(kind) if kind == "WHILE" => break,
                 other => return Ok(other),
             }
         }
-        let after = self.program.line_number(end_index + 1);
-        match after {
-            Some(line) => Ok(Flow::Goto(line)),
-            None => Ok(Flow::End),
-        }
+        Ok(Flow::JumpTo(end_line, end_stmt + 1))
     }
 
     fn exec_repeat(&mut self, line_index: usize) -> Result<Flow> {
-        let until_index = self.find_matching(line_index, "UNTIL")?;
-        let until_cond = match self.program.lines[until_index].statements.first() {
+        let (until_line, until_stmt) = self.find_matching(line_index, "UNTIL")?;
+        let repeat_stmt = self.stmt_index_of(line_index, is_repeat);
+        let until_cond = match self.program.lines[until_line].statements.get(until_stmt) {
             Some(Stmt::Until(expr)) => expr.clone(),
             _ => return Err(BasicError::new("Mistake")),
         };
         loop {
-            match self.exec_lines(line_index + 1, until_index, true)? {
+            match self.exec_span(line_index, repeat_stmt + 1, until_line, until_stmt, true)? {
                 Flow::Next => {}
                 Flow::Exit(kind) if kind == "REPEAT" => break,
                 other => return Ok(other),
@@ -1845,17 +2227,13 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 break;
             }
         }
-        let after = self.program.line_number(until_index + 1);
-        match after {
-            Some(line) => Ok(Flow::Goto(line)),
-            None => Ok(Flow::End),
-        }
+        Ok(Flow::JumpTo(until_line, until_stmt + 1))
     }
 
-    fn find_matching(&self, start: usize, closing: &str) -> Result<usize> {
+    fn find_matching(&self, start: usize, closing: &str) -> Result<(usize, usize)> {
         let mut depth = 0i32;
         for (index, line) in self.program.lines.iter().enumerate().skip(start) {
-            for stmt in &line.statements {
+            for (stmt_idx, stmt) in line.statements.iter().enumerate() {
                 let (open, close) = match closing {
                     "NEXT" => (is_for(stmt), is_next(stmt)),
                     "ENDWHILE" => (is_while(stmt), is_endwhile(stmt)),
@@ -1866,9 +2244,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     depth += 1;
                 }
                 if close {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(index);
+                    // NEXT var1,var2,... closes one loop per variable.
+                    let closed = match stmt {
+                        Stmt::Next(vars) => vars.len().max(1) as i32,
+                        _ => 1,
+                    };
+                    depth -= closed;
+                    if depth <= 0 {
+                        return Ok((index, stmt_idx));
                     }
                 }
             }
@@ -1981,7 +2364,24 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
                 Ok(Value::Num(trunc_f64(left.as_num()? / divisor)))
             }
-            BinOp::Pow => Ok(Value::Num(pow_f64(left.as_num()?, right.as_num()?))),
+            BinOp::Pow => {
+                let base = left.as_num()?;
+                let expo = right.as_num()?;
+                if base == 0.0 && expo < 0.0 {
+                    return Err(BasicError::new("Division by zero"));
+                }
+                if base < 0.0 && expo != trunc_f64(expo) {
+                    return Err(BasicError::new("Log range"));
+                }
+                let result = pow_f64(base, expo);
+                if result.is_nan() {
+                    Err(BasicError::new("Log range"))
+                } else if result.is_infinite() {
+                    Err(BasicError::new("Number too big"))
+                } else {
+                    Ok(Value::Num(result))
+                }
+            }
             BinOp::Eq => Ok(bool_value(
                 compare(&left, &right)? == core::cmp::Ordering::Equal,
             )),
@@ -2081,26 +2481,108 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 return Err(BasicError::new("Mistake"));
             }
             let path = self.eval(&args[0])?.as_str();
-            let handle = match upper.as_str() {
-                "OPENIN" => self.files.open_read(&path),
-                "OPENUP" => self.files.open_update(&path),
-                _ => self.files.open_write(&path),
-            }
-            .ok_or_else(|| BasicError::new("Cannot open file"))?;
+            let (handle, fail_msg) = match upper.as_str() {
+                "OPENIN" => (self.files.open_read(&path), "No such file"),
+                "OPENUP" => (self.files.open_update(&path), "No such file"),
+                _ => (self.files.open_write(&path), "Cannot open file"),
+            };
+            let handle = handle.ok_or_else(|| BasicError::new(fail_msg))?;
             return Ok(Value::Num(handle as f64));
+        }
+        if upper == "GET$" {
+            return Ok(Value::Str(
+                self.console
+                    .read_char()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+            ));
+        }
+        if upper == "GET" {
+            return Ok(Value::Num(
+                self.console
+                    .read_char()
+                    .map(|c| c as i64 as f64)
+                    .unwrap_or(-1.0),
+            ));
+        }
+        if upper == "INKEY$" {
+            return Ok(Value::Str(
+                self.console
+                    .poll_char()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+            ));
+        }
+        if upper == "INKEY" {
+            return Ok(Value::Num(0.0));
         }
         if upper == "USR" && args.len() == 1 {
             let addr = self.eval(&args[0])?.as_int()?;
             return Ok(Value::Num(self.run_native_code(addr)? as f64));
         }
-        if upper == "EOF#" && args.len() == 1 {
+        if matches!(upper.as_str(), "EOF#" | "PTR#" | "BGET#" | "EXT#") && args.len() == 1 {
             let handle = u32::try_from(self.eval(&args[0])?.as_int()?)
                 .map_err(|_| BasicError::new("Bad channel"))?;
-            return Ok(Value::Num(if self.files.is_eof(handle) {
-                -1.0
-            } else {
-                0.0
-            }));
+            let map_err = |e: FileError| match e {
+                FileError::BadHandle => BasicError::new("Bad channel"),
+                FileError::Io | FileError::AccessDenied => BasicError::new("Bad number"),
+            };
+            let value = match upper.as_str() {
+                "EOF#" => {
+                    if self.files.is_eof(handle) {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                }
+                "PTR#" => self.files.tell(handle).map_err(map_err)? as f64,
+                "BGET#" => match self.files.read_byte(handle).map_err(map_err)? {
+                    Some(b) => b as f64,
+                    None => -1.0,
+                },
+                _ => self.files.file_len(handle).map_err(map_err)? as f64,
+            };
+            return Ok(Value::Num(value));
+        }
+        if (upper == "SUM" || upper == "SUMLEN") && args.len() == 1 {
+            let name = match &args[0] {
+                Expr::Var(n) => n.clone(),
+                Expr::Call(n, call_args) if call_args.is_empty() => n.clone(),
+                _ => return Err(BasicError::new("Mistake")),
+            };
+            let key = name.to_ascii_uppercase();
+            let array = self
+                .arrays
+                .get(&key)
+                .ok_or_else(|| BasicError::new("No such variable"))?;
+            if upper == "SUMLEN" {
+                if !key.ends_with('$') {
+                    return Err(BasicError::new("Type mismatch"));
+                }
+                let total: usize = array
+                    .data
+                    .iter()
+                    .map(|v| match v {
+                        Value::Str(s) => s.chars().count(),
+                        _ => 0,
+                    })
+                    .sum();
+                return Ok(Value::Num(total as f64));
+            }
+            if key.ends_with('$') {
+                let mut text = String::new();
+                for v in &array.data {
+                    if let Value::Str(s) = v {
+                        text.push_str(s);
+                    }
+                }
+                return Ok(Value::Str(text));
+            }
+            let mut total = 0.0f64;
+            for v in &array.data {
+                total += v.as_num()?;
+            }
+            return Ok(Value::Num(total));
         }
         if upper == "EVAL" && args.len() == 1 {
             let text = self.eval(&args[0])?.as_str();
@@ -2126,9 +2608,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         match upper.as_str() {
             "ABS" => one_num(&values, f64::abs),
+            "DEG" => one_num(&values, f64::to_degrees),
+            "RAD" => one_num(&values, f64::to_radians),
             // Host hardware bridge: no backend in the Rust port yet.
             "HW" => Ok(Value::Num(0.0)),
-            "INT" => one_num(&values, trunc_f64),
+            "INT" => one_num(&values, floor_f64),
             "SGN" => {
                 let n = values
                     .first()
@@ -2157,7 +2641,31 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             "COS" => one_num(&values, float_cos),
             "TAN" => one_num(&values, float_tan),
             "ATN" => one_num(&values, float_atan),
-            "EXP" => one_num(&values, float_exp),
+            "ACS" | "ASN" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()?;
+                if n < -1.0 || n > 1.0 {
+                    Err(BasicError::new("Negative root"))
+                } else if upper == "ACS" {
+                    Ok(Value::Num(float_acos(n)))
+                } else {
+                    Ok(Value::Num(float_asin(n)))
+                }
+            }
+            "EXP" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_num()?;
+                let result = float_exp(n);
+                if result.is_infinite() {
+                    Err(BasicError::new("Exp range"))
+                } else {
+                    Ok(Value::Num(result))
+                }
+            }
             "LN" => {
                 let n = values
                     .first()
@@ -2181,13 +2689,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
             "ROUND" => {
-                if values.len() == 2 {
-                    let places = values[1].as_int()? as i32;
-                    let factor = pow10_f64(places);
-                    Ok(Value::Num(round_f64(values[0].as_num()? * factor) / factor))
-                } else {
-                    one_num(&values, round_f64)
-                }
+                // BBC additive rule: floor(x + 0.5). (The original
+                // ignores any places argument; the native compiler
+                // keeps its own documented scaling behaviour.)
+                one_num(&values, |x| floor_f64(x + 0.5))
             }
             "RND" => {
                 if values.is_empty() {
@@ -2349,6 +2854,13 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if name.eq_ignore_ascii_case("ERR") {
             return Ok(Value::Num(self.err as f64));
         }
+        if name.eq_ignore_ascii_case("TIME") {
+            #[cfg(feature = "std")]
+            let elapsed = self.start_time.elapsed().as_secs_f64() * 100.0;
+            #[cfg(not(feature = "std"))]
+            let elapsed = self.start_time as f64;
+            return Ok(Value::Num(elapsed as i64 as f64));
+        }
         if name.eq_ignore_ascii_case("ERL") {
             return Ok(Value::Num(self.erl as f64));
         }
@@ -2377,16 +2889,33 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             self.at_pct = value.as_int()? as u32;
             return Ok(());
         }
+        if name.eq_ignore_ascii_case("TIME") {
+            #[cfg(feature = "std")]
+            {
+                self.start_time = std::time::Instant::now();
+            }
+            return Ok(());
+        }
         self.vars.insert(name.to_ascii_uppercase(), value);
         Ok(())
     }
 
-    fn coerce_index_value(&self, name: &str, value: Value) -> Value {
-        if name.ends_with('$') {
-            Value::Str(value.as_str())
+    fn assign_input_value(&mut self, name: &str, indices: &[Expr], value: Value) -> Result<()> {
+        if indices.is_empty() {
+            self.set_var(name, value)
         } else {
-            Value::Num(value.as_num().unwrap_or(0.0))
+            let idx = self.eval_indices(indices)?;
+            let value = self.coerce_index_value(name, value);
+            let array = self
+                .arrays
+                .get_mut(&name.to_ascii_uppercase())
+                .ok_or_else(|| BasicError::new("No such variable"))?;
+            array.set(&idx, value)
         }
+    }
+
+    fn coerce_index_value(&self, name: &str, value: Value) -> Value {
+        coerce_for_name(name, value).unwrap_or_else(|_| Value::default_for_name(name))
     }
 
     fn render_print(&mut self, items: &[PrintItem], newline: bool) -> Result<String> {
@@ -2434,7 +2963,10 @@ fn coerce_for_name(name: &str, value: Value) -> Result<Value> {
     if name.ends_with('$') {
         Ok(Value::Str(value.as_str()))
     } else if name.ends_with('%') {
-        Ok(Value::Num(value.as_int()? as f64))
+        // Integer variables round half-up (floor(x + 0.5)) and wrap
+        // to signed 32-bit, as in the original.
+        let rounded = floor_f64(value.as_num()? + 0.5);
+        Ok(Value::Num(rounded as i64 as i32 as f64))
     } else {
         Ok(value)
     }
@@ -2506,14 +3038,38 @@ pub fn run_file(path: &str) -> Result<String> {
 
 #[cfg(feature = "std")]
 pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
+    let (output, error) = run_file_capturing(path, input);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(output),
+    }
+}
+
+/// Like `run_file_with_input`, but returns any output produced
+/// before an error alongside it (empty output on load/parse errors).
+#[cfg(feature = "std")]
+pub fn run_file_capturing(path: &str, input: Vec<String>) -> (String, Option<BasicError>) {
     let path = std::path::Path::new(path);
-    let source = std::fs::read_to_string(path)
-        .map_err(|error| BasicError::new(format!("Cannot load {:?}: {}", path, error)))?;
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            return (
+                String::new(),
+                Some(BasicError::new(format!("Cannot load {path:?}: {error}"))),
+            )
+        }
+    };
     let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let program = crate::parser::parse_program(&source)?;
-    let program = crate::library::merge_library_program(program, base)?;
-    let program = crate::library::merge_use_program(program, base)?;
-    run_program(&program, input)
+    let loaded = crate::parser::parse_program(&source)
+        .and_then(|program| crate::library::merge_library_program(program, base))
+        .and_then(|program| crate::library::merge_use_program(program, base));
+    match loaded {
+        Ok(program) => {
+            let (output, result) = Runtime::new(&program, input).run_capturing();
+            (output, result.err())
+        }
+        Err(error) => (String::new(), Some(error)),
+    }
 }
 
 #[cfg(test)]

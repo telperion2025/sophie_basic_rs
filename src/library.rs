@@ -149,6 +149,15 @@ fn renumber_stmt(stmt: &mut Stmt, numbers: &std::collections::HashSet<u32>, shif
                 renumber_stmt(nested, numbers, shift);
             }
         }
+        Stmt::OnDispatch { targets, .. } => {
+            for target in targets.iter_mut() {
+                if let Expr::Number(value) = target {
+                    if value.fract() == 0.0 && *value >= 0.0 && numbers.contains(&(*value as u32)) {
+                        *value += shift as f64;
+                    }
+                }
+            }
+        }
         Stmt::ElseWithIf(inner) => renumber_stmt(inner, numbers, shift),
         _ => {}
     }
@@ -383,11 +392,39 @@ fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
                 rename_stmt(nested, names, prefix)?;
             }
         }
+        Stmt::OnDispatch { index, targets, .. } => {
+            rename_expr(index, names, prefix)?;
+            for target in targets {
+                rename_expr(target, names, prefix)?;
+            }
+        }
         Stmt::ElseWithIf(inner) => rename_stmt(inner, names, prefix)?,
         Stmt::HwCall(args) => {
             for arg in args {
                 rename_expr(arg, names, prefix)?;
             }
+        }
+        Stmt::BputHash { channel, bytes } => {
+            rename_expr(channel, names, prefix)?;
+            for byte in bytes {
+                rename_expr(byte, names, prefix)?;
+            }
+        }
+        Stmt::PtrHashAssign { channel, value } => {
+            rename_expr(channel, names, prefix)?;
+            rename_expr(value, names, prefix)?;
+        }
+        Stmt::GetHash {
+            channel, indices, ..
+        } => {
+            rename_expr(channel, names, prefix)?;
+            for index in indices {
+                rename_expr(index, names, prefix)?;
+            }
+        }
+        Stmt::PutHash { channel, value } => {
+            rename_expr(channel, names, prefix)?;
+            rename_expr(value, names, prefix)?;
         }
         Stmt::Error { code, message } => {
             if let Some(code) = code {

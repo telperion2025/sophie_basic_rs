@@ -530,7 +530,7 @@ run_baremetal_rust() {
     cargo build --quiet --example baremetal --no-default-features --target aarch64-unknown-none
   out="$(timeout 6s qemu-system-aarch64 -M virt -cpu cortex-a57 -kernel target/aarch64-unknown-none/debug/examples/baremetal -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   out="${out%__SOPHIE_CAPTURE_END__}"
-  expected=$'        42\nOK\n'
+  expected=$'?         42\nOK\n'
   if [ "$out" != "$expected" ]; then
     echo "FAIL arm64 baremetal-rust"
     printf 'expected: [%s]\n' "$expected"
@@ -586,7 +586,7 @@ run_baremetal_thumb() {
     cargo build --quiet --example baremetal --no-default-features --target thumbv7em-none-eabi
   out="$(timeout 6s qemu-system-arm -M mps2-an385 -kernel target/thumbv7em-none-eabi/debug/examples/baremetal -display none -serial stdio -monitor none -semihosting < /dev/null 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   out="${out%__SOPHIE_CAPTURE_END__}"
-  expected=$'        42\nOK\n'
+  expected=$'?         42\nOK\n'
   if [ "$out" != "$expected" ]; then
     echo "FAIL thumb baremetal-rust"
     printf 'expected: [%s]\n' "$expected"

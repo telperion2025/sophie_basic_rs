@@ -1,0 +1,6 @@
+10 DIM A(3)
+20 FOR I=0 TO 3:A(I)=I:NEXT
+30 PRINT SUM(A())
+40 DIM S$(2)
+50 S$(0)="AB":S$(1)="CDE":S$(2)="F"
+60 PRINT SUMLEN(S$())

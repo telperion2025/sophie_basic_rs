@@ -1,0 +1,5 @@
+10 PRINT LEFT$("hello",2);"|";RIGHT$("hello",2);"|";MID$("hello",2,2)
+20 PRINT LEN("abc")
+30 PRINT CHR$(65)
+40 PRINT ASC("A")
+50 PRINT INSTR("hello","l")
