@@ -31,6 +31,11 @@ pub trait ConsoleIO {
     {
         String::new()
     }
+    /// Drains output buffered since the last call (REPL sessions).
+    /// Direct-to-device consoles return an empty string.
+    fn take_output(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// Why a file operation failed: unknown/wrong-mode handle vs. I/O error.

@@ -1,8 +1,11 @@
+use std::collections::VecDeque;
 use std::env;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 
 use sophie_basic::arm::{compile_numeric, ArmMode};
 use sophie_basic::parser::parse_expression;
+use sophie_basic::platform::ConsoleIO;
+use sophie_basic::runtime::Session;
 use sophie_basic::{run_file_capturing, run_source, VERSION};
 
 const SMOKE: &str = r#"
@@ -134,8 +137,17 @@ fn main() {
 
     let file = args.iter().find(|arg| !arg.starts_with('-'));
     let Some(file) = file else {
-        eprintln!("usage: sophie [--test] FILE.bas");
-        std::process::exit(2);
+        // No file: interactive REPL (also the piped-stdin mode).
+        match std::thread::Builder::new()
+            .stack_size(512 * 1024 * 1024)
+            .spawn(run_repl)
+        {
+            Ok(handle) => {
+                let _ = handle.join();
+            }
+            Err(_) => run_repl(),
+        }
+        return;
     };
 
     let input = if io::stdin().is_terminal() {
@@ -179,11 +191,70 @@ fn main() {
     }
 }
 
+/// Console for the interactive REPL: writes go straight to stdout,
+/// lines are read from stdin (shared with BASIC INPUT).
+struct StdinConsole {
+    chars: VecDeque<char>,
+}
+
+impl ConsoleIO for StdinConsole {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(bytes);
+        let _ = stdout.flush();
+    }
+
+    fn read_line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_string()),
+        }
+    }
+
+    fn read_char(&mut self) -> Option<char> {
+        if self.chars.is_empty() {
+            let line = self.read_line()?;
+            self.chars.extend(line.chars());
+            self.chars.push_back('\n');
+        }
+        self.chars.pop_front()
+    }
+
+    fn poll_char(&mut self) -> Option<char> {
+        // No non-blocking stdin on std alone; INKEY$ falls back to
+        // the blocking read on this console.
+        self.read_char()
+    }
+}
+
+fn run_repl() {
+    println!("SOPHIE BASIC Rust v{VERSION} (BAOBAB)");
+    println!("First-party reimagining honouring the BBC Micro lineage.");
+    println!("Type HELP for commands.\n");
+    let mut session = Session::new(StdinConsole {
+        chars: VecDeque::new(),
+    });
+    loop {
+        print!("{}", session.prompt());
+        let _ = io::stdout().flush();
+        let Some(line) = session.read_line() else {
+            break;
+        };
+        session.enter_line(&line);
+        if session.is_quit() {
+            break;
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "SOPHIE BASIC Rust {VERSION}\n\
          \n\
          usage: sophie [--test] FILE.bas\n\
+         \n\
+         sophie                (interactive REPL)\n\
          \n\
          native ARM codegen: sophie --emit-arm32|--emit-arm64 \"2+3*4\"\n\
          native ARM program: sophie --compile-arm32|--compile-arm64 FILE.bas\n\

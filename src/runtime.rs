@@ -970,6 +970,10 @@ impl ConsoleIO for QueueConsole {
         String::from_utf8_lossy(&self.output).into_owned()
     }
 
+    fn take_output(&mut self) -> String {
+        String::from_utf8_lossy(&core::mem::take(&mut self.output)).into_owned()
+    }
+
     fn write(&mut self, bytes: &[u8]) {
         self.output.extend_from_slice(bytes);
     }
@@ -1016,8 +1020,22 @@ type ErrorTriple = (Option<Vec<Stmt>>, bool, Option<Vec<Stmt>>);
 /// Saved DATA-table state for LOCAL DATA.
 type DataSave = (usize, Vec<(u32, Value)>);
 
+enum ProgramRef<'a> {
+    Borrowed(&'a Program),
+    Owned(Rc<Program>),
+}
+
+impl ProgramRef<'_> {
+    fn get(&self) -> &Program {
+        match self {
+            ProgramRef::Borrowed(program) => program,
+            ProgramRef::Owned(program) => program,
+        }
+    }
+}
+
 pub struct Runtime<'a, C = QueueConsole> {
-    program: &'a Program,
+    program: ProgramRef<'a>,
     vars: HashMap<String, Value>,
     arrays: HashMap<String, Array>,
     console: C,
@@ -1085,7 +1103,56 @@ pub struct Runtime<'a, C = QueueConsole> {
 impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// Runs `program` against any console backend (hosted queue,
     /// baremetal framebuffer, ...).
+    pub fn program(&self) -> &Program {
+        self.program.get()
+    }
+
+    /// Rebuilds DEF/DATA/class indexes for the current program
+    /// (used by REPL sessions after edits).
+    fn reset_program_state(&mut self) {
+        self.functions.clear();
+        self.data.clear();
+        self.data_pos = 0;
+        self.classes.clear();
+        self.classes_scanned = false;
+        self.collect_defs_and_data();
+    }
+
+    /// Full fresh-machine state (REPL NEW / LOAD): variable space,
+    /// frames, error state, classes and program indexes.
+    fn reset_state(&mut self) {
+        self.vars.clear();
+        self.arrays.clear();
+        self.frames.clear();
+        self.private_store.clear();
+        self.private_calls.clear();
+        self.call_stack.clear();
+        self.local_shadow.clear();
+        self.me_stack.clear();
+        self.with_stack.clear();
+        self.error_active = false;
+        self.on_error = None;
+        self.on_error_local = false;
+        self.on_error_prev = None;
+        self.error_saves.clear();
+        self.data_saves.clear();
+        self.return_value = None;
+        self.err = 0;
+        self.erl = 0;
+        self.report = String::new();
+        self.call_depth = 0;
+        #[cfg(feature = "std")]
+        {
+            self.start_time = std::time::Instant::now();
+        }
+        self.reset_program_state();
+    }
+
     pub fn with_console_io(program: &'a Program, console: C) -> Self {
+        Self::with_program_ref(ProgramRef::Borrowed(program), console)
+    }
+
+    fn with_program_ref(program: ProgramRef<'a>, console: C) -> Self {
         let mut runtime = Self {
             program,
             vars: HashMap::new(),
@@ -1171,7 +1238,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn collect_defs_and_data(&mut self) {
-        for (line_index, line) in self.program.lines.iter().enumerate() {
+        let lines = self.program().lines.clone();
+        for (line_index, line) in lines.iter().enumerate() {
             for stmt in &line.statements {
                 match stmt {
                     Stmt::Def {
@@ -1218,7 +1286,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
 
     fn find_def_end(&self, start: usize) -> usize {
         let mut depth = 0i32;
-        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+        for (index, line) in self.program().lines.iter().enumerate().skip(start) {
             for stmt in &line.statements {
                 match stmt {
                     Stmt::Def { .. } => {
@@ -1237,7 +1305,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
         }
-        self.program.lines.len()
+        self.program().lines.len()
     }
 
     pub fn run(self) -> Result<String> {
@@ -1249,10 +1317,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// output produced before an error is not lost (the original
     /// interpreter renders errors onto the same screen as output).
     pub fn run_capturing(mut self) -> (String, Result<()>) {
-        if self.program.lines.is_empty() {
+        if self.program().lines.is_empty() {
             return (self.console.into_output(), Ok(()));
         }
-        match self.exec_lines(0, self.program.lines.len(), false) {
+        match self.exec_lines(0, self.program().lines.len(), false) {
             Ok(Flow::End | Flow::Next | Flow::Return | Flow::JumpTo(_, _)) => {
                 (self.console.into_output(), Ok(()))
             }
@@ -1287,11 +1355,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     ) -> Result<Flow> {
         let mut index = start_line;
         let mut stmt_from = start_stmt;
-        'lines: while index < self.program.lines.len() {
+        'lines: while index < self.program().lines.len() {
             if index > end_line || (index == end_line && stmt_from >= end_stmt) {
                 break;
             }
-            let line = &self.program.lines[index];
+            let line = &self.program().lines[index];
             let number = line.number;
             let statements = line.statements.clone();
             let mut si = stmt_from;
@@ -1359,7 +1427,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         si += 1;
                     }
                     Flow::Goto(target) => {
-                        let target_index = self.program.index_of(target).ok_or_else(|| {
+                        let target_index = self.program().index_of(target).ok_or_else(|| {
                             BasicError::at(format!("No such line {}", target), number)
                         })?;
                         // A GOTO from a LOCAL error handler escapes the
@@ -1411,7 +1479,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::Nop => Ok(Flow::Next),
             Stmt::Class { .. } => {
                 let end = self.find_class_end(line_index);
-                match self.program.line_number(end + 1) {
+                match self.program().line_number(end + 1) {
                     Some(line) => Ok(Flow::Goto(line)),
                     None => Ok(Flow::End),
                 }
@@ -1520,11 +1588,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     }
                     EventHandler::Gosub(target) => {
                         let target_index = self
-                            .program
+                            .program()
                             .index_of(target)
                             .ok_or_else(|| BasicError::new(format!("No such line {target}")))?;
                         self.enter_call()?;
-                        let result = self.exec_lines(target_index, self.program.lines.len(), true);
+                        let result =
+                            self.exec_lines(target_index, self.program().lines.len(), true);
                         self.leave_call();
                         match result? {
                             Flow::Return | Flow::Next => Ok(Flow::Next),
@@ -1532,7 +1601,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         }
                     }
                     EventHandler::Goto(target) => {
-                        if self.program.index_of(target).is_none() {
+                        if self.program().index_of(target).is_none() {
                             return Err(BasicError::new(format!("No such line {target}")));
                         }
                         Ok(Flow::Goto(target))
@@ -1891,18 +1960,19 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     let target = self.eval(&targets[(sel - 1) as usize])?.as_int()? as u32;
                     if *gosub {
                         let target_index = self
-                            .program
+                            .program()
                             .index_of(target)
                             .ok_or_else(|| BasicError::new(format!("No such line {}", target)))?;
                         self.enter_call()?;
-                        let result = self.exec_lines(target_index, self.program.lines.len(), true);
+                        let result =
+                            self.exec_lines(target_index, self.program().lines.len(), true);
                         self.leave_call();
                         match result? {
                             Flow::Return | Flow::Next => Ok(Flow::Next),
                             other => Ok(other),
                         }
                     } else {
-                        if self.program.index_of(target).is_none() {
+                        if self.program().index_of(target).is_none() {
                             return Err(BasicError::new(format!("No such line {}", target)));
                         }
                         Ok(Flow::Goto(target))
@@ -1929,18 +1999,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::Repeat => self.exec_repeat(line_index, stmt_index),
             Stmt::Until(_) => Ok(Flow::Next),
             Stmt::Goto(line) => {
-                if self.program.index_of(*line).is_none() {
+                if self.program().index_of(*line).is_none() {
                     return Err(BasicError::new(format!("No such line {}", line)));
                 }
                 Ok(Flow::Goto(*line))
             }
             Stmt::Gosub(line) => {
                 let target = self
-                    .program
+                    .program()
                     .index_of(*line)
                     .ok_or_else(|| BasicError::new(format!("No such line {}", line)))?;
                 self.enter_call()?;
-                let result = self.exec_lines(target, self.program.lines.len(), true);
+                let result = self.exec_lines(target, self.program().lines.len(), true);
                 self.leave_call();
                 match result? {
                     Flow::Return | Flow::Next => Ok(Flow::Next),
@@ -1966,7 +2036,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     .find(|def| def.start == line_index)
                     .map(|def| def.end)
                     .unwrap_or(line_index);
-                match self.program.line_number(end + 1) {
+                match self.program().line_number(end + 1) {
                     Some(line) => Ok(Flow::Goto(line)),
                     None => Ok(Flow::End),
                 }
@@ -2341,7 +2411,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         for (position, clause_index) in clauses.iter().enumerate() {
             let next = clauses.get(position + 1).copied().unwrap_or(end_index);
             let body_start = clause_index + 1;
-            match &self.program.lines[*clause_index].statements[0] {
+            let clause_stmt = self.program().lines[*clause_index].statements[0].clone();
+            match &clause_stmt {
                 Stmt::When { tests, body } => {
                     let mut matched = false;
                     for test in tests {
@@ -2386,7 +2457,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn find_case_parts(&self, start: usize) -> Result<(Vec<usize>, usize)> {
         let mut depth = 0i32;
         let mut clauses = Vec::new();
-        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+        for (index, line) in self.program().lines.iter().enumerate().skip(start) {
             for stmt in &line.statements {
                 match stmt {
                     Stmt::Case(_) => depth += 1,
@@ -2433,7 +2504,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn after_index(&self, index: usize) -> Result<Flow> {
-        match self.program.line_number(index + 1) {
+        match self.program().line_number(index + 1) {
             Some(line) => Ok(Flow::Goto(line)),
             None => Ok(Flow::End),
         }
@@ -2622,7 +2693,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     // in turn (recursing for block form, which shares
                     // this construct's ENDIF).
                     let nested =
-                        self.program.lines[index]
+                        self.program().lines[index]
                             .statements
                             .iter()
                             .find_map(|s| match s {
@@ -2643,14 +2714,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 other => return Ok(other),
             }
         }
-        match self.program.line_number(end_index + 1) {
+        match self.program().line_number(end_index + 1) {
             Some(line) => Ok(Flow::Goto(line)),
             None => Ok(Flow::End),
         }
     }
 
     fn else_line_stmt_index(&self, else_index: usize) -> usize {
-        self.program.lines[else_index]
+        self.program().lines[else_index]
             .statements
             .iter()
             .position(|stmt| matches!(stmt, Stmt::ElseWithIf(_)))
@@ -2662,7 +2733,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::IfBlock { cond } => self.exec_if_block(cond, else_index),
             other => {
                 match self.exec_stmt(other, else_index, self.else_line_stmt_index(else_index))? {
-                    Flow::Next => match self.program.line_number(end_index + 1) {
+                    Flow::Next => match self.program().line_number(end_index + 1) {
                         Some(line) => Ok(Flow::Goto(line)),
                         None => Ok(Flow::End),
                     },
@@ -2675,7 +2746,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn find_if_parts(&self, start: usize) -> Result<(Option<usize>, usize)> {
         // Called on an ELSE IF line itself: its inner IF is the subject
         // and the shared ENDIF closes it, so start at depth 1.
-        let mut depth = if self.program.lines.get(start).is_some_and(|line| {
+        let mut depth = if self.program().lines.get(start).is_some_and(|line| {
             line.statements
                 .iter()
                 .any(|s| matches!(s, Stmt::ElseWithIf(_)))
@@ -2685,7 +2756,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             0
         };
         let mut else_index = None;
-        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+        for (index, line) in self.program().lines.iter().enumerate().skip(start) {
             for stmt in &line.statements {
                 match stmt {
                     Stmt::IfBlock { .. } => depth += 1,
@@ -2906,7 +2977,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Flow::Goto(target)) => Err(BasicError::new(format!("GOTO {} from FN", target))),
                 Ok(Flow::JumpTo(line_idx, _)) => Err(BasicError::new(format!(
                     "GOTO {} from FN",
-                    self.program.line_number(line_idx).unwrap_or(0)
+                    self.program().line_number(line_idx).unwrap_or(0)
                 ))),
                 Ok(Flow::End) => Err(BasicError::new("END from FN")),
                 Err(error) => Err(error),
@@ -2961,7 +3032,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
 
     fn find_class_end(&self, start: usize) -> usize {
         let mut depth = 0i32;
-        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+        for (index, line) in self.program().lines.iter().enumerate().skip(start) {
             for stmt in &line.statements {
                 match stmt {
                     Stmt::Class { .. } => depth += 1,
@@ -2975,7 +3046,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
         }
-        self.program.lines.len()
+        self.program().lines.len()
     }
 
     fn ensure_classes(&mut self) -> Result<()> {
@@ -3012,7 +3083,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let mut section_params: Vec<String> = Vec::new();
         let mut section_start = (0usize, 0usize);
 
-        for (li, line) in self.program.lines.iter().enumerate() {
+        for (li, line) in self.program().lines.iter().enumerate() {
             for (si, stmt) in line.statements.iter().enumerate() {
                 if prop_name.is_some() {
                     match stmt {
@@ -3355,7 +3426,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Ok(Flow::Goto(target)) => Err(BasicError::new(format!("GOTO {target} from method"))),
             Ok(Flow::JumpTo(line_idx, _)) => Err(BasicError::new(format!(
                 "GOTO {} from method",
-                self.program.line_number(line_idx).unwrap_or(0)
+                self.program().line_number(line_idx).unwrap_or(0)
             ))),
             Ok(Flow::End) => Err(BasicError::new("END from method")),
             Err(error) => Err(error),
@@ -3610,7 +3681,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
 
     fn exec_repeat(&mut self, line_index: usize, repeat_stmt: usize) -> Result<Flow> {
         let (until_line, until_stmt) = self.find_matching(line_index, repeat_stmt, "UNTIL")?;
-        let until_cond = match self.program.lines[until_line].statements.get(until_stmt) {
+        let until_cond = match self.program().lines[until_line].statements.get(until_stmt) {
             Some(Stmt::Until(expr)) => expr.clone(),
             _ => return Err(BasicError::new("Mistake")),
         };
@@ -3639,7 +3710,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         closing: &str,
     ) -> Result<(usize, usize)> {
         let mut depth = 0i32;
-        for (index, line) in self.program.lines.iter().enumerate().skip(start_line) {
+        for (index, line) in self.program().lines.iter().enumerate().skip(start_line) {
             for (stmt_idx, stmt) in line.statements.iter().enumerate() {
                 if index == start_line && stmt_idx <= start_stmt {
                     continue;
@@ -4488,6 +4559,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 }
 
+impl<C: ConsoleIO> Runtime<'static, C> {
+    /// Creates a runtime owning its program text (REPL sessions,
+    /// which rebuild the program as lines are edited).
+    pub fn with_owned_program(program: Rc<Program>, console: C) -> Self {
+        Self::with_program_ref(ProgramRef::Owned(program), console)
+    }
+}
+
 impl<'a> Runtime<'a, QueueConsole> {
     pub fn new(program: &'a Program, input: Vec<String>) -> Self {
         Self::with_console_io(program, QueueConsole::new(input))
@@ -4584,6 +4663,716 @@ fn is_repeat(stmt: &Stmt) -> bool {
 }
 fn is_until(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Until(_))
+}
+
+/// One stored REPL program line: raw body (for LIST) + parsed form.
+#[derive(Clone)]
+struct StoredLine {
+    body: String,
+    statements: Vec<Stmt>,
+}
+
+const REPL_HELP: &str = "  AUTO [start[,step]]\n  RENUMBER [start[,step]]\n  LVAR\n  LIST [n|a-b|a-|-b]\n  LOAD/SAVE/APPEND file\n  NEW\n  OLD\n  RUN\n  QUIT\n";
+
+/// Interactive session: a persistent interpreter plus a stored
+/// program edited line by line (mirrors the original's
+/// `enter_line` semantics: numbered lines store/replace/delete,
+/// unnumbered lines are commands or immediate statements).
+pub struct Session<C: ConsoleIO = QueueConsole> {
+    rt: Runtime<'static, C>,
+    lines: HashMap<u32, StoredLine>,
+    auto: Option<(u32, u32)>,
+    old_program: Option<HashMap<u32, StoredLine>>,
+    quit: bool,
+}
+
+impl<C: ConsoleIO> Session<C> {
+    pub fn new(console: C) -> Self {
+        Self {
+            rt: Runtime::with_owned_program(
+                Rc::new(Program {
+                    lines: Vec::new(),
+                    source: String::new(),
+                }),
+                console,
+            ),
+            lines: HashMap::new(),
+            auto: None,
+            old_program: None,
+            quit: false,
+        }
+    }
+
+    pub fn is_quit(&self) -> bool {
+        self.quit
+    }
+
+    pub fn prompt(&self) -> String {
+        match self.auto {
+            Some((next, _)) => format!("AUTO {next}> "),
+            None => "> ".to_string(),
+        }
+    }
+
+    /// Drains buffered console output (queue consoles; direct
+    /// consoles write through and return "").
+    pub fn take_output(&mut self) -> String {
+        self.rt.console.take_output()
+    }
+
+    /// Reads the next console input line (the REPL command loop
+    /// and BASIC INPUT share the same console).
+    pub fn read_line(&mut self) -> Option<String> {
+        self.rt.console.read_line()
+    }
+
+    fn write_out(&mut self, text: &str) {
+        self.rt.console.write(text.as_bytes());
+    }
+
+    fn print_error(&mut self, message: &str) {
+        self.write_out(&format!("\n{message}\n"));
+    }
+
+    /// Enters one typed line (without its terminator).
+    pub fn enter_line(&mut self, raw: &str) {
+        let raw = raw.trim_end();
+        if let Some((next, _step)) = self.auto {
+            let text = raw.trim();
+            if text.is_empty() {
+                return;
+            }
+            if text == "." || text.eq_ignore_ascii_case("AUTO OFF") {
+                self.auto = None;
+                self.write_out("AUTO OFF\n");
+                return;
+            }
+            if !text.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                self.enter_numbered(next, text);
+                return;
+            }
+        }
+        let trimmed = raw.trim_start();
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            if let Ok(ln) = digits.parse::<u32>() {
+                let body = trimmed[digits.len()..].trim();
+                self.enter_numbered(ln, body);
+                return;
+            }
+        }
+        self.immediate(raw.trim());
+    }
+
+    fn enter_numbered(&mut self, ln: u32, body: &str) {
+        if body.is_empty() {
+            self.lines.remove(&ln);
+        } else {
+            match crate::parser::parse_program(&format!("{ln} {body}")) {
+                Ok(parsed) if parsed.lines.len() == 1 => {
+                    self.lines.insert(
+                        ln,
+                        StoredLine {
+                            body: body.to_string(),
+                            statements: parsed.lines[0].statements.clone(),
+                        },
+                    );
+                }
+                Ok(_) => {
+                    self.print_error("Mistake");
+                    return;
+                }
+                Err(error) => {
+                    self.print_error(&error.message);
+                    return;
+                }
+            }
+        }
+        self.rebuild_program();
+        if let Some((_, step)) = self.auto {
+            self.auto = Some((ln.saturating_add(step), step));
+        }
+    }
+
+    fn rebuild_program(&mut self) {
+        let lines: Vec<Line> = self
+            .lines
+            .iter()
+            .map(|(number, stored)| Line {
+                number: *number,
+                statements: stored.statements.clone(),
+            })
+            .collect();
+        self.rt.program = ProgramRef::Owned(Rc::new(Program {
+            lines,
+            source: String::new(),
+        }));
+        self.rt.reset_program_state();
+    }
+
+    fn immediate(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let upper = text.to_ascii_uppercase();
+        if upper == "QUIT" || upper == "EXIT" {
+            self.quit = true;
+            return;
+        }
+        if upper == "RUN" {
+            self.run_stored();
+            return;
+        }
+        if upper == "NEW" {
+            self.old_program = Some(core::mem::take(&mut self.lines));
+            self.rt.reset_state();
+            self.rebuild_program();
+            return;
+        }
+        if upper == "OLD" {
+            match self.old_program.clone() {
+                Some(old) => {
+                    self.lines = old;
+                    self.rebuild_program();
+                }
+                None => self.write_out("No old program\n"),
+            }
+            return;
+        }
+        if upper == "HELP" {
+            self.write_out(REPL_HELP);
+            return;
+        }
+        if upper == "AUTO" || upper.starts_with("AUTO ") {
+            self.auto_command(text);
+            return;
+        }
+        if upper == "LIST" || upper == "LISTO" || upper.starts_with("LIST ") {
+            self.list_command(text, upper == "LISTO");
+            return;
+        }
+        if upper == "RENUMBER" || upper.starts_with("RENUMBER ") {
+            self.renumber_command(text);
+            return;
+        }
+        if upper == "LVAR" {
+            self.lvar_command();
+            return;
+        }
+        if upper.starts_with("LOAD ") || upper.starts_with("SAVE ") || upper.starts_with("APPEND ")
+        {
+            self.file_command(text);
+            return;
+        }
+        if text.starts_with('*') {
+            self.star_command(text);
+            return;
+        }
+        self.exec_immediate(text);
+    }
+
+    fn auto_command(&mut self, text: &str) {
+        let arg = text[4..].trim();
+        if arg.eq_ignore_ascii_case("OFF") {
+            self.auto = None;
+            self.write_out("AUTO OFF\n");
+            return;
+        }
+        let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+        let (start, step) = if compact.is_empty() {
+            let step = 10u32;
+            let start = self
+                .lines
+                .keys()
+                .max()
+                .map(|max| max.saturating_add(step))
+                .unwrap_or(10);
+            (start, step)
+        } else {
+            let parts: Vec<&str> = compact.split(',').collect();
+            let parse = |s: &str| s.parse::<u32>().ok();
+            let start = parts.first().and_then(|s| parse(s));
+            let step = if parts.len() > 1 {
+                parse(parts[1])
+            } else {
+                Some(10)
+            };
+            match (start, step) {
+                (Some(start), Some(step)) if parts.len() <= 2 && step > 0 => (start, step),
+                _ => {
+                    self.print_error("Mistake");
+                    return;
+                }
+            }
+        };
+        self.auto = Some((start, step));
+        self.write_out(&format!("AUTO {start},{step}\n"));
+    }
+
+    fn list_command(&mut self, text: &str, listo: bool) {
+        if listo {
+            self.print_list(None, None);
+            return;
+        }
+        let arg: String = text[4..].chars().filter(|c| !c.is_whitespace()).collect();
+        if arg.is_empty() {
+            self.print_list(None, None);
+            return;
+        }
+        if let Ok(n) = arg.parse::<u32>() {
+            self.print_list(Some(n), Some(n));
+            return;
+        }
+        if let Some((a, b)) = arg.split_once('-') {
+            let lo = if a.is_empty() {
+                None
+            } else {
+                match a.parse::<u32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        self.print_error("Mistake");
+                        return;
+                    }
+                }
+            };
+            let hi = if b.is_empty() {
+                None
+            } else {
+                match b.parse::<u32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        self.print_error("Mistake");
+                        return;
+                    }
+                }
+            };
+            if lo.is_none() && hi.is_none() {
+                self.print_error("Mistake");
+                return;
+            }
+            self.print_list(lo, hi);
+            return;
+        }
+        self.print_error("Mistake");
+    }
+
+    fn print_list(&mut self, lo: Option<u32>, hi: Option<u32>) {
+        let mut out = String::new();
+        for (number, stored) in &self.lines {
+            if lo.is_some_and(|lo| *number < lo) || hi.is_some_and(|hi| *number > hi) {
+                continue;
+            }
+            out.push_str(&format!("{number} {}\n", stored.body));
+        }
+        self.write_out(&out);
+    }
+
+    fn renumber_command(&mut self, text: &str) {
+        let arg: String = text[8..].chars().filter(|c| !c.is_whitespace()).collect();
+        let (start, step) = (10u32, 10u32);
+        let (start, step) = if arg.is_empty() {
+            (start, step)
+        } else {
+            let parts: Vec<&str> = arg.split(',').collect();
+            let s = parts.first().and_then(|p| p.parse::<u32>().ok());
+            let st = if parts.len() > 1 {
+                parts[1].parse::<u32>().ok()
+            } else {
+                Some(10)
+            };
+            match (s, st) {
+                (Some(s), Some(st)) if parts.len() <= 2 && st > 0 => (s, st),
+                _ => {
+                    self.print_error("Mistake");
+                    return;
+                }
+            }
+        };
+        self.renumber(start, step);
+    }
+
+    fn renumber(&mut self, start: u32, step: u32) {
+        if step == 0 {
+            self.print_error("Mistake");
+            return;
+        }
+        let old_keys: Vec<u32> = self.lines.keys().cloned().collect();
+        let mut mapping: HashMap<u32, u32> = HashMap::new();
+        for (i, old) in old_keys.iter().enumerate() {
+            mapping.insert(*old, start + (i as u32) * step);
+        }
+        let old_lines = core::mem::take(&mut self.lines);
+        let mut new_lines: HashMap<u32, StoredLine> = HashMap::new();
+        for old in old_keys {
+            let stored = old_lines.get(&old).unwrap().clone();
+            let new_number = mapping[&old];
+            // Rewrite GOTO/GOSUB/RESTORE line references in the body.
+            let rewritten = rewrite_line_refs(&stored.body, &mapping);
+            match crate::parser::parse_program(&format!("{new_number} {rewritten}")) {
+                Ok(parsed) if parsed.lines.len() == 1 => {
+                    new_lines.insert(
+                        new_number,
+                        StoredLine {
+                            body: rewritten,
+                            statements: parsed.lines[0].statements.clone(),
+                        },
+                    );
+                }
+                _ => {
+                    self.lines = old_lines;
+                    self.print_error("Mistake");
+                    return;
+                }
+            }
+        }
+        self.lines = new_lines;
+        self.rebuild_program();
+    }
+
+    fn lvar_command(&mut self) {
+        let entries: Vec<(String, String)> = self
+            .rt
+            .vars
+            .iter()
+            .map(|(name, value)| {
+                let text = match value {
+                    Value::Str(s) => s.clone(),
+                    Value::Obj(data) => {
+                        let class = data.borrow().class.clone();
+                        if class.is_empty() {
+                            "<NOTHING>".to_string()
+                        } else {
+                            format!("<{class}>")
+                        }
+                    }
+                    Value::Num(n) => format_number_at(*n, self.rt.at_pct as i64),
+                };
+                (name.clone(), text)
+            })
+            .collect();
+        let mut out = String::new();
+        for (name, text) in entries {
+            out.push_str(&format!("{name}={text}\n"));
+        }
+        self.write_out(&out);
+    }
+
+    #[cfg(feature = "std")]
+    fn file_command(&mut self, text: &str) {
+        let verb_end = text.find(char::is_whitespace).unwrap_or(text.len());
+        let verb = text[..verb_end].to_ascii_uppercase();
+        let fname = text[verb_end..].trim().trim_matches('"');
+        if fname.is_empty() {
+            self.write_out("Mistake\n");
+            return;
+        }
+        match verb.as_str() {
+            "LOAD" => {
+                self.load_path(fname, true);
+            }
+            "APPEND" => {
+                self.load_path(fname, false);
+            }
+            "SAVE" if self.save_path(fname).is_err() => {
+                self.write_out("No such file\n");
+            }
+            "SAVE" => {}
+            _ => {}
+        }
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn file_command(&mut self, _text: &str) {
+        self.write_out("Mistake\n");
+    }
+
+    #[cfg(feature = "std")]
+    fn save_path(&self, path: &str) -> std::io::Result<()> {
+        let mut text = String::new();
+        for (number, stored) in &self.lines {
+            text.push_str(&format!("{number} {}\n", stored.body));
+        }
+        std::fs::write(path, text)
+    }
+
+    #[cfg(feature = "std")]
+    fn load_path(&mut self, path: &str, reset: bool) -> bool {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(_) => {
+                self.write_out("No such file\n");
+                return false;
+            }
+        };
+        if reset {
+            self.lines.clear();
+            self.rt.reset_state();
+        }
+        for raw_line in text.lines() {
+            if !self.enter_file_line(raw_line) {
+                break;
+            }
+        }
+        self.rebuild_program();
+        true
+    }
+
+    /// Stores one numbered line from a loaded file. Returns false
+    /// (stopping the load) after reporting an error.
+    #[cfg(feature = "std")]
+    fn enter_file_line(&mut self, raw_line: &str) -> bool {
+        let s = raw_line.trim();
+        if s.is_empty() {
+            return true;
+        }
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            self.print_error("Bad program");
+            return false;
+        }
+        let Ok(ln) = digits.parse::<u32>() else {
+            self.print_error("Bad program");
+            return false;
+        };
+        let body = s[digits.len()..].trim();
+        if body.is_empty() {
+            self.lines.remove(&ln);
+            return true;
+        }
+        match crate::parser::parse_program(&format!("{ln} {body}")) {
+            Ok(parsed) if parsed.lines.len() == 1 => {
+                self.lines.insert(
+                    ln,
+                    StoredLine {
+                        body: body.to_string(),
+                        statements: parsed.lines[0].statements.clone(),
+                    },
+                );
+                true
+            }
+            _ => {
+                self.print_error("Mistake");
+                false
+            }
+        }
+    }
+
+    fn star_command(&mut self, text: &str) {
+        #[cfg(feature = "std")]
+        {
+            let body = text[1..].trim();
+            let mut parts = body.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+            let arg = parts.next().unwrap_or("").trim().trim_matches('"');
+            match cmd.as_str() {
+                "CAT" => {
+                    let dir = if arg.is_empty() { "." } else { arg };
+                    match std::fs::read_dir(dir) {
+                        Ok(entries) => {
+                            let mut names: Vec<String> = entries
+                                .flatten()
+                                .filter_map(|e| e.file_name().into_string().ok())
+                                .filter(|name| name.ends_with(".bas"))
+                                .collect();
+                            names.sort();
+                            let mut out = String::new();
+                            for name in names {
+                                out.push_str(&name);
+                                out.push(' ');
+                            }
+                            out.push('\n');
+                            self.write_out(&out);
+                        }
+                        Err(_) => self.write_out("No such directory\n"),
+                    }
+                }
+                "DIR" => {
+                    if let Ok(dir) = std::env::current_dir() {
+                        self.write_out(&format!("{}\n", dir.display()));
+                    }
+                }
+                "TYPE" => match std::fs::read_to_string(arg) {
+                    Ok(content) => self.write_out(&content),
+                    Err(_) => self.write_out("No such file\n"),
+                },
+                "SAVE" => {
+                    if arg.is_empty() {
+                        self.write_out("Mistake\n");
+                    } else if self.save_path(arg).is_ok() {
+                        self.write_out(&format!("Saved {arg}\n"));
+                    } else {
+                        self.write_out("No such file\n");
+                    }
+                }
+                "LOAD" => {
+                    if self.load_path(arg, true) {
+                        self.write_out("\n");
+                    }
+                }
+                "HELP" => {
+                    self.write_out("SOPHIE BASIC: *SAVE *LOAD *CAT *DIR *TYPE *HELP\n");
+                }
+                _ => self.write_out("Bad command\n"),
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = text;
+            self.write_out("Bad command\n");
+        }
+    }
+
+    fn run_stored(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let rt = &mut self.rt;
+        rt.vars.clear();
+        rt.arrays.clear();
+        rt.frames.clear();
+        rt.private_store.clear();
+        rt.private_calls.clear();
+        rt.call_stack.clear();
+        rt.local_shadow.clear();
+        rt.me_stack.clear();
+        rt.with_stack.clear();
+        rt.error_active = false;
+        rt.data_pos = 0;
+        rt.return_value = None;
+        rt.call_depth = 0;
+        rt.asm_next = 0x8000;
+        rt.p_percent = 0x8000;
+        rt.classes.clear();
+        rt.classes_scanned = false;
+        let end = rt.program().lines.len();
+        let result = rt.exec_lines(0, end, false);
+        match result {
+            Ok(Flow::End | Flow::Next | Flow::JumpTo(..)) => {}
+            Ok(Flow::Goto(line)) => self.print_error(&format!("No such line {line}")),
+            Ok(Flow::Exit(kind)) => self.print_error(&format!("EXIT {kind} outside loop")),
+            Ok(Flow::Return) => self.print_error("Not in a PROC/FN"),
+            Err(error) => self.print_error(&error.message),
+        }
+    }
+
+    fn exec_immediate(&mut self, text: &str) {
+        let parsed = match crate::parser::parse_program(text) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.print_error(&error.message);
+                return;
+            }
+        };
+        if parsed.lines.is_empty() {
+            return;
+        }
+        // Block closers/continuations need program lines around them.
+        if let Some(first) = parsed.lines[0].statements.first() {
+            if let Some(keyword) = continuation_keyword(first) {
+                self.print_error(&format!(
+                    "Mistake: {keyword} needs a line number; number every line of a block"
+                ));
+                return;
+            }
+        }
+        let mut lines: Vec<Line> = self
+            .lines
+            .iter()
+            .map(|(number, stored)| Line {
+                number: *number,
+                statements: stored.statements.clone(),
+            })
+            .collect();
+        let start = lines.len();
+        for line in parsed.lines {
+            lines.push(Line {
+                number: 0,
+                statements: line.statements,
+            });
+        }
+        let end = lines.len();
+        self.rt.program = ProgramRef::Owned(Rc::new(Program {
+            lines,
+            source: String::new(),
+        }));
+        self.rt.reset_program_state();
+        let result = self.rt.exec_lines(start, end, false);
+        self.rebuild_program();
+        match result {
+            Ok(Flow::End | Flow::Next | Flow::JumpTo(..)) => {}
+            Ok(Flow::Goto(line)) => self.print_error(&format!("No such line {line}")),
+            Ok(Flow::Exit(kind)) => self.print_error(&format!("EXIT {kind} outside loop")),
+            Ok(Flow::Return) => self.print_error("Not in a PROC/FN"),
+            Err(error) => self.print_error(&error.message),
+        }
+    }
+}
+
+impl Session<QueueConsole> {
+    pub fn with_input(input: Vec<String>) -> Self {
+        Self::new(QueueConsole::new(input))
+    }
+}
+
+/// Keywords that are meaningless as immediate statements.
+fn continuation_keyword(stmt: &Stmt) -> Option<&'static str> {
+    Some(match stmt {
+        Stmt::Else | Stmt::ElseWithIf(_) => "ELSE",
+        Stmt::EndIf => "ENDIF",
+        Stmt::Next(_) => "NEXT",
+        Stmt::Until(_) => "UNTIL",
+        Stmt::EndWhile => "ENDWHILE",
+        Stmt::When { .. } => "WHEN",
+        Stmt::Otherwise { .. } => "OTHERWISE",
+        Stmt::EndCase => "ENDCASE",
+        Stmt::EndDef => "ENDPROC",
+        Stmt::MethodEnd => "ENDSUB",
+        Stmt::EndProperty => "ENDPROPERTY",
+        Stmt::EndWith => "ENDWITH",
+        Stmt::PropSectionEnd => "ENDGET",
+        _ => return None,
+    })
+}
+
+/// Rewrites GOTO/GOSUB/RESTORE numeric targets found in `mapping`,
+/// via the token stream (numbers following those keywords only).
+fn rewrite_line_refs(body: &str, mapping: &HashMap<u32, u32>) -> String {
+    let Ok(mut tokens) = crate::lexer::lex_line(body) else {
+        return body.to_string();
+    };
+    let mut prev_keyword = false;
+    for token in tokens.iter_mut() {
+        let keyword =
+            token.is_ident("GOTO") || token.is_ident("GOSUB") || token.is_ident("RESTORE");
+        if prev_keyword {
+            if let crate::lexer::Token::Number(n) = token {
+                if *n >= 0.0 && *n == (*n as i64) as f64 {
+                    if let Some(new) = mapping.get(&(*n as u32)) {
+                        *n = *new as f64;
+                    }
+                }
+            }
+        }
+        prev_keyword = keyword;
+    }
+    let mut out = String::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        match token {
+            crate::lexer::Token::Number(n) => out.push_str(&format_number(*n)),
+            crate::lexer::Token::Str(s) => {
+                out.push('"');
+                out.push_str(&s.replace('"', "\"\""));
+                out.push('"');
+            }
+            crate::lexer::Token::Ident(s) => out.push_str(s),
+            crate::lexer::Token::Sym(c) => out.push(*c),
+            crate::lexer::Token::Op(s) => out.push_str(s),
+        }
+    }
+    out
 }
 
 pub fn run_program(program: &Program, input: Vec<String>) -> Result<String> {

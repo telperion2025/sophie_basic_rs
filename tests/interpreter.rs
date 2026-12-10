@@ -1,5 +1,5 @@
 use sophie_basic::platform::ConsoleIO;
-use sophie_basic::runtime::Runtime;
+use sophie_basic::runtime::{Runtime, Session};
 use sophie_basic::{parse_program, run_source};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -238,6 +238,82 @@ fn def_same_line_body() {
 100 DEF FNf(N) IF N<2 THEN =N ELSE =9
 "#;
     assert_eq!(run(source), "         1\n         9\n");
+}
+
+#[test]
+fn repl_store_list_run_and_immediate() {
+    let mut session = Session::with_input(Vec::new());
+    session.enter_line("10 X=21");
+    session.enter_line("20 PRINT X*2");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("LIST");
+    assert_eq!(session.take_output(), "10 X=21\n20 PRINT X*2\n");
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "        42\n");
+    // Variables set by RUN persist for immediate statements.
+    session.enter_line("PRINT X+1");
+    assert_eq!(session.take_output(), "        22\n");
+    // Bare number deletes the stored line.
+    session.enter_line("10");
+    session.enter_line("LIST");
+    assert_eq!(session.take_output(), "20 PRINT X*2\n");
+}
+
+#[test]
+fn repl_new_old_and_error_recovery() {
+    let mut session = Session::with_input(Vec::new());
+    session.enter_line("10 PRINT 1");
+    session.enter_line("NEW");
+    session.enter_line("LIST");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("OLD");
+    session.enter_line("LIST");
+    assert_eq!(session.take_output(), "10 PRINT 1\n");
+    // Errors are reported and the session continues.
+    session.enter_line("PRINT 1/0");
+    assert_eq!(session.take_output(), "\nDivision by zero\n");
+    session.enter_line("PRINT \"alive\"");
+    assert_eq!(session.take_output(), "alive\n");
+    assert!(!session.is_quit());
+    session.enter_line("QUIT");
+    assert!(session.is_quit());
+}
+
+#[test]
+fn repl_auto_and_renumber() {
+    let mut session = Session::with_input(Vec::new());
+    session.enter_line("AUTO");
+    assert_eq!(session.take_output(), "AUTO 10,10\n");
+    assert_eq!(session.prompt(), "AUTO 10> ");
+    session.enter_line("GOTO 30");
+    assert_eq!(session.prompt(), "AUTO 20> ");
+    session.enter_line("PRINT \"bad\"");
+    session.enter_line("PRINT \"ok\"");
+    session.enter_line(".");
+    assert_eq!(session.take_output(), "AUTO OFF\n");
+    session.enter_line("RENUMBER 100,5");
+    session.enter_line("LIST");
+    assert_eq!(
+        session.take_output(),
+        "100 GOTO 110\n105 PRINT \"bad\"\n110 PRINT \"ok\"\n"
+    );
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "ok\n");
+}
+
+#[test]
+fn repl_load_save_roundtrip() {
+    let path = std::env::temp_dir().join(format!("sophie_repl_{}.bas", std::process::id()));
+    let mut session = Session::with_input(Vec::new());
+    session.enter_line("10 PRINT 7");
+    session.enter_line("20 PRINT 8");
+    session.enter_line(&format!("SAVE {}", path.display()));
+    assert_eq!(session.take_output(), "");
+    session.enter_line("NEW");
+    session.enter_line(&format!("LOAD {}", path.display()));
+    session.enter_line("LIST");
+    assert_eq!(session.take_output(), "10 PRINT 7\n20 PRINT 8\n");
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
