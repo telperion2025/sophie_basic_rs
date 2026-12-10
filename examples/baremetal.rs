@@ -31,7 +31,7 @@ fn main() {
 #[cfg(target_os = "none")]
 mod baremetal {
     use core::alloc::GlobalAlloc;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     use core::arch::global_asm;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -114,11 +114,53 @@ mod baremetal {
         "b rust_start"
     );
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(not(target_arch = "aarch64"), not(target_arch = "arm")))]
     #[no_mangle]
     pub extern "C" fn _start() -> ! {
         rust_start()
     }
+
+    #[cfg(target_arch = "arm")]
+    global_asm!(
+        ".pushsection .vector_table, \"a\"",
+        ".global VECTOR_TABLE",
+        "VECTOR_TABLE:",
+        ".word _stack_top",
+        ".word Reset",
+        ".popsection",
+        ".global Reset",
+        ".type Reset, %function",
+        "Reset:",
+        "ldr r0, =_sidata",
+        "ldr r1, =_sdata",
+        "ldr r2, =_edata",
+        "b 2f",
+        "1:",
+        "ldr r3, [r0], #4",
+        "str r3, [r1], #4",
+        "2:",
+        "cmp r1, r2",
+        "blo 1b",
+        "ldr r1, =_sbss",
+        "ldr r2, =_ebss",
+        "movs r3, #0",
+        "b 3f",
+        "4:",
+        "str r3, [r1], #4",
+        "3:",
+        "cmp r1, r2",
+        "blo 4b",
+        // Enable the FPU (SCB CPACR CP10/CP11): soft-float helpers for f64
+        // conversion emit VFP instructions, which fault while disabled.
+        "ldr r0, =0xE000ED88",
+        "ldr r1, [r0]",
+        "ldr r2, =0x00F00000",
+        "orr r1, r1, r2",
+        "str r1, [r0]",
+        "dsb",
+        "isb",
+        "b rust_start"
+    );
 
     #[no_mangle]
     extern "C" fn rust_start() -> ! {
@@ -127,12 +169,25 @@ mod baremetal {
         exit_semihosting()
     }
 
+    #[cfg(not(target_arch = "arm"))]
     fn uart_write(bytes: &[u8]) {
         const DR: *mut u32 = 0x0900_0000 as *mut u32;
         const FR: *const u32 = 0x0900_0018 as *const u32;
         for &byte in bytes {
             while unsafe { core::ptr::read_volatile(FR) } & 0x20 != 0 {}
             unsafe { core::ptr::write_volatile(DR, byte as u32) };
+        }
+    }
+
+    #[cfg(target_arch = "arm")]
+    fn uart_write(bytes: &[u8]) {
+        // CMSDK APB UART (mps2-an385 UART0): DATA at +0x00, STATE at +0x04
+        // with TXBF (bit 1) set while the transmit buffer is full.
+        const DATA: *mut u32 = 0x4000_4000 as *mut u32;
+        const STATE: *const u32 = 0x4000_4004 as *const u32;
+        for &byte in bytes {
+            while unsafe { core::ptr::read_volatile(STATE) } & 0x2 != 0 {}
+            unsafe { core::ptr::write_volatile(DATA, byte as u32) };
         }
     }
 
@@ -147,7 +202,16 @@ mod baremetal {
                 options(noreturn)
             );
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "arm")]
+        unsafe {
+            core::arch::asm!(
+                "bkpt 0xab",
+                in("r0") 0x18u32,
+                in("r1") 0u32,
+                options(noreturn)
+            );
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
         loop {
             core::hint::spin_loop();
         }
