@@ -483,8 +483,37 @@ run_baremetal_rust() {
   echo "ok arm64 baremetal-rust"
 }
 
+run_baremetal_thumb() {
+  if ! command -v qemu-system-arm >/dev/null 2>&1; then
+    if [ "${REQUIRE_QEMU:-0}" = "1" ]; then
+      echo "FAIL thumb baremetal-rust: no qemu-system-arm" >&2
+      exit 1
+    fi
+    echo "skip thumb baremetal-rust: no qemu-system-arm"
+    return 0
+  fi
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "skip thumb baremetal-rust: no rustup"
+    return 0
+  fi
+  rustup target add thumbv7em-none-eabi >/dev/null 2>&1 || true
+  RUSTFLAGS="-C link-arg=-Texamples/baremetal-thumb.ld" \
+    cargo build --quiet --example baremetal --no-default-features --target thumbv7em-none-eabi
+  out="$(timeout 6s qemu-system-arm -M mps2-an385 -kernel target/thumbv7em-none-eabi/debug/examples/baremetal -display none -serial stdio -monitor none -semihosting < /dev/null 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="${out%__SOPHIE_CAPTURE_END__}"
+  expected=$'        42\nOK\n'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL thumb baremetal-rust"
+    printf 'expected: [%s]\n' "$expected"
+    printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
+  echo "ok thumb baremetal-rust"
+}
+
 try arm64 --elf-arm64 qemu-aarch64-static qemu-aarch64
 try arm32 --elf-arm32 qemu-arm-static qemu-arm
 run_baremetal arm64 --elf-arm64-bare qemu-system-aarch64 cortex-a57
 run_baremetal arm32 --elf-arm32-bare qemu-system-arm cortex-a15
 run_baremetal_rust
+run_baremetal_thumb

@@ -181,10 +181,12 @@ mod baremetal {
 
     #[cfg(target_arch = "arm")]
     fn uart_write(bytes: &[u8]) {
-        // CMSDK APB UART (mps2-an385 UART0): DATA at +0x00, STATE at +0x04
-        // with TXBF (bit 1) set while the transmit buffer is full.
+        // CMSDK APB UART (mps2 UART0): DATA at +0x00, STATE at +0x04
+        // with TXBF (bit 1) set while the transmit buffer is full. The
+        // transmitter is disabled at reset, so set CTRL.TXE (bit 0) first.
         const DATA: *mut u32 = 0x4000_4000 as *mut u32;
         const STATE: *const u32 = 0x4000_4004 as *const u32;
+        unsafe { core::ptr::write_volatile(DATA.add(2), 1) };
         for &byte in bytes {
             while unsafe { core::ptr::read_volatile(STATE) } & 0x2 != 0 {}
             unsafe { core::ptr::write_volatile(DATA, byte as u32) };

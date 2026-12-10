@@ -129,8 +129,9 @@ the hosted runtime, file library loader, CLI, and native ARM compiler). The
 core (including the interpreter runtime) cross-compiles for
 `thumbv7em-none-eabihf` and `aarch64-unknown-none`
 (`tools/check_baremetal.sh`, CI-gated), and the `baremetal` example links it
-into a runnable QEMU `virt` image executing an interpreted program (panic
-handler, bump allocator, PL011 output, FP/SIMD enabled at entry);
+into runnable QEMU images executing an interpreted program (AArch64 `virt`
+and Cortex-M `mps2-an385`; panic handler, bump allocator, UART output,
+FP/SIMD enabled at entry);
 `src/platform.rs` defines the console/file traits forming the platform
 boundary; the hosted runtime implements file I/O behind `FileIO`
 (`StdFiles`) and console I/O behind `ConsoleIO` (`QueueConsole`, an injected
