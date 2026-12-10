@@ -64,6 +64,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         error_handler: None,
         current_line: 0,
         rng_state_offset: None,
+        baremetal: false,
     };
     c.emit_expr(expr, 0)?;
     match mode {
@@ -140,6 +141,7 @@ struct Compiler {
     error_handler: Option<Vec<Stmt>>,  // compile-time ON ERROR handler statements
     current_line: u32,                 // line being compiled (for ERL)
     rng_state_offset: Option<usize>,   // .data offset of the 64-bit RND state
+    baremetal: bool,                   // emit UART/semihosting instead of Linux syscalls
 }
 
 impl Compiler {
@@ -1457,9 +1459,13 @@ impl Compiler {
                     // ARM32 data-processing immediates cannot encode arbitrary PC-relative
                     // byte offsets. Generated Linux ELFs are linked at 0x400000; use
                     // absolute addresses in MOVW/MOVT pairs instead.
-                    const ELF_BASE: usize = 0x400_000;
+                    let elf_base: usize = if self.baremetal {
+                        0x4000_0000
+                    } else {
+                        0x400_000
+                    };
                     const HEADER_LEN: usize = 52 + 32;
-                    let runtime_target = ELF_BASE + HEADER_LEN + target;
+                    let runtime_target = elf_base + HEADER_LEN + target;
                     let low = (runtime_target & 0xFFFF) as u32;
                     let high = ((runtime_target >> 16) & 0xFFFF) as u32;
                     let movw =
@@ -1649,23 +1655,62 @@ impl Compiler {
 
         self.emit_move(10, 1)?;
         self.emit_move(11, 2)?; // preserve output ptr/len
-                                // fd from the output cell (PRINT# target); 0 means stdout. Use r3 as
-                                // the address scratch: emit_pad_to_zone keeps its counter in r12
-                                // across emit_write calls.
-        self.emit_adr(3, output_fd_offset);
-        self.emit_load_base(0, 3)?;
-        self.emit_cmp_imm(0, 0);
-        self.emit_bcond_label(1, fd_ready); // ne => configured fd
-        self.emit_imm(0, 1)?;
-        self.place_label(fd_ready);
-        match self.mode {
-            ArmMode::Arm64 => {
-                self.emit_imm(8, 64)?;
-                self.emit_word(0xD400_0001, "svc #0");
+        if self.baremetal {
+            // PL011 UART0 on QEMU virt: poll FR.TXFF (bit 5) then store to DR.
+            let uart_loop = self.new_label();
+            let uart_poll = self.new_label();
+            let uart_done = self.new_label();
+            self.emit_imm(5, 0x0900_0018)?; // UARTFR
+            self.emit_imm(6, 0x0900_0000)?; // UARTDR
+            self.emit_imm(9, 32)?; // TXFF mask
+            self.emit_imm(7, 0)?; // index
+            self.place_label(uart_loop);
+            self.emit_cmp_reg(7, 11);
+            self.emit_bcond_label(0xA, uart_done); // ge => all bytes sent
+            self.place_label(uart_poll);
+            self.emit_load_base(8, 5)?;
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_word(0x8A00_0000 | (9 << 16) | (8 << 5) | 8, "and x8, x8, x9")
+                }
+                ArmMode::Arm32 => {
+                    self.emit_word(0xE000_0000 | (8 << 16) | (8 << 12) | 9, "and r8, r8, r9")
+                }
             }
-            ArmMode::Arm32 => {
-                self.emit_imm(7, 4)?;
-                self.emit_word(0xEF00_0000, "svc #0");
+            self.emit_cmp_imm(8, 0);
+            self.emit_bcond_label(1, uart_poll); // ne => TX FIFO full, wait
+            self.emit_move(4, 10)?;
+            self.emit_add_regs(4, 4, 7);
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3940_0088, "ldrb w8, [x4]"),
+                ArmMode::Arm32 => self.emit_word(0xE5D4_8000, "ldrb r8, [r4]"),
+            }
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3900_00C8, "strb w8, [x6]"),
+                ArmMode::Arm32 => self.emit_word(0xE5C6_8000, "strb r8, [r6]"),
+            }
+            self.emit_add_imm(7, 7, 1)?;
+            self.emit_branch(uart_loop);
+            self.place_label(uart_done);
+        } else {
+            // fd from the output cell (PRINT# target); 0 means stdout. Use r3 as
+            // the address scratch: emit_pad_to_zone keeps its counter in r12
+            // across emit_write calls.
+            self.emit_adr(3, output_fd_offset);
+            self.emit_load_base(0, 3)?;
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(1, fd_ready); // ne => configured fd
+            self.emit_imm(0, 1)?;
+            self.place_label(fd_ready);
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_imm(8, 64)?;
+                    self.emit_word(0xD400_0001, "svc #0");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_imm(7, 4)?;
+                    self.emit_word(0xEF00_0000, "svc #0");
+                }
             }
         }
 
@@ -2273,6 +2318,11 @@ impl Compiler {
     }
 
     fn emit_concat(&mut self, left: &Expr, right: &Expr) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: string concatenation not available baremetal",
+            ));
+        }
         let saved_cursor = self.temp_cursor;
         let base = self.temp_base + self.temp_cursor;
         let left_ptr_slot = base;
@@ -2582,6 +2632,11 @@ impl Compiler {
     }
 
     fn emit_string_repeat(&mut self, args: &[Expr]) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: STRING$ not available baremetal",
+            ));
+        }
         let saved_cursor = self.temp_cursor;
         let base = self.temp_base + self.temp_cursor;
         let n_slot = base;
@@ -3365,9 +3420,13 @@ impl Compiler {
                         }
                         ArmMode::Arm32 => {
                             // Absolute address (ELF is linked at 0x400000), as in patch_data.
-                            const ELF_BASE: usize = 0x400_000;
+                            let elf_base: usize = if self.baremetal {
+                                0x4000_0000
+                            } else {
+                                0x400_000
+                            };
                             const HEADER_LEN: usize = 52 + 32;
-                            let runtime_target = ELF_BASE + HEADER_LEN + target;
+                            let runtime_target = elf_base + HEADER_LEN + target;
                             let low = (runtime_target & 0xFFFF) as u32;
                             let high = ((runtime_target >> 16) & 0xFFFF) as u32;
                             let movw = 0xE300_0000
@@ -3611,6 +3670,11 @@ impl Compiler {
     }
 
     fn emit_open(&mut self, upper: &str, arg: &Expr, reg: u32) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: file channels not available baremetal",
+            ));
+        }
         let (flags, kind): (u32, i64) = match upper {
             // O_RDONLY, O_WRONLY|O_CREAT|O_TRUNC, O_RDWR|O_CREAT (octal bits)
             "OPENIN" => (0, 0),
@@ -3702,6 +3766,11 @@ impl Compiler {
         items: &[PrintItem],
         newline: bool,
     ) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: file channels not available baremetal",
+            ));
+        }
         let output_fd_offset = self.ensure_output_fd();
         self.ensure_channel_table();
         let saved_cursor = self.temp_cursor;
@@ -3719,6 +3788,12 @@ impl Compiler {
     }
 
     fn emit_input_hash(&mut self, channel: &Expr, names: &[String]) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: file channels not available baremetal",
+            ));
+        }
+
         // Read one line from the channel file, split on commas, trim fields,
         // and assign to names (missing fields become "" / 0). Mirrors hosted
         // INPUT# including its forgiving native defaults for missing fields.
@@ -3903,6 +3978,12 @@ impl Compiler {
     }
 
     fn emit_close_hash(&mut self, channel: &Expr) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: file channels not available baremetal",
+            ));
+        }
+
         let (table_offset, _) = self.ensure_channel_table();
         let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
         let stride = slot_size * 2;
@@ -4475,6 +4556,12 @@ impl Compiler {
     }
 
     fn emit_input(&mut self, names: &[String]) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: INPUT not available baremetal",
+            ));
+        }
+
         // Read one line per name from stdin (Linux read syscall, one byte at a
         // time so piped input is consumed exactly line by line). Bytes are
         // stored up to 255 in a per-target .data buffer; the rest of the line
@@ -4637,6 +4724,16 @@ pub fn compile_program(source: &str, mode: ArmMode) -> Result<Emitted> {
 }
 
 pub fn link_elf(code: &Emitted) -> Result<Vec<u8>> {
+    link_elf_with_base(code, 0x400000)
+}
+
+pub fn link_baremetal_elf(code: &Emitted) -> Result<Vec<u8>> {
+    // QEMU virt RAM base; the entry stack pointer is initialised by the
+    // emitted prologue (see compile_native_program_inner).
+    link_elf_with_base(code, 0x4000_0000)
+}
+
+fn link_elf_with_base(code: &Emitted, base: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let ehsize: u16 = match code.mode {
         ArmMode::Arm64 => 64,
@@ -4648,7 +4745,6 @@ pub fn link_elf(code: &Emitted) -> Result<Vec<u8>> {
     };
     let phoff = ehsize as u64;
     let hdr_len = phoff + phentsize as u64;
-    let base: u64 = 0x400000;
     let entry = base + hdr_len;
     let filesz = hdr_len + code.bytes.len() as u64;
     let memsz = filesz;
@@ -4715,12 +4811,18 @@ pub fn link_elf(code: &Emitted) -> Result<Vec<u8>> {
 
 pub fn compile_program_elf(source: &str, mode: ArmMode) -> Result<Vec<u8>> {
     let program = parse_program(source)?;
-    let code = compile_native_program_inner(&program, mode, true)?;
+    let code = compile_native_program_inner(&program, mode, true, false)?;
     link_elf(&code)
 }
 
+pub fn compile_program_baremetal_elf(source: &str, mode: ArmMode) -> Result<Vec<u8>> {
+    let program = parse_program(source)?;
+    let code = compile_native_program_inner(&program, mode, true, true)?;
+    link_baremetal_elf(&code)
+}
+
 pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitted> {
-    compile_native_program_inner(program, mode, false)
+    compile_native_program_inner(program, mode, false, false)
 }
 
 fn native_data_parse_leading_int(text: &str, arm32: bool) -> i64 {
@@ -4830,6 +4932,7 @@ fn compile_native_program_inner(
     program: &Program,
     mode: ArmMode,
     bare_elf: bool,
+    baremetal: bool,
 ) -> Result<Emitted> {
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
@@ -4894,6 +4997,7 @@ fn compile_native_program_inner(
         error_handler: None,
         current_line: 0,
         rng_state_offset: None,
+        baremetal,
     };
     let done_label = c.new_label();
     c.done_label = Some(done_label);
@@ -4913,6 +5017,18 @@ fn compile_native_program_inner(
         ArmMode::Arm64 => slot_count * 8,
         ArmMode::Arm32 => slot_count * 4,
     };
+    if baremetal {
+        // QEMU virt RAM is 128 MiB at 0x4000_0000; grow the stack from its top.
+        match mode {
+            ArmMode::Arm64 => {
+                c.emit_imm(0, 0x4800_0000)?;
+                c.emit_word(0x9100_001F, "mov sp, x0");
+            }
+            ArmMode::Arm32 => {
+                c.emit_imm(13, 0x4800_0000)?;
+            }
+        }
+    }
     match mode {
         ArmMode::Arm64 => c.emit_word(
             0xD100_03FF | ((frame & 0xFFF) << 10),
@@ -5173,7 +5289,16 @@ fn compile_native_program_inner(
                 0x9100_03FF | ((frame & 0xFFF) << 10),
                 format!("add sp, sp, #{}", frame),
             );
-            if bare_elf {
+            if baremetal {
+                // SYS_EXIT_EXTENDED with {ADP_Stopped_ApplicationExit, 0}
+                let exit_struct_offset = c.data.len();
+                c.data.extend_from_slice(&0x20026u64.to_le_bytes());
+                c.data.extend_from_slice(&0u64.to_le_bytes());
+                c.emit_imm(0, 0x20)?;
+                c.emit_adr(1, exit_struct_offset);
+                c.emit_word(0xD45E_0000, "hlt #0xf000");
+                c.emit_word(0x1400_0000, "b .");
+            } else if bare_elf {
                 c.emit_imm(0, 0)?;
                 c.emit_imm(8, 93)?;
                 c.emit_word(0xD400_0001, "svc #0");
@@ -5186,7 +5311,12 @@ fn compile_native_program_inner(
                 0xE28D_D000 | (frame & 0xFFF),
                 format!("add sp, sp, #{}", frame),
             );
-            if bare_elf {
+            if baremetal {
+                c.emit_imm(0, 0x18)?;
+                c.emit_imm(1, 0)?;
+                c.emit_word(0xEF12_3456, "svc semihosting");
+                c.emit_word(0xEAFF_FFFE, "b .");
+            } else if bare_elf {
                 c.emit_imm(0, 0)?;
                 c.emit_imm(7, 1)?;
                 c.emit_word(0xEF00_0000, "svc #0");

@@ -138,7 +138,9 @@ input queue and accumulated output string.
 1. Full ARM32/ARM64 native compiler for the BASIC runtime and `CALL`.
 2. Emulation backends for non-ARM CPUs.
 3. Shared Python/Rust conformance expansion.
-5. Serial/framebuffer backend on the `no_std` core.
+5. Serial/framebuffer backend on the `no_std` core (baremetal ARM ELF
+   variant with PL011 UART output already available via
+   `--elf-arm32-bare`/`--elf-arm64-bare`).
 6. Baremetal bring-up.
 
 The Python SOPHIE BASIC repository remains the reference implementation and

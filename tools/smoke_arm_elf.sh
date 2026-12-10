@@ -373,5 +373,46 @@ try() {
   return 0
 }
 
+cat > "$TMP/bare.bas" <<'BAS'
+10 X=0
+20 FOR I=1 TO 3
+30 X=X+I*10
+40 NEXT
+50 PRINT X
+60 PRINT "HELLO"
+70 A$="WORLD"
+80 PRINT A$
+90 PRINT LEN(A$)
+100 PRINT STR$(42)
+110 END
+BAS
+
+run_baremetal() {
+  local arch="$1" flag="$2" qsys="$3" cpu="$4"
+  if ! command -v "$qsys" >/dev/null 2>&1; then
+    if [ "${REQUIRE_QEMU:-0}" = "1" ]; then
+      echo "FAIL $arch baremetal: no $qsys" >&2
+      exit 1
+    fi
+    echo "skip $arch baremetal: no $qsys"
+    return 0
+  fi
+  "$BIN" "$flag" "$TMP/bare.bas" "$TMP/bare.$arch"
+  # Semihosting exit codes differ by target (0 on AArch64 SYS_EXIT_EXTENDED,
+  # 1 on ARM32 SYS_EXIT in QEMU 8.2); the UART output is the check.
+  out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/bare.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="${out%__SOPHIE_CAPTURE_END__}"
+  expected=$'60\nHELLO\nWORLD\n5\n42\n'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL $arch baremetal"
+    printf 'expected: [%s]\n' "$expected"
+    printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
+  echo "ok $arch baremetal"
+}
+
 try arm64 --elf-arm64 qemu-aarch64-static qemu-aarch64
 try arm32 --elf-arm32 qemu-arm-static qemu-arm
+run_baremetal arm64 --elf-arm64-bare qemu-system-aarch64 cortex-a57
+run_baremetal arm32 --elf-arm32-bare qemu-system-arm cortex-a15

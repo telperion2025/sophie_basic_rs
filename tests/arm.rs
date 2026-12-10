@@ -1147,3 +1147,37 @@ fn arm64_rejects_nonliteral_eval() {
     let source = "10 A$=\"1+2\"\n20 PRINT EVAL(A$)\n30 END\n";
     assert!(sophie_basic::arm::compile_program(source, ArmMode::Arm64).is_err());
 }
+
+#[test]
+fn arm64_baremetal_elf_has_virt_entry() {
+    let bytes = sophie_basic::arm::compile_program_baremetal_elf(
+        "10 PRINT \"HELLO\"\n20 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+    assert_eq!(&bytes[0..4], b"\x7fELF");
+    assert_eq!(bytes[4], 2); // 64-bit
+    let entry = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    assert_eq!(entry, 0x4000_0000 + 120);
+    assert!(bytes.windows(5).any(|w| w == b"HELLO"));
+}
+
+#[test]
+fn arm32_baremetal_elf_has_virt_entry() {
+    let bytes = sophie_basic::arm::compile_program_baremetal_elf(
+        "10 PRINT \"HELLO\"\n20 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
+    assert_eq!(&bytes[0..4], b"\x7fELF");
+    assert_eq!(bytes[4], 1); // 32-bit
+    let entry = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    assert_eq!(entry, 0x4000_0000 + 84);
+    assert!(bytes.windows(5).any(|w| w == b"HELLO"));
+}
+
+#[test]
+fn arm64_baremetal_rejects_concat() {
+    let source = "10 PRINT \"A\"+\"B\"\n20 END\n";
+    assert!(sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).is_err());
+}

@@ -30,6 +30,8 @@ fn main() {
             || arg == "--compile-arm64"
             || arg == "--elf-arm32"
             || arg == "--elf-arm64"
+            || arg == "--elf-arm32-bare"
+            || arg == "--elf-arm64-bare"
     }) {
         let elf_mode = args[index].starts_with("--elf");
         let compile_program_mode = args[index].starts_with("--compile") || elf_mode;
@@ -55,7 +57,12 @@ fn main() {
                     eprintln!("missing output file");
                     std::process::exit(2);
                 };
-                match sophie_basic::arm::compile_program_elf(&source, mode) {
+                let compiled = if args[index].ends_with("-bare") {
+                    sophie_basic::arm::compile_program_baremetal_elf(&source, mode)
+                } else {
+                    sophie_basic::arm::compile_program_elf(&source, mode)
+                };
+                match compiled {
                     Ok(bytes) => {
                         if let Err(error) = std::fs::write(out, bytes) {
                             eprintln!("cannot write {out}: {error}");
@@ -160,6 +167,7 @@ fn print_help() {
          native ARM codegen: sophie --emit-arm32|--emit-arm64 \"2+3*4\"\n\
          native ARM program: sophie --compile-arm32|--compile-arm64 FILE.bas\n\
          native ARM ELF: sophie --elf-arm32|--elf-arm64 FILE.bas OUT\n\
+         baremetal ARM ELF (QEMU virt): sophie --elf-arm32-bare|--elf-arm64-bare FILE.bas OUT\n\
          hosted std-first core: line-numbered programs, PRINT/INPUT,\n\
          variables, arrays, expressions, IF, FOR/NEXT, WHILE/ENDWHILE,\n\
          REPEAT/UNTIL, GOTO and GOSUB/RETURN."
