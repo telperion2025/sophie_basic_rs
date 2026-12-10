@@ -346,7 +346,31 @@ fn asm_labels_loop_z80() {
 #[test]
 fn cpu_z80_statement() {
     assert_eq!(run("10 CPU Z80\n20 CPU\n"), "CPU Z80\n");
-    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 Z80\n");
+    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 Z80 8086\n");
+}
+
+#[test]
+fn asm_and_call_8086() {
+    let source = r#"
+10 CPU 8086
+20 C=P%
+30 ASM
+40 MOV AX,65
+50 MOV [0x1000],AX
+60 HLT
+70 ENDASM
+80 CALL C
+90 PRINT ?&1000
+100 PRINT USR(C)
+110 END
+"#;
+    assert_eq!(run(source), "        65\n        65\n");
+}
+
+#[test]
+fn cpu_8086_statement() {
+    assert_eq!(run("10 CPU 8086\n20 CPU\n"), "CPU 8086\n");
+    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 Z80 8086\n");
 }
 
 #[test]

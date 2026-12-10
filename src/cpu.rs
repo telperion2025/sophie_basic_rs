@@ -2,8 +2,10 @@
 //!
 //! The native compiler emits genuine ARM32/AArch64 machine code; every other
 //! CPU is reached only through emulation behind this trait. This module
-//! provides the boundary plus a MOS 6502 core (binary arithmetic only:
-//! decimal mode executes as binary, matching the integer model elsewhere).
+//! provides the boundary plus MOS 6502, Z80 and 8086 cores (6502 binary
+//! arithmetic only: decimal mode executes as binary, matching the integer
+//! model elsewhere; 8086 segment physical addresses wrap into the 64 KiB
+//! flat memory).
 
 use alloc::string::{String, ToString};
 
@@ -2260,6 +2262,2163 @@ pub fn assemble_z80(
     Ok(out)
 }
 
+const F_CF: u16 = 0x0001;
+const F_PF: u16 = 0x0004;
+const F_AF: u16 = 0x0010;
+const F_ZF: u16 = 0x0040;
+const F_SF: u16 = 0x0080;
+const F_IF: u16 = 0x0200;
+const F_DF: u16 = 0x0400;
+const F_OF: u16 = 0x0800;
+
+/// Intel 8086 (real mode) with 64 KiB of flat RAM; segment physical
+/// addresses wrap into the flat memory. Reset: all registers 0 except
+/// SP = 0xFFFE, flags = IF|reserved, PC = 0.
+#[derive(Debug)]
+pub struct X86 {
+    pub ax: u16,
+    pub bx: u16,
+    pub cx: u16,
+    pub dx: u16,
+    pub sp: u16,
+    pub bp: u16,
+    pub si: u16,
+    pub di: u16,
+    pub es: u16,
+    pub cs: u16,
+    pub ss: u16,
+    pub ds: u16,
+    pub ip: u16,
+    flags: u16,
+    halted: bool,
+    memory: alloc::vec::Vec<u8>,
+}
+
+impl Default for X86 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl X86 {
+    pub fn new() -> Self {
+        Self {
+            ax: 0,
+            bx: 0,
+            cx: 0,
+            dx: 0,
+            sp: 0xFFFE,
+            bp: 0,
+            si: 0,
+            di: 0,
+            es: 0,
+            cs: 0,
+            ss: 0,
+            ds: 0,
+            ip: 0,
+            flags: F_IF | 0x0002,
+            halted: false,
+            memory: alloc::vec![0; 64 * 1024],
+        }
+    }
+
+    pub fn with_memory(memory: alloc::vec::Vec<u8>, pc: u16) -> Self {
+        let mut cpu = Self::new();
+        cpu.memory = memory;
+        cpu.ip = pc;
+        cpu
+    }
+
+    pub fn into_memory(self) -> alloc::vec::Vec<u8> {
+        self.memory
+    }
+
+    pub fn set_pc(&mut self, pc: u16) {
+        self.ip = pc;
+    }
+
+    pub fn stack_push(&mut self, value: u8) {
+        self.sp = self.sp.wrapping_sub(1);
+        self.write(self.sp, value);
+    }
+
+    pub fn flags(&self) -> u16 {
+        self.flags
+    }
+
+    fn flag(&self, mask: u16) -> bool {
+        self.flags & mask != 0
+    }
+
+    fn set_flag(&mut self, mask: u16, value: bool) {
+        if value {
+            self.flags |= mask;
+        } else {
+            self.flags &= !mask;
+        }
+    }
+
+    fn phys(&self, seg: u16, offset: u16) -> usize {
+        ((((seg as u32) << 4) + offset as u32) & 0xFFFF) as usize
+    }
+
+    fn get_r16(&self, index: u8) -> u16 {
+        match index {
+            0 => self.ax,
+            1 => self.cx,
+            2 => self.dx,
+            3 => self.bx,
+            4 => self.sp,
+            5 => self.bp,
+            6 => self.si,
+            _ => self.di,
+        }
+    }
+
+    fn set_r16(&mut self, index: u8, value: u16) {
+        match index {
+            0 => self.ax = value,
+            1 => self.cx = value,
+            2 => self.dx = value,
+            3 => self.bx = value,
+            4 => self.sp = value,
+            5 => self.bp = value,
+            6 => self.si = value,
+            _ => self.di = value,
+        }
+    }
+
+    fn get_r8(&self, index: u8) -> u8 {
+        match index {
+            0 => self.ax as u8,
+            1 => self.cx as u8,
+            2 => self.dx as u8,
+            3 => self.bx as u8,
+            4 => (self.ax >> 8) as u8,
+            5 => (self.cx >> 8) as u8,
+            6 => (self.dx >> 8) as u8,
+            _ => (self.bx >> 8) as u8,
+        }
+    }
+
+    fn set_r8(&mut self, index: u8, value: u8) {
+        match index {
+            0 => self.ax = (self.ax & 0xFF00) | value as u16,
+            1 => self.cx = (self.cx & 0xFF00) | value as u16,
+            2 => self.dx = (self.dx & 0xFF00) | value as u16,
+            3 => self.bx = (self.bx & 0xFF00) | value as u16,
+            4 => self.ax = (self.ax & 0x00FF) | ((value as u16) << 8),
+            5 => self.cx = (self.cx & 0x00FF) | ((value as u16) << 8),
+            6 => self.dx = (self.dx & 0x00FF) | ((value as u16) << 8),
+            _ => self.bx = (self.bx & 0x00FF) | ((value as u16) << 8),
+        }
+    }
+
+    fn seg_value(&self, index: u8) -> u16 {
+        match index {
+            0 => self.es,
+            1 => self.cs,
+            2 => self.ss,
+            _ => self.ds,
+        }
+    }
+
+    fn fetch(&mut self) -> u8 {
+        let value = self.read(self.ip);
+        self.ip = self.ip.wrapping_add(1);
+        value
+    }
+
+    fn fetch16(&mut self) -> u16 {
+        let lo = self.fetch() as u16;
+        let hi = self.fetch() as u16;
+        lo | (hi << 8)
+    }
+
+    fn push16(&mut self, value: u16) {
+        self.stack_push((value >> 8) as u8);
+        self.stack_push(value as u8);
+    }
+
+    fn pop16(&mut self) -> u16 {
+        let lo = self.read(self.sp) as u16;
+        self.sp = self.sp.wrapping_add(1);
+        let hi = self.read(self.sp) as u16;
+        self.sp = self.sp.wrapping_add(1);
+        (hi << 8) | lo
+    }
+
+    fn set_szpf(&mut self, result: u16, size16: bool) {
+        let (value, sign) = if size16 {
+            (result, 0x8000u16)
+        } else {
+            (result & 0xFF, 0x80)
+        };
+        self.set_flag(F_SF, value & sign != 0);
+        self.set_flag(F_ZF, value == 0);
+        self.set_flag(F_PF, (value as u8).count_ones().is_multiple_of(2));
+    }
+
+    fn alu(&mut self, op: u8, lhs: u16, rhs: u16, size16: bool) -> u16 {
+        // op: 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP
+        let mask: u32 = if size16 { 0xFFFF } else { 0xFF };
+        let sign_bit: u32 = if size16 { 0x8000 } else { 0x80 };
+        let lhs = lhs as u32 & mask;
+        let rhs = rhs as u32 & mask;
+        match op {
+            0 | 2 => {
+                let carry = if op == 2 && self.flag(F_CF) { 1 } else { 0 };
+                let sum = lhs + rhs + carry;
+                self.set_flag(F_CF, sum > mask);
+                self.set_flag(F_AF, (lhs & 0xF) + (rhs & 0xF) + carry > 0xF);
+                self.set_flag(F_OF, ((lhs ^ sum) & (rhs ^ sum) & sign_bit) != 0);
+                self.set_szpf((sum & mask) as u16, size16);
+                (sum & mask) as u16
+            }
+            3 | 5 | 7 => {
+                let borrow: u32 = if op == 3 && self.flag(F_CF) { 1 } else { 0 };
+                let diff = lhs as i64 - rhs as i64 - borrow as i64;
+                let result = (diff as u32) & mask;
+                self.set_flag(F_CF, diff < 0);
+                self.set_flag(F_AF, (lhs & 0xF) < (rhs & 0xF) + borrow);
+                self.set_flag(F_OF, ((lhs ^ rhs) & (lhs ^ result) & sign_bit) != 0);
+                self.set_szpf(result as u16, size16);
+                result as u16
+            }
+            1 | 4 | 6 => {
+                let result = match op {
+                    1 => lhs | rhs,
+                    4 => lhs & rhs,
+                    _ => lhs ^ rhs,
+                };
+                self.set_flag(F_CF, false);
+                self.set_flag(F_OF, false);
+                self.set_flag(F_AF, op == 4);
+                self.set_szpf(result as u16, size16);
+                result as u16
+            }
+            _ => 0,
+        }
+    }
+
+    fn shift_once(&mut self, op: u8, value: u16, size16: bool, count: u32) -> u16 {
+        // op: 0 ROL, 1 ROR, 2 RCL, 3 RCR, 4 SHL, 5 SHR, 6 SAL(=SHL), 7 SAR
+        let bits = if size16 { 16 } else { 8 };
+        let mask: u32 = if size16 { 0xFFFF } else { 0xFF };
+        let mut result = value as u32 & mask;
+        for _ in 0..count {
+            let carry = self.flag(F_CF);
+            let new_carry = match op {
+                0 => (result >> (bits - 1)) & 1 != 0,
+                1 => result & 1 != 0,
+                2 => (result >> (bits - 1)) & 1 != 0,
+                3 => result & 1 != 0,
+                _ => (result >> (bits - 1)) & 1 != 0,
+            };
+            result = match op {
+                0 => ((result << 1) | (result >> (bits - 1))) & mask,
+                1 => (result >> 1) | ((result & 1) << (bits - 1)),
+                2 => ((result << 1) | carry as u32) & mask,
+                3 => (result >> 1) | ((carry as u32) << (bits - 1)),
+                4 | 6 => (result << 1) & mask,
+                5 => result >> 1,
+                _ => (((result & mask) as i64) << 1 >> 1) as u32 & mask,
+            };
+            if op == 7 {
+                // SAR: arithmetic shift preserving the sign bit.
+                let signed = if size16 {
+                    result as u16 as i16 as i32
+                } else {
+                    result as u8 as i8 as i32
+                };
+                result = (signed >> 1) as u32 & mask;
+            }
+            self.set_flag(F_CF, new_carry);
+        }
+        if count == 1 {
+            let msb = |v: u32| v & (1 << (bits - 1)) != 0;
+            match op {
+                0 | 2 => self.set_flag(F_OF, msb(result) != self.flag(F_CF)),
+                1 | 3 => {
+                    let second = result & (1 << (bits - 2)) != 0;
+                    self.set_flag(F_OF, msb(result) != second);
+                }
+                4 | 6 => self.set_flag(F_OF, msb(result) != self.flag(F_CF)),
+                7 => self.set_flag(F_OF, false),
+                _ => {}
+            }
+        }
+        if matches!(op, 4..=7) {
+            self.set_szpf(result as u16, size16);
+        }
+        result as u16
+    }
+}
+
+struct ModRM {
+    reg: u8,
+    is_mem: bool,
+    target: u16,
+    ea: u16,
+}
+
+impl X86 {
+    fn decode_modrm(&mut self, seg_override: Option<u16>) -> ModRM {
+        let byte = self.fetch();
+        let md = byte >> 6;
+        let reg = (byte >> 3) & 7;
+        let rm = byte & 7;
+        if md == 3 {
+            return ModRM {
+                reg,
+                is_mem: false,
+                target: rm as u16,
+                ea: 0,
+            };
+        }
+        let (mut ea, uses_bp) = match rm {
+            0 => (self.bx.wrapping_add(self.si), false),
+            1 => (self.bx.wrapping_add(self.di), false),
+            2 => (self.bp.wrapping_add(self.si), true),
+            3 => (self.bp.wrapping_add(self.di), true),
+            4 => (self.si, false),
+            5 => (self.di, false),
+            6 => {
+                if md == 0 {
+                    (self.fetch16(), false)
+                } else {
+                    (self.bp, true)
+                }
+            }
+            _ => (self.bx, false),
+        };
+        match md {
+            1 => {
+                let disp = self.fetch() as i8 as i16 as u16;
+                ea = ea.wrapping_add(disp);
+            }
+            2 => {
+                let disp = self.fetch16();
+                ea = ea.wrapping_add(disp);
+            }
+            _ => {}
+        }
+        let seg = seg_override.unwrap_or(if uses_bp { self.ss } else { self.ds });
+        ModRM {
+            reg,
+            is_mem: true,
+            target: self.phys(seg, ea) as u16,
+            ea,
+        }
+    }
+
+    fn read_rm(&self, rm: &ModRM, size16: bool) -> u16 {
+        if rm.is_mem {
+            if size16 {
+                let lo = self.read(rm.target) as u16;
+                let hi = self.read(rm.target.wrapping_add(1)) as u16;
+                lo | (hi << 8)
+            } else {
+                self.read(rm.target) as u16
+            }
+        } else if size16 {
+            self.get_r16(rm.target as u8)
+        } else {
+            self.get_r8(rm.target as u8) as u16
+        }
+    }
+
+    fn write_rm(&mut self, rm: &ModRM, size16: bool, value: u16) {
+        if rm.is_mem {
+            self.write(rm.target, value as u8);
+            if size16 {
+                self.write(rm.target.wrapping_add(1), (value >> 8) as u8);
+            }
+        } else if size16 {
+            self.set_r16(rm.target as u8, value);
+        } else {
+            self.set_r8(rm.target as u8, value as u8);
+        }
+    }
+
+    fn read_reg_field(&self, reg: u8, size16: bool) -> u16 {
+        if size16 {
+            self.get_r16(reg)
+        } else {
+            self.get_r8(reg) as u16
+        }
+    }
+
+    fn write_reg_field(&mut self, reg: u8, size16: bool, value: u16) {
+        if size16 {
+            self.set_r16(reg, value);
+        } else {
+            self.set_r8(reg, value as u8);
+        }
+    }
+
+    fn cond_jcc(&self, index: u8) -> bool {
+        match index & 0xF {
+            0x0 => self.flag(F_OF),
+            0x1 => !self.flag(F_OF),
+            0x2 => self.flag(F_CF),
+            0x3 => !self.flag(F_CF),
+            0x4 => self.flag(F_ZF),
+            0x5 => !self.flag(F_ZF),
+            0x6 => self.flag(F_CF) || self.flag(F_ZF),
+            0x7 => !self.flag(F_CF) && !self.flag(F_ZF),
+            0x8 => self.flag(F_SF),
+            0x9 => !self.flag(F_SF),
+            0xA => self.flag(F_PF),
+            0xB => !self.flag(F_PF),
+            0xC => self.flag(F_SF) != self.flag(F_OF),
+            0xD => self.flag(F_SF) == self.flag(F_OF),
+            0xE => self.flag(F_ZF) || (self.flag(F_SF) != self.flag(F_OF)),
+            _ => !self.flag(F_ZF) && (self.flag(F_SF) == self.flag(F_OF)),
+        }
+    }
+
+    fn string_single(&mut self, opcode: u8, seg_override: Option<u16>) {
+        let size16 = opcode & 1 == 1;
+        let step: u16 = if size16 { 2 } else { 1 };
+        let delta: i16 = if self.flag(F_DF) {
+            -(step as i16)
+        } else {
+            step as i16
+        };
+        let ds_seg = seg_override.unwrap_or(self.ds);
+        let read_at = |cpu: &Self, seg: u16, offset: u16| -> u16 {
+            let addr = cpu.phys(seg, offset);
+            if size16 {
+                (cpu.memory[addr] as u16) | ((cpu.memory[(addr + 1) & 0xFFFF] as u16) << 8)
+            } else {
+                cpu.memory[addr] as u16
+            }
+        };
+        match opcode & 0xFE {
+            0xA4 => {
+                let value = read_at(self, ds_seg, self.si);
+                let dst = self.phys(self.es, self.di);
+                self.memory[dst] = value as u8;
+                if size16 {
+                    self.memory[(dst + 1) & 0xFFFF] = (value >> 8) as u8;
+                }
+                self.si = self.si.wrapping_add(delta as u16);
+                self.di = self.di.wrapping_add(delta as u16);
+            }
+            0xA6 => {
+                let left = read_at(self, ds_seg, self.si);
+                let right = read_at(self, self.es, self.di);
+                self.alu(7, left, right, size16);
+                self.si = self.si.wrapping_add(delta as u16);
+                self.di = self.di.wrapping_add(delta as u16);
+            }
+            0xAA => {
+                let dst = self.phys(self.es, self.di);
+                let value = if size16 {
+                    self.ax
+                } else {
+                    self.ax as u8 as u16
+                };
+                self.memory[dst] = value as u8;
+                if size16 {
+                    self.memory[(dst + 1) & 0xFFFF] = (value >> 8) as u8;
+                }
+                self.di = self.di.wrapping_add(delta as u16);
+            }
+            0xAC => {
+                let value = read_at(self, ds_seg, self.si);
+                if size16 {
+                    self.ax = value;
+                } else {
+                    self.set_r8(0, value as u8);
+                }
+                self.si = self.si.wrapping_add(delta as u16);
+            }
+            0xAE => {
+                let acc = if size16 {
+                    self.ax
+                } else {
+                    self.ax as u8 as u16
+                };
+                let right = read_at(self, self.es, self.di);
+                self.alu(7, acc, right, size16);
+                self.di = self.di.wrapping_add(delta as u16);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Cpu for X86 {
+    fn read(&self, addr: u16) -> u8 {
+        self.memory[addr as usize]
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        self.memory[addr as usize] = value;
+    }
+
+    fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    fn step(&mut self) -> bool {
+        if self.halted {
+            return false;
+        }
+        let mut seg_override: Option<u16> = None;
+        let mut rep: Option<u8> = None;
+        let mut opcode = self.fetch();
+        loop {
+            match opcode {
+                0x26 => seg_override = Some(self.es),
+                0x2E => seg_override = Some(self.cs),
+                0x36 => seg_override = Some(self.ss),
+                0x3E => seg_override = Some(self.ds),
+                0xF2 | 0xF3 => rep = Some(opcode),
+                _ => break,
+            }
+            opcode = self.fetch();
+        }
+        self.execute(opcode, seg_override, rep)
+    }
+}
+
+impl X86 {
+    fn execute_f6_f7(&mut self, size16: bool, seg_override: Option<u16>) -> bool {
+        let rm = self.decode_modrm(seg_override);
+        match rm.reg {
+            0 => {
+                let imm = if size16 {
+                    self.fetch16()
+                } else {
+                    self.fetch() as u16
+                };
+                let lhs = self.read_rm(&rm, size16);
+                self.alu(4, lhs, imm, size16);
+                true
+            }
+            2 => {
+                let value = self.read_rm(&rm, size16);
+                let mask = if size16 { 0xFFFF } else { 0xFF };
+                self.write_rm(&rm, size16, (!value) & mask);
+                true
+            }
+            3 => {
+                let value = self.read_rm(&rm, size16);
+                let result = self.alu(5, 0, value, size16);
+                self.write_rm(&rm, size16, result);
+                true
+            }
+            4 => {
+                let src = self.read_rm(&rm, size16);
+                if size16 {
+                    let product = self.ax as u32 * src as u32;
+                    self.ax = product as u16;
+                    self.dx = (product >> 16) as u16;
+                    let carry = self.dx != 0;
+                    self.set_flag(F_CF, carry);
+                    self.set_flag(F_OF, carry);
+                } else {
+                    let product = (self.ax as u8 as u16) * (src as u8 as u16);
+                    self.ax = product;
+                    let carry = (product >> 8) != 0;
+                    self.set_flag(F_CF, carry);
+                    self.set_flag(F_OF, carry);
+                }
+                true
+            }
+            5 => {
+                let src = self.read_rm(&rm, size16);
+                if size16 {
+                    let product = self.ax as i16 as i32 * src as i16 as i32;
+                    self.ax = product as u16;
+                    self.dx = (product >> 16) as u16;
+                    let overflow = product != product as i16 as i32;
+                    self.set_flag(F_CF, overflow);
+                    self.set_flag(F_OF, overflow);
+                } else {
+                    let product = self.ax as u8 as i8 as i16 * src as u8 as i8 as i16;
+                    self.ax = product as u16;
+                    let overflow = product != product as i8 as i16;
+                    self.set_flag(F_CF, overflow);
+                    self.set_flag(F_OF, overflow);
+                }
+                true
+            }
+            6 => {
+                let src = self.read_rm(&rm, size16) as u32;
+                if src == 0 {
+                    self.halted = true;
+                    return false;
+                }
+                if size16 {
+                    let dividend = ((self.dx as u32) << 16) | self.ax as u32;
+                    let quotient = dividend / src;
+                    if quotient > 0xFFFF {
+                        self.halted = true;
+                        return false;
+                    }
+                    self.ax = quotient as u16;
+                    self.dx = (dividend % src) as u16;
+                } else {
+                    let dividend = self.ax as u32;
+                    let quotient = dividend / src;
+                    if quotient > 0xFF {
+                        self.halted = true;
+                        return false;
+                    }
+                    self.set_r8(0, quotient as u8);
+                    self.set_r8(4, (dividend % src) as u8);
+                }
+                true
+            }
+            7 => {
+                let src = self.read_rm(&rm, size16);
+                if size16 {
+                    let divisor = src as i16 as i32;
+                    if divisor == 0 {
+                        self.halted = true;
+                        return false;
+                    }
+                    let dividend = (((self.dx as u32) << 16) | self.ax as u32) as i32;
+                    let quotient = dividend.checked_div(divisor);
+                    let remainder = dividend.checked_rem(divisor);
+                    match (quotient, remainder) {
+                        (Some(q), Some(r)) if q >= i16::MIN as i32 && q <= i16::MAX as i32 => {
+                            self.ax = q as u16;
+                            self.dx = r as u16;
+                        }
+                        _ => {
+                            self.halted = true;
+                            return false;
+                        }
+                    }
+                } else {
+                    let divisor = src as u8 as i8 as i16;
+                    if divisor == 0 {
+                        self.halted = true;
+                        return false;
+                    }
+                    let dividend = self.ax as i16;
+                    let quotient = dividend.checked_div(divisor);
+                    let remainder = dividend.checked_rem(divisor);
+                    match (quotient, remainder) {
+                        (Some(q), Some(r)) if q >= i8::MIN as i16 && q <= i8::MAX as i16 => {
+                            self.set_r8(0, q as u8);
+                            self.set_r8(4, r as u8);
+                        }
+                        _ => {
+                            self.halted = true;
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            _ => {
+                self.halted = true;
+                false
+            }
+        }
+    }
+
+    fn execute_fe_ff(&mut self, size16: bool, seg_override: Option<u16>) -> bool {
+        let rm = self.decode_modrm(seg_override);
+        match rm.reg {
+            0 => {
+                let old = self.read_rm(&rm, size16);
+                let result = self.inc_dec_flags(old, size16, true);
+                self.write_rm(&rm, size16, result);
+                true
+            }
+            1 => {
+                let old = self.read_rm(&rm, size16);
+                let result = self.inc_dec_flags(old, size16, false);
+                self.write_rm(&rm, size16, result);
+                true
+            }
+            2 if size16 => {
+                let target = self.read_rm(&rm, true);
+                let ret = self.ip;
+                self.push16(ret);
+                self.ip = target;
+                true
+            }
+            3 if size16 => {
+                if !rm.is_mem {
+                    self.halted = true;
+                    return false;
+                }
+                let off = self.read_rm(&rm, true);
+                let seg = self.read_rm(
+                    &ModRM {
+                        reg: rm.reg,
+                        is_mem: true,
+                        target: rm.target.wrapping_add(2),
+                        ea: rm.ea.wrapping_add(2),
+                    },
+                    true,
+                );
+                let ret = self.ip;
+                let old_cs = self.cs;
+                self.push16(old_cs);
+                self.push16(ret);
+                self.cs = seg;
+                self.ip = off;
+                true
+            }
+            4 if size16 => {
+                self.ip = self.read_rm(&rm, true);
+                true
+            }
+            5 if size16 => {
+                if !rm.is_mem {
+                    self.halted = true;
+                    return false;
+                }
+                let off = self.read_rm(&rm, true);
+                let seg = self.read_rm(
+                    &ModRM {
+                        reg: rm.reg,
+                        is_mem: true,
+                        target: rm.target.wrapping_add(2),
+                        ea: rm.ea.wrapping_add(2),
+                    },
+                    true,
+                );
+                self.ip = off;
+                self.cs = seg;
+                true
+            }
+            6 if size16 => {
+                let value = self.read_rm(&rm, true);
+                self.push16(value);
+                true
+            }
+            _ => {
+                self.halted = true;
+                false
+            }
+        }
+    }
+
+    fn inc_dec_flags(&mut self, old: u16, size16: bool, increment: bool) -> u16 {
+        let mask: u16 = if size16 { 0xFFFF } else { 0xFF };
+        let half: u16 = if size16 { 0x7FFF } else { 0x7F };
+        let sign_min: u16 = if size16 { 0x8000 } else { 0x80 };
+        let value = old & mask;
+        let result = if increment {
+            value.wrapping_add(1) & mask
+        } else {
+            value.wrapping_sub(1) & mask
+        };
+        if increment {
+            self.set_flag(F_AF, value & 0xF == 0xF);
+            self.set_flag(F_OF, value == half);
+        } else {
+            self.set_flag(F_AF, value & 0xF == 0);
+            self.set_flag(F_OF, value == sign_min);
+        }
+        self.set_szpf(result, size16);
+        result
+    }
+
+    fn string_op(&mut self, opcode: u8, seg_override: Option<u16>, rep: Option<u8>) {
+        let is_compare = matches!(opcode, 0xA6 | 0xA7 | 0xAE | 0xAF);
+        loop {
+            self.string_single(opcode, seg_override);
+            let Some(prefix) = rep else { break };
+            self.cx = self.cx.wrapping_sub(1);
+            if self.cx == 0 {
+                break;
+            }
+            if is_compare {
+                let zf = self.flag(F_ZF);
+                if prefix == 0xF3 && !zf {
+                    break;
+                }
+                if prefix == 0xF2 && zf {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn execute(&mut self, opcode: u8, seg_override: Option<u16>, rep: Option<u8>) -> bool {
+        match opcode {
+            0x00..=0x3F if opcode & 0x07 <= 0x05 => {
+                let alu_op = (opcode >> 3) & 7;
+                let size16 = opcode & 1 == 1;
+                if opcode & 0x07 == 0x04 {
+                    let imm = self.fetch() as u16;
+                    let result = self.alu(alu_op, self.ax as u8 as u16, imm, false);
+                    if alu_op != 7 {
+                        self.set_r8(0, result as u8);
+                    }
+                } else if opcode & 0x07 == 0x05 {
+                    let imm = self.fetch16();
+                    let result = self.alu(alu_op, self.ax, imm, true);
+                    if alu_op != 7 {
+                        self.ax = result;
+                    }
+                } else {
+                    let rm = self.decode_modrm(seg_override);
+                    let direction = opcode & 0x02 != 0;
+                    let (dst_reg, src_value) = if direction {
+                        (Some(rm.reg), self.read_rm(&rm, size16))
+                    } else {
+                        (None, self.read_reg_field(rm.reg, size16))
+                    };
+                    let lhs = match dst_reg {
+                        Some(reg) => self.read_reg_field(reg, size16),
+                        None => self.read_rm(&rm, size16),
+                    };
+                    let result = self.alu(alu_op, lhs, src_value, size16);
+                    if alu_op != 7 {
+                        match dst_reg {
+                            Some(reg) => self.write_reg_field(reg, size16, result),
+                            None => self.write_rm(&rm, size16, result),
+                        }
+                    }
+                }
+                true
+            }
+            0x40..=0x47 => {
+                let index = opcode & 7;
+                let old = self.get_r16(index);
+                let result = self.inc_dec_flags(old, true, true);
+                self.set_r16(index, result);
+                true
+            }
+            0x48..=0x4F => {
+                let index = opcode & 7;
+                let old = self.get_r16(index);
+                let result = self.inc_dec_flags(old, true, false);
+                self.set_r16(index, result);
+                true
+            }
+            0x50..=0x57 => {
+                let value = self.get_r16(opcode & 7);
+                self.push16(value);
+                true
+            }
+            0x58..=0x5F => {
+                let value = self.pop16();
+                self.set_r16(opcode & 7, value);
+                true
+            }
+            0xB0..=0xB7 => {
+                let value = self.fetch();
+                self.set_r8(opcode & 7, value);
+                true
+            }
+            0xB8..=0xBF => {
+                let value = self.fetch16();
+                self.set_r16(opcode & 7, value);
+                true
+            }
+            0x70..=0x7F => {
+                let offset = self.fetch() as i8;
+                if self.cond_jcc(opcode & 0xF) {
+                    self.ip = self.ip.wrapping_add(offset as u16);
+                }
+                true
+            }
+            0x90 => true,
+            0x91..=0x97 => {
+                let other = self.get_r16(opcode & 7);
+                self.set_r16(opcode & 7, self.ax);
+                self.ax = other;
+                true
+            }
+            0x98 => {
+                self.ax = (self.ax as u8 as i8) as i16 as u16;
+                true
+            }
+            0x99 => {
+                self.dx = if self.ax & 0x8000 != 0 { 0xFFFF } else { 0 };
+                true
+            }
+            0x9B => true,
+            0x9C => {
+                let flags = self.flags | 0x0002;
+                self.push16(flags);
+                true
+            }
+            0x9D => {
+                let flags = self.pop16();
+                self.flags = (flags & 0x0FFF) | 0x0002;
+                true
+            }
+            0x9E => {
+                self.set_r8(4, self.flags as u8);
+                true
+            }
+            0x9F => {
+                self.flags = (self.flags & 0xFF00) | (self.get_r8(4) as u16) | 0x0002;
+                true
+            }
+            0xF8 => {
+                self.set_flag(F_CF, false);
+                true
+            }
+            0xF9 => {
+                self.set_flag(F_CF, true);
+                true
+            }
+            0xFA => {
+                self.set_flag(F_IF, false);
+                true
+            }
+            0xFB => {
+                self.set_flag(F_IF, true);
+                true
+            }
+            0xFC => {
+                self.set_flag(F_DF, false);
+                true
+            }
+            0xFD => {
+                self.set_flag(F_DF, true);
+                true
+            }
+            0xF5 => {
+                self.set_flag(F_CF, !self.flag(F_CF));
+                true
+            }
+            0xF4 | 0xCC => {
+                self.halted = true;
+                false
+            }
+            0xCE => {
+                if self.flag(F_OF) {
+                    self.halted = true;
+                    return false;
+                }
+                true
+            }
+            0xCD => {
+                let _interrupt = self.fetch();
+                self.halted = true;
+                false
+            }
+            0xCF => {
+                self.ip = self.pop16();
+                self.cs = self.pop16();
+                self.flags = (self.pop16() & 0x0FFF) | 0x0002;
+                true
+            }
+            0xC3 => {
+                self.ip = self.pop16();
+                true
+            }
+            0xC2 => {
+                let imm = self.fetch16();
+                self.ip = self.pop16();
+                self.sp = self.sp.wrapping_add(imm);
+                true
+            }
+            0xCB => {
+                self.ip = self.pop16();
+                self.cs = self.pop16();
+                true
+            }
+            0xCA => {
+                let imm = self.fetch16();
+                self.ip = self.pop16();
+                self.cs = self.pop16();
+                self.sp = self.sp.wrapping_add(imm);
+                true
+            }
+            0xE8 => {
+                let rel = self.fetch16() as i16;
+                let ret = self.ip;
+                self.push16(ret);
+                self.ip = self.ip.wrapping_add(rel as u16);
+                true
+            }
+            0xE9 => {
+                let rel = self.fetch16() as i16;
+                self.ip = self.ip.wrapping_add(rel as u16);
+                true
+            }
+            0xEA => {
+                let off = self.fetch16();
+                let seg = self.fetch16();
+                self.ip = off;
+                self.cs = seg;
+                true
+            }
+            0xEB => {
+                let rel = self.fetch() as i8;
+                self.ip = self.ip.wrapping_add(rel as u16);
+                true
+            }
+            0xE0..=0xE3 => {
+                let offset = self.fetch() as i8;
+                let taken = match opcode {
+                    0xE3 => self.cx == 0,
+                    _ => {
+                        self.cx = self.cx.wrapping_sub(1);
+                        if self.cx == 0 {
+                            false
+                        } else {
+                            match opcode {
+                                0xE2 => true,
+                                0xE1 => !self.flag(F_ZF),
+                                _ => self.flag(F_ZF),
+                            }
+                        }
+                    }
+                };
+                if taken {
+                    self.ip = self.ip.wrapping_add(offset as u16);
+                }
+                true
+            }
+            0xD7 => {
+                let seg = seg_override.unwrap_or(self.ds);
+                let addr = self.phys(seg, self.bx.wrapping_add(self.ax as u8 as u16));
+                let value = self.memory[addr];
+                self.set_r8(0, value);
+                true
+            }
+            0xA4 | 0xA5 | 0xA6 | 0xA7 | 0xAA | 0xAB | 0xAC | 0xAD | 0xAE | 0xAF => {
+                self.string_op(opcode, seg_override, rep);
+                true
+            }
+            0xA8 | 0xA9 => {
+                let size16 = opcode == 0xA9;
+                let imm = if size16 {
+                    self.fetch16()
+                } else {
+                    self.fetch() as u16
+                };
+                let lhs = if size16 {
+                    self.ax
+                } else {
+                    self.ax as u8 as u16
+                };
+                self.alu(4, lhs, imm, size16);
+                true
+            }
+            0x88..=0x8B => {
+                let size16 = opcode & 1 == 1;
+                let rm = self.decode_modrm(seg_override);
+                if opcode & 2 == 0 {
+                    let value = self.read_reg_field(rm.reg, size16);
+                    self.write_rm(&rm, size16, value);
+                } else {
+                    let value = self.read_rm(&rm, size16);
+                    self.write_reg_field(rm.reg, size16, value);
+                }
+                true
+            }
+            0x8C => {
+                let rm = self.decode_modrm(seg_override);
+                if rm.reg > 3 {
+                    self.halted = true;
+                    return false;
+                }
+                let value = self.seg_value(rm.reg);
+                self.write_rm(&rm, true, value);
+                true
+            }
+            0x8E => {
+                let rm = self.decode_modrm(seg_override);
+                if rm.reg > 3 {
+                    self.halted = true;
+                    return false;
+                }
+                let value = self.read_rm(&rm, true);
+                match rm.reg {
+                    0 => self.es = value,
+                    1 => self.cs = value,
+                    2 => self.ss = value,
+                    _ => self.ds = value,
+                }
+                true
+            }
+            0x8D => {
+                let rm = self.decode_modrm(seg_override);
+                if !rm.is_mem {
+                    self.halted = true;
+                    return false;
+                }
+                self.write_reg_field(rm.reg, true, rm.ea);
+                true
+            }
+            0xC6 | 0xC7 => {
+                let size16 = opcode == 0xC7;
+                let rm = self.decode_modrm(seg_override);
+                if rm.reg != 0 {
+                    self.halted = true;
+                    return false;
+                }
+                let imm = if size16 {
+                    self.fetch16()
+                } else {
+                    self.fetch() as u16
+                };
+                self.write_rm(&rm, size16, imm);
+                true
+            }
+            0x84 | 0x85 => {
+                let size16 = opcode == 0x85;
+                let rm = self.decode_modrm(seg_override);
+                let lhs = self.read_rm(&rm, size16);
+                let rhs = self.read_reg_field(rm.reg, size16);
+                self.alu(4, lhs, rhs, size16);
+                true
+            }
+            0x86 | 0x87 => {
+                let size16 = opcode == 0x87;
+                let rm = self.decode_modrm(seg_override);
+                let reg_value = self.read_reg_field(rm.reg, size16);
+                let rm_value = self.read_rm(&rm, size16);
+                self.write_rm(&rm, size16, reg_value);
+                self.write_reg_field(rm.reg, size16, rm_value);
+                true
+            }
+            0x80..=0x83 => {
+                let size16 = opcode == 0x81 || opcode == 0x83;
+                let rm = self.decode_modrm(seg_override);
+                let imm = match opcode {
+                    0x83 => self.fetch() as i8 as i16 as u16,
+                    0x81 => self.fetch16(),
+                    _ => self.fetch() as u16,
+                };
+                let lhs = self.read_rm(&rm, size16);
+                let result = self.alu(rm.reg, lhs, imm, size16);
+                if rm.reg != 7 {
+                    self.write_rm(&rm, size16, result);
+                }
+                true
+            }
+            0xC4 | 0xC5 => {
+                let rm = self.decode_modrm(seg_override);
+                if !rm.is_mem {
+                    self.halted = true;
+                    return false;
+                }
+                let lo = self.read(rm.target) as u16;
+                let hi = self.read(rm.target.wrapping_add(1)) as u16;
+                let off = lo | (hi << 8);
+                let lo2 = self.read(rm.target.wrapping_add(2)) as u16;
+                let hi2 = self.read(rm.target.wrapping_add(3)) as u16;
+                let seg = lo2 | (hi2 << 8);
+                self.set_r16(rm.reg, off);
+                if opcode == 0xC4 {
+                    self.es = seg;
+                } else {
+                    self.ds = seg;
+                }
+                true
+            }
+            0xD0..=0xD3 => {
+                let size16 = opcode & 1 == 1;
+                let rm = self.decode_modrm(seg_override);
+                let count_from_cl = opcode >= 0xD2;
+                let count = if count_from_cl {
+                    (self.cx & 0xFF) as u32
+                } else {
+                    1
+                };
+                if count == 0 {
+                    return true;
+                }
+                let value = self.read_rm(&rm, size16);
+                let result = self.shift_once(rm.reg, value, size16, count);
+                self.write_rm(&rm, size16, result);
+                true
+            }
+            0xF6 | 0xF7 => self.execute_f6_f7(opcode == 0xF7, seg_override),
+            0xFE | 0xFF => self.execute_fe_ff(opcode == 0xFF, seg_override),
+            _ => {
+                self.halted = true;
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum XDisp {
+    Num(i32),
+    Label(alloc::string::String, i32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct XMem {
+    rm: u8,
+    has_base: bool,
+    disp: XDisp,
+    seg: Option<u8>,
+    byte_size: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum XOp {
+    R16(u8),
+    R8(u8),
+    Seg(u8),
+    Imm(u32),
+    Mem(XMem),
+    Label(alloc::string::String),
+}
+
+fn x_bad(mnemonic: &str) -> alloc::string::String {
+    alloc::format!("bad operands for {mnemonic}")
+}
+
+fn x_parse_mem(inner: &str, seg: Option<u8>, byte_size: Option<bool>) -> Option<XOp> {
+    let mut regs: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut label: Option<alloc::string::String> = None;
+    let mut offset: i32 = 0;
+    for term in inner.split('+') {
+        if term.is_empty() {
+            return None;
+        }
+        match term {
+            "BX" => regs.push(7),
+            "BP" => regs.push(6),
+            "SI" => regs.push(4),
+            "DI" => regs.push(5),
+            _ => {
+                let (sign, digits) = if let Some(rest) = term.strip_prefix('-') {
+                    (-1i32, rest)
+                } else {
+                    (1i32, term)
+                };
+                if let Some(n) = parse_operand_number(digits) {
+                    offset += sign * n as i32;
+                } else if sign == 1 && classify_addr_val(term).is_some() {
+                    match classify_addr_val(term) {
+                        Some(AddrVal::Label(name)) if label.is_none() => label = Some(name),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    regs.sort_unstable();
+    let rm = match regs.as_slice() {
+        [] => 6,
+        [7] => 7,
+        [4] => 4,
+        [5] => 5,
+        [6] => 6,
+        [4, 7] => 0,
+        [5, 7] => 1,
+        [4, 6] => 2,
+        [5, 6] => 3,
+        _ => return None,
+    };
+    let disp = match label {
+        Some(name) => XDisp::Label(name, offset),
+        None => XDisp::Num(offset),
+    };
+    Some(XOp::Mem(XMem {
+        rm,
+        has_base: !regs.is_empty(),
+        disp,
+        seg,
+        byte_size,
+    }))
+}
+
+fn x_classify(token: &str) -> Option<XOp> {
+    let (byte_size, token) = if let Some(rest) = token.strip_prefix("BYTEPTR") {
+        (Some(false), rest)
+    } else if let Some(rest) = token.strip_prefix("WORDPTR") {
+        (Some(true), rest)
+    } else {
+        (None, token)
+    };
+    let seg_names = ["ES", "CS", "SS", "DS"];
+    if let Some(colon) = token.find(':') {
+        let (seg_name, rest) = token.split_at(colon);
+        if let Some(seg_index) = seg_names.iter().position(|name| *name == seg_name) {
+            if rest.starts_with(":[") && rest.ends_with(']') {
+                return x_parse_mem(&rest[2..rest.len() - 1], Some(seg_index as u8), byte_size);
+            }
+            return None;
+        }
+    }
+    if token.starts_with('[') && token.ends_with(']') {
+        return x_parse_mem(&token[1..token.len() - 1], None, byte_size);
+    }
+    let op = match token {
+        "AX" => XOp::R16(0),
+        "CX" => XOp::R16(1),
+        "DX" => XOp::R16(2),
+        "BX" => XOp::R16(3),
+        "SP" => XOp::R16(4),
+        "BP" => XOp::R16(5),
+        "SI" => XOp::R16(6),
+        "DI" => XOp::R16(7),
+        "AL" => XOp::R8(0),
+        "CL" => XOp::R8(1),
+        "DL" => XOp::R8(2),
+        "BL" => XOp::R8(3),
+        "AH" => XOp::R8(4),
+        "CH" => XOp::R8(5),
+        "DH" => XOp::R8(6),
+        "BH" => XOp::R8(7),
+        "ES" => XOp::Seg(0),
+        "CS" => XOp::Seg(1),
+        "SS" => XOp::Seg(2),
+        "DS" => XOp::Seg(3),
+        _ => {
+            if let Some(neg) = token.strip_prefix('-') {
+                let v = parse_operand_number(neg)?;
+                return Some(XOp::Imm(0u32.wrapping_sub(v as u32)));
+            }
+            if let Some(v) = parse_operand_number(token) {
+                return Some(XOp::Imm(v as u32));
+            }
+            match classify_addr_val(token) {
+                Some(AddrVal::Label(name)) => XOp::Label(name),
+                _ => return None,
+            }
+        }
+    };
+    Some(op)
+}
+
+fn x_resolve_disp(
+    disp: &XDisp,
+    resolve: &dyn Fn(&AddrVal) -> Result<u16, alloc::string::String>,
+) -> Result<i32, alloc::string::String> {
+    match disp {
+        XDisp::Num(n) => Ok(*n),
+        XDisp::Label(name, offset) => Ok(resolve(&AddrVal::Label(name.clone()))? as i32 + *offset),
+    }
+}
+
+fn x_modrm(
+    reg: u8,
+    operand: &XOp,
+    resolve: &dyn Fn(&AddrVal) -> Result<u16, alloc::string::String>,
+) -> Result<(u8, alloc::vec::Vec<u8>, Option<u8>), alloc::string::String> {
+    match operand {
+        XOp::R16(r) => Ok((0xC0 | (reg << 3) | r, alloc::vec![], None)),
+        XOp::R8(r) => Ok((0xC0 | (reg << 3) | r, alloc::vec![], None)),
+        XOp::Mem(mem) => {
+            let disp = x_resolve_disp(&mem.disp, resolve)?;
+            let (md, bytes): (u8, alloc::vec::Vec<u8>) = if !mem.has_base {
+                (0, alloc::vec![disp as u8, (disp >> 8) as u8])
+            } else if disp == 0 && mem.rm != 6 {
+                (0, alloc::vec![])
+            } else if (-128..=127).contains(&disp) {
+                (1, alloc::vec![disp as u8])
+            } else {
+                (2, alloc::vec![disp as u8, (disp >> 8) as u8])
+            };
+            let seg_prefix = mem.seg.map(|s| [0x26u8, 0x2E, 0x36, 0x3E][s as usize]);
+            Ok(((md << 6) | (reg << 3) | mem.rm, bytes, seg_prefix))
+        }
+        _ => Err(alloc::string::String::new()),
+    }
+}
+
+fn x_encode(
+    mnemonic: &str,
+    operands: &[XOp],
+    resolve: &dyn Fn(&AddrVal) -> Result<u16, alloc::string::String>,
+    pc: u16,
+    rep_prefix: Option<u8>,
+) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    let err = || x_bad(mnemonic);
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if let Some(prefix) = rep_prefix {
+        out.push(prefix);
+    }
+    let emit_modrm = |reg: u8, operand: &XOp| x_modrm(reg, operand, resolve);
+    let resolve_op = |operand: &XOp| -> Result<u16, alloc::string::String> {
+        match operand {
+            XOp::Imm(v) => Ok(*v as u16),
+            XOp::Label(name) => resolve(&AddrVal::Label(name.clone())),
+            _ => Err(err()),
+        }
+    };
+    let imm8 = |operand: &XOp| -> Result<u8, alloc::string::String> {
+        match operand {
+            XOp::Imm(v) if *v <= 0xFF => Ok(*v as u8),
+            XOp::Label(name) => {
+                let v = resolve(&AddrVal::Label(name.clone()))?;
+                if v > 0xFF {
+                    return Err(err());
+                }
+                Ok(v as u8)
+            }
+            _ => Err(err()),
+        }
+    };
+    let mem_byte_hint = |operand: &XOp| -> Option<bool> {
+        match operand {
+            XOp::Mem(mem) => mem.byte_size,
+            _ => None,
+        }
+    };
+    let is_reg16_mem = |operand: &XOp| matches!(operand, XOp::R16(_) | XOp::Mem(_));
+    let is_reg8_mem = |operand: &XOp| matches!(operand, XOp::R8(_) | XOp::Mem(_));
+
+    match mnemonic {
+        "NOP" if operands.is_empty() => out.push(0x90),
+        "HLT" if operands.is_empty() => out.push(0xF4),
+        "CLC" if operands.is_empty() => out.push(0xF8),
+        "SEC" if operands.is_empty() => out.push(0xF9),
+        "CLI" if operands.is_empty() => out.push(0xFA),
+        "STI" if operands.is_empty() => out.push(0xFB),
+        "CLD" if operands.is_empty() => out.push(0xFC),
+        "STD" if operands.is_empty() => out.push(0xFD),
+        "CBW" if operands.is_empty() => out.push(0x98),
+        "CWD" if operands.is_empty() => out.push(0x99),
+        "CMC" if operands.is_empty() => out.push(0xF5),
+        "PUSHF" if operands.is_empty() => out.push(0x9C),
+        "POPF" if operands.is_empty() => out.push(0x9D),
+        "LAHF" if operands.is_empty() => out.push(0x9E),
+        "SAHF" if operands.is_empty() => out.push(0x9F),
+        "XLAT" if operands.is_empty() => out.push(0xD7),
+        "MOVS" | "MOVSB" if operands.is_empty() => out.push(0xA4),
+        "MOVSW" if operands.is_empty() => out.push(0xA5),
+        "CMPS" | "CMPSB" if operands.is_empty() => out.push(0xA6),
+        "CMPSW" if operands.is_empty() => out.push(0xA7),
+        "STOS" | "STOSB" if operands.is_empty() => out.push(0xAA),
+        "STOSW" if operands.is_empty() => out.push(0xAB),
+        "LODS" | "LODSB" if operands.is_empty() => out.push(0xAC),
+        "LODSW" if operands.is_empty() => out.push(0xAD),
+        "SCAS" | "SCASB" if operands.is_empty() => out.push(0xAE),
+        "SCASW" if operands.is_empty() => out.push(0xAF),
+        "MOV" if operands.len() == 2 => match (&operands[0], &operands[1]) {
+            (XOp::R16(r), XOp::Imm(_)) | (XOp::R16(r), XOp::Label(_)) => {
+                out.push(0xB8 | r);
+                let v = resolve_op(&operands[1])?;
+                out.push(v as u8);
+                out.push((v >> 8) as u8);
+            }
+            (XOp::R8(r), XOp::Imm(_)) | (XOp::R8(r), XOp::Label(_)) => {
+                out.push(0xB0 | r);
+                out.push(imm8(&operands[1])?);
+            }
+            (XOp::R16(_), XOp::R16(_)) => {
+                if let XOp::R16(dst) = operands[0] {
+                    if let XOp::R16(src) = operands[1] {
+                        out.push(0x89);
+                        {
+                            let (byte, disp_bytes, seg_prefix) = emit_modrm(src, &XOp::R16(dst))?;
+                            if let Some(prefix) = seg_prefix {
+                                out.push(prefix);
+                            }
+                            out.push(byte);
+                            out.extend_from_slice(&disp_bytes);
+                        }
+                    }
+                }
+            }
+            (XOp::R8(_), XOp::R8(_)) => {
+                if let XOp::R8(dst) = operands[0] {
+                    if let XOp::R8(src) = operands[1] {
+                        out.push(0x88);
+                        {
+                            let (byte, disp_bytes, seg_prefix) = emit_modrm(src, &XOp::R8(dst))?;
+                            if let Some(prefix) = seg_prefix {
+                                out.push(prefix);
+                            }
+                            out.push(byte);
+                            out.extend_from_slice(&disp_bytes);
+                        }
+                    }
+                }
+            }
+            (XOp::R16(dst), src) if is_reg16_mem(src) => {
+                out.push(0x8B);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*dst, src)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (dst, XOp::R16(src)) if is_reg16_mem(dst) => {
+                out.push(0x89);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*src, dst)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (XOp::R8(dst), src) if is_reg8_mem(src) => {
+                out.push(0x8A);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*dst, src)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (dst, XOp::R8(src)) if is_reg8_mem(dst) => {
+                out.push(0x88);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*src, dst)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (XOp::Mem(_mem), XOp::Imm(_)) | (XOp::Mem(_mem), XOp::Label(_)) => {
+                let byte = mem_byte_hint(&operands[0]).unwrap_or(false);
+                if byte {
+                    out.push(0xC6);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(0, &operands[0])?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                    out.push(imm8(&operands[1])?);
+                } else {
+                    out.push(0xC7);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(0, &operands[0])?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                    let v = resolve_op(&operands[1])?;
+                    out.push(v as u8);
+                    out.push((v >> 8) as u8);
+                }
+            }
+            (XOp::Seg(seg), src) if is_reg16_mem(src) => {
+                out.push(0x8E);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*seg, src)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (dst, XOp::Seg(seg)) if is_reg16_mem(dst) => {
+                out.push(0x8C);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*seg, dst)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            _ => return Err(err()),
+        },
+        "LEA" if operands.len() == 2 => {
+            if let (XOp::R16(reg), XOp::Mem(_)) = (&operands[0], &operands[1]) {
+                out.push(0x8D);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, &operands[1])?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            } else {
+                return Err(err());
+            }
+        }
+        "XCHG" if operands.len() == 2 => match (&operands[0], &operands[1]) {
+            (XOp::R16(0), XOp::R16(r)) | (XOp::R16(r), XOp::R16(0)) => {
+                out.push(0x90 | *r);
+            }
+            (XOp::R16(a), XOp::R16(b)) => {
+                out.push(0x87);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*b, &XOp::R16(*a))?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (XOp::R8(a), XOp::R8(b)) => {
+                out.push(0x86);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*b, &XOp::R8(*a))?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            _ => return Err(err()),
+        },
+        "PUSH" if operands.len() == 1 => match &operands[0] {
+            XOp::R16(r) => out.push(0x50 | r),
+            XOp::Seg(s) => out.push(0x06 | (s << 3)),
+            other if is_reg16_mem(other) => {
+                out.push(0xFF);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(6, other)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            _ => return Err(err()),
+        },
+        "POP" if operands.len() == 1 => match &operands[0] {
+            XOp::R16(r) => out.push(0x58 | r),
+            XOp::Seg(s) if *s != 1 => out.push(0x07 | (s << 3)),
+            other if is_reg16_mem(other) => {
+                out.push(0x8F);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(0, other)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            _ => return Err(err()),
+        },
+        "INC" | "DEC" if operands.len() == 1 => {
+            let dec = mnemonic == "DEC";
+            match &operands[0] {
+                XOp::R16(r) => out.push((if dec { 0x48 } else { 0x40 }) | r),
+                XOp::R8(r) => {
+                    out.push(0xFE);
+                    {
+                        let (byte, disp_bytes, seg_prefix) =
+                            emit_modrm(if dec { 1 } else { 0 }, &XOp::R8(*r))?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                }
+                XOp::Mem(_) => {
+                    let byte = mem_byte_hint(&operands[0]).unwrap_or(false);
+                    out.push(if byte { 0xFE } else { 0xFF });
+                    {
+                        let (byte, disp_bytes, seg_prefix) =
+                            emit_modrm(if dec { 1 } else { 0 }, &operands[0])?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                }
+                _ => return Err(err()),
+            }
+        }
+        "ADD" | "OR" | "ADC" | "SBB" | "AND" | "SUB" | "XOR" | "CMP" if operands.len() == 2 => {
+            let alu_op: u8 = match mnemonic {
+                "ADD" => 0,
+                "OR" => 1,
+                "ADC" => 2,
+                "SBB" => 3,
+                "AND" => 4,
+                "SUB" => 5,
+                "XOR" => 6,
+                _ => 7,
+            };
+            let base = alu_op << 3;
+            match (&operands[0], &operands[1]) {
+                (XOp::R8(0), XOp::Imm(_)) | (XOp::R8(0), XOp::Label(_)) => {
+                    out.push(base | 0x04);
+                    out.push(imm8(&operands[1])?);
+                }
+                (XOp::R16(0), XOp::Imm(_)) | (XOp::R16(0), XOp::Label(_)) => {
+                    out.push(base | 0x05);
+                    let v = resolve_op(&operands[1])?;
+                    out.push(v as u8);
+                    out.push((v >> 8) as u8);
+                }
+                (XOp::R16(reg), src) if is_reg16_mem(src) => {
+                    out.push(base | 0x03);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, src)?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                }
+                (dst, XOp::R16(reg)) if is_reg16_mem(dst) => {
+                    out.push(base | 0x01);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, dst)?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                }
+                (XOp::R8(reg), src) if is_reg8_mem(src) => {
+                    out.push(base | 0x02);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, src)?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                }
+                (dst, XOp::R8(reg)) if is_reg8_mem(dst) => {
+                    out.push(base);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, dst)?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                }
+                (dst, XOp::Imm(_)) | (dst, XOp::Label(_)) if is_reg16_mem(dst) => {
+                    let value = resolve_op(&operands[1])? as i32;
+                    let signed = value as i16 as i32;
+                    if (-128..=127).contains(&signed) && value <= 0xFFFF {
+                        out.push(0x83);
+                        {
+                            let (byte, disp_bytes, seg_prefix) = emit_modrm(alu_op, dst)?;
+                            if let Some(prefix) = seg_prefix {
+                                out.push(prefix);
+                            }
+                            out.push(byte);
+                            out.extend_from_slice(&disp_bytes);
+                        }
+                        out.push(signed as u8);
+                    } else {
+                        out.push(0x81);
+                        {
+                            let (byte, disp_bytes, seg_prefix) = emit_modrm(alu_op, dst)?;
+                            if let Some(prefix) = seg_prefix {
+                                out.push(prefix);
+                            }
+                            out.push(byte);
+                            out.extend_from_slice(&disp_bytes);
+                        }
+                        out.push(value as u8);
+                        out.push((value >> 8) as u8);
+                    }
+                }
+                (dst, XOp::Imm(_)) | (dst, XOp::Label(_)) if is_reg8_mem(dst) => {
+                    out.push(0x80);
+                    {
+                        let (byte, disp_bytes, seg_prefix) = emit_modrm(alu_op, dst)?;
+                        if let Some(prefix) = seg_prefix {
+                            out.push(prefix);
+                        }
+                        out.push(byte);
+                        out.extend_from_slice(&disp_bytes);
+                    }
+                    out.push(imm8(&operands[1])?);
+                }
+                _ => return Err(err()),
+            }
+        }
+        "TEST" if operands.len() == 2 => match (&operands[0], &operands[1]) {
+            (XOp::R16(reg), src) if is_reg16_mem(src) => {
+                out.push(0x85);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, src)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (XOp::R8(reg), src) if is_reg8_mem(src) => {
+                out.push(0x84);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(*reg, src)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            (dst, XOp::Imm(_)) => {
+                let byte = matches!(dst, XOp::R8(_)) || mem_byte_hint(dst).unwrap_or(false);
+                out.push(if byte { 0xF6 } else { 0xF7 });
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(0, dst)?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+                if byte {
+                    out.push(imm8(&operands[1])?);
+                } else {
+                    let v = resolve_op(&operands[1])?;
+                    out.push(v as u8);
+                    out.push((v >> 8) as u8);
+                }
+            }
+            _ => return Err(err()),
+        },
+        "MUL" | "IMUL" | "DIV" | "IDIV" | "NOT" | "NEG" if operands.len() == 1 => {
+            let sub = match mnemonic {
+                "NOT" => 2,
+                "NEG" => 3,
+                "MUL" => 4,
+                "IMUL" => 5,
+                "DIV" => 6,
+                _ => 7,
+            };
+            let byte =
+                matches!(operands[0], XOp::R8(_)) || mem_byte_hint(&operands[0]).unwrap_or(false);
+            out.push(if byte { 0xF6 } else { 0xF7 });
+            {
+                let (byte, disp_bytes, seg_prefix) = emit_modrm(sub, &operands[0])?;
+                if let Some(prefix) = seg_prefix {
+                    out.push(prefix);
+                }
+                out.push(byte);
+                out.extend_from_slice(&disp_bytes);
+            }
+        }
+        "SHL" | "SAL" | "SHR" | "SAR" | "ROL" | "ROR" | "RCL" | "RCR"
+            if operands.len() == 1 || operands.len() == 2 =>
+        {
+            let sub: u8 = match mnemonic {
+                "ROL" => 0,
+                "ROR" => 1,
+                "RCL" => 2,
+                "RCR" => 3,
+                "SHL" | "SAL" => 4,
+                "SHR" => 5,
+                _ => 7,
+            };
+            let (target, by_cl) = if operands.len() == 1 {
+                (&operands[0], false)
+            } else {
+                match &operands[1] {
+                    XOp::Imm(1) => (&operands[0], false),
+                    XOp::R8(1) => (&operands[0], true),
+                    _ => return Err(err()),
+                }
+            };
+            let byte = matches!(target, XOp::R8(_)) || mem_byte_hint(target).unwrap_or(false);
+            let base_op = if byte {
+                if by_cl {
+                    0xD2
+                } else {
+                    0xD0
+                }
+            } else if by_cl {
+                0xD3
+            } else {
+                0xD1
+            };
+            out.push(base_op);
+            {
+                let (byte, disp_bytes, seg_prefix) = emit_modrm(sub, target)?;
+                if let Some(prefix) = seg_prefix {
+                    out.push(prefix);
+                }
+                out.push(byte);
+                out.extend_from_slice(&disp_bytes);
+            }
+        }
+        "JMP" if operands.len() == 1 => match &operands[0] {
+            XOp::Mem(_) => {
+                out.push(0xFF);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(4, &operands[0])?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            target => {
+                let addr = resolve_op(target)?;
+                let offset = addr as i32 - (pc as i32 + 3);
+                out.push(0xE9);
+                out.push(offset as u8);
+                out.push((offset >> 8) as u8);
+            }
+        },
+        "CALL" if operands.len() == 1 => match &operands[0] {
+            XOp::Mem(_) => {
+                out.push(0xFF);
+                {
+                    let (byte, disp_bytes, seg_prefix) = emit_modrm(2, &operands[0])?;
+                    if let Some(prefix) = seg_prefix {
+                        out.push(prefix);
+                    }
+                    out.push(byte);
+                    out.extend_from_slice(&disp_bytes);
+                }
+            }
+            target => {
+                let addr = resolve_op(target)?;
+                let offset = addr as i32 - (pc as i32 + 3);
+                out.push(0xE8);
+                out.push(offset as u8);
+                out.push((offset >> 8) as u8);
+            }
+        },
+        "RET" => match operands {
+            [] => out.push(0xC3),
+            [XOp::Imm(v)] => {
+                out.push(0xC2);
+                out.push(*v as u8);
+                out.push((*v >> 8) as u8);
+            }
+            _ => return Err(err()),
+        },
+        "RETF" => match operands {
+            [] => out.push(0xCB),
+            [XOp::Imm(v)] => {
+                out.push(0xCA);
+                out.push(*v as u8);
+                out.push((*v >> 8) as u8);
+            }
+            _ => return Err(err()),
+        },
+        "INT" if operands.len() == 1 => {
+            out.push(0xCD);
+            out.push(imm8(&operands[0])?);
+        }
+        "INTO" if operands.is_empty() => out.push(0xCE),
+        "LOOP" | "LOOPE" | "LOOPNE" | "JCXZ" if operands.len() == 1 => {
+            let opcode = match mnemonic {
+                "LOOP" => 0xE2,
+                "LOOPE" => 0xE1,
+                "LOOPNE" => 0xE0,
+                _ => 0xE3,
+            };
+            let target = resolve_op(&operands[0])?;
+            let offset = target as i32 - (pc as i32 + 2);
+            if !(-128..=127).contains(&offset) {
+                return Err(err());
+            }
+            out.push(opcode);
+            out.push(offset as u8);
+        }
+        _ => {
+            let cc_name = match mnemonic {
+                "JO" => Some(0u8),
+                "JNO" => Some(1),
+                "JB" => Some(2),
+                "JAE" => Some(3),
+                "JE" | "JZ" => Some(4),
+                "JNE" | "JNZ" => Some(5),
+                "JBE" => Some(6),
+                "JA" => Some(7),
+                "JS" => Some(8),
+                "JNS" => Some(9),
+                "JP" => Some(10),
+                "JNP" => Some(11),
+                "JL" => Some(12),
+                "JGE" => Some(13),
+                "JLE" => Some(14),
+                "JG" => Some(15),
+                _ => None,
+            };
+            let Some(cc) = cc_name else {
+                return Err(err());
+            };
+            if operands.len() != 1 {
+                return Err(err());
+            }
+            let target = resolve_op(&operands[0])?;
+            let offset = target as i32 - (pc as i32 + 2);
+            if !(-128..=127).contains(&offset) {
+                return Err(err());
+            }
+            out.push(0x70 | cc);
+            out.push(offset as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Assembles the supported 8086 subset (Intel syntax) at `base`.
+/// Pass 1 sizes instructions with dummy label resolution to the current pc.
+pub fn assemble_8086(
+    lines: &[alloc::string::String],
+    base: u16,
+) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    use alloc::collections::BTreeMap;
+    use alloc::format;
+    use alloc::vec::Vec;
+
+    struct Parsed {
+        label: Option<String>,
+        mnemonic: String,
+        operands: Vec<XOp>,
+        rep_prefix: Option<u8>,
+    }
+
+    const KNOWN: &[&str] = &[
+        "MOVSB", "MOVSW", "LODSB", "LODSW", "STOSB", "STOSW", "CMPSB", "CMPSW", "SCASB", "SCASW",
+        "LOOPNE", "MOVS", "LODS", "STOS", "CMPS", "SCAS", "LOOP", "LOOPE", "JCXZ", "CALL", "PUSH",
+        "MOV", "ADD", "ADC", "SUB", "SBB", "AND", "XOR", "CMP", "TEST", "INC", "DEC", "MUL",
+        "IMUL", "DIV", "IDIV", "NEG", "NOT", "SHL", "SAL", "SHR", "SAR", "ROL", "ROR", "RCL",
+        "RCR", "JMP", "RET", "RETF", "INT", "INTO", "LEA", "XCHG", "NOP", "HLT", "CLC", "SEC",
+        "CLI", "STI", "CLD", "STD", "CBW", "CWD", "PUSHF", "POPF", "LAHF", "SAHF", "XLAT", "POP",
+        "JE", "JNE", "JZ", "JNZ", "JS", "JNS", "JP", "JNP", "JO", "JNO", "JB", "JAE", "JBE", "JA",
+        "JL", "JGE", "JLE", "JG", "CMC", "REPNE", "REPE", "REP",
+    ];
+
+    let mut parsed: Vec<Parsed> = Vec::new();
+    for line in lines {
+        let without_comment = line.split(';').next().unwrap_or("");
+        let compact: String = without_comment
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if compact.is_empty() {
+            continue;
+        }
+        let (label, rest) = match compact.split_once(':') {
+            Some((candidate, rest))
+                if !candidate.is_empty()
+                    && candidate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !(candidate.contains(',') || candidate.contains('[')) =>
+            {
+                (Some(candidate.to_string()), rest)
+            }
+            _ => (None, compact.as_str()),
+        };
+        if rest.is_empty() {
+            parsed.push(Parsed {
+                label,
+                mnemonic: String::new(),
+                operands: Vec::new(),
+                rep_prefix: None,
+            });
+            continue;
+        }
+        let mut rep_prefix: Option<u8> = None;
+        let mut rest = rest;
+        for (prefix_text, prefix_byte) in [("REPNE", 0xF2u8), ("REPE", 0xF3), ("REP", 0xF3)] {
+            if let Some(stripped) = rest.strip_prefix(prefix_text) {
+                if stripped.starts_with("MOVS")
+                    || stripped.starts_with("LODS")
+                    || stripped.starts_with("STOS")
+                    || stripped.starts_with("CMPS")
+                    || stripped.starts_with("SCAS")
+                {
+                    rep_prefix = Some(prefix_byte);
+                    rest = stripped;
+                }
+                break;
+            }
+        }
+        let (mnemonic, operand_text) = match KNOWN.iter().find(|k| rest.starts_with(**k)) {
+            Some(known) => (known.to_string(), &rest[known.len()..]),
+            None => {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .unwrap_or(rest.len());
+                if end == 0 {
+                    return Err(format!("bad operands for {rest}"));
+                }
+                (rest[..end].to_string(), &rest[end..])
+            }
+        };
+        let operand_text = operand_text.strip_prefix(',').unwrap_or(operand_text);
+        let mut operands = Vec::new();
+        if !operand_text.is_empty() {
+            for part in z_split_operands(operand_text) {
+                operands.push(x_classify(&part).ok_or_else(|| x_bad(&mnemonic))?);
+            }
+        }
+        parsed.push(Parsed {
+            label,
+            mnemonic,
+            operands,
+            rep_prefix,
+        });
+    }
+
+    let mut labels: BTreeMap<String, u16> = BTreeMap::new();
+    let mut pc = base;
+    for line in &parsed {
+        if let Some(label) = &line.label {
+            if labels.insert(label.clone(), pc).is_some() {
+                return Err(format!("duplicate label {label}"));
+            }
+        }
+        if !line.mnemonic.is_empty() {
+            let dummy = |_: &AddrVal| Ok(pc);
+            let encoded = x_encode(&line.mnemonic, &line.operands, &dummy, pc, line.rep_prefix)?;
+            pc = pc.wrapping_add(encoded.len() as u16);
+        }
+    }
+
+    let resolve = |value: &AddrVal| -> Result<u16, alloc::string::String> {
+        match value {
+            AddrVal::Num(n) => Ok(*n),
+            AddrVal::Label(name) => labels
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("unknown label {name}")),
+        }
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut pc = base;
+    for line in &parsed {
+        if line.mnemonic.is_empty() {
+            continue;
+        }
+        let encoded = x_encode(
+            &line.mnemonic,
+            &line.operands,
+            &resolve,
+            pc,
+            line.rep_prefix,
+        )?;
+        pc = pc.wrapping_add(encoded.len() as u16);
+        out.extend_from_slice(&encoded);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2407,6 +4566,58 @@ mod tests {
             vec![0x3E, 65, 0x32, 0x00, 0x10, 0x21, 0x00, 0x20, 0x77, 0xC9]
         );
         let bad = assemble_z80(&["FOO".to_string()], 0x8000).unwrap_err();
+        assert!(bad.contains("bad operands for FOO"), "{bad}");
+    }
+
+    #[test]
+    fn x86_mov_add_store() {
+        // MOV AX,5; MOV BX,3; ADD AX,BX; MOV [0x1000],AX; HLT
+        let lines: Vec<String> = [
+            "MOV AX,5",
+            "MOV BX,3",
+            "ADD AX,BX",
+            "MOV [0x1000],AX",
+            "HLT",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let bytes = assemble_8086(&lines, 0x0200).unwrap();
+        let mut cpu = X86::new();
+        cpu.load_bytes(0x0200, &bytes);
+        cpu.set_pc(0x0200);
+        cpu.run(100);
+        assert_eq!(cpu.ax, 8);
+        assert_eq!(cpu.read(0x1000), 8);
+        assert_eq!(cpu.read(0x1001), 0);
+        assert!(cpu.is_halted());
+    }
+
+    #[test]
+    fn x86_loop_adds() {
+        // MOV CX,5; MOV AX,0; loop: ADD AX,1; LOOP loop; HLT
+        let lines: Vec<String> = ["MOV CX,5", "MOV AX,0", "loop: ADD AX,1", "LOOP loop", "HLT"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let bytes = assemble_8086(&lines, 0x0200).unwrap();
+        let mut cpu = X86::new();
+        cpu.load_bytes(0x0200, &bytes);
+        cpu.set_pc(0x0200);
+        cpu.run(1000);
+        assert_eq!(cpu.ax, 5);
+        assert_eq!(cpu.cx, 0);
+    }
+
+    #[test]
+    fn x86_assembler_encodings() {
+        let bytes = assemble_8086(
+            &["MOV AX,0x1234".to_string(), "MOV [0x1000],AX".to_string()],
+            0x8000,
+        )
+        .unwrap();
+        assert_eq!(bytes, vec![0xB8, 0x34, 0x12, 0x89, 0x06, 0x00, 0x10]);
+        let bad = assemble_8086(&["FOO".to_string()], 0x8000).unwrap_err();
         assert!(bad.contains("bad operands for FOO"), "{bad}");
     }
 

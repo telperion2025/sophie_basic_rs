@@ -21,7 +21,7 @@ use alloc::{
 type HashMap<K, V> = BTreeMap<K, V>;
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
-use crate::cpu::{assemble_6502, assemble_z80, Cpu, Mos6502, Z80};
+use crate::cpu::{assemble_6502, assemble_8086, assemble_z80, Cpu, Mos6502, X86, Z80};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::platform::{ConsoleIO, FileError, FileIO};
@@ -403,6 +403,7 @@ impl ConsoleIO for QueueConsole {
 enum AsmCpu {
     M6502,
     Z80,
+    X86,
 }
 
 pub struct Runtime<'a> {
@@ -881,12 +882,13 @@ impl<'a> Runtime<'a> {
                         let current = match self.asm_cpu {
                             Some(AsmCpu::M6502) => "6502",
                             Some(AsmCpu::Z80) => "Z80",
+                            Some(AsmCpu::X86) => "8086",
                             None => "none",
                         };
                         self.console.write(format!("CPU {current}\n").as_bytes());
                     }
                     Some(n) if n == "?" || n == "LIST" => {
-                        self.console.write(b"CPUs: 6502 Z80\n");
+                        self.console.write(b"CPUs: 6502 Z80 8086\n");
                     }
                     Some(n) => match n {
                         "6502" | "6502A" => {
@@ -894,6 +896,9 @@ impl<'a> Runtime<'a> {
                         }
                         "Z80" | "Z80A" => {
                             self.asm_cpu = Some(AsmCpu::Z80);
+                        }
+                        "8086" | "8088" => {
+                            self.asm_cpu = Some(AsmCpu::X86);
                         }
                         _ => return Err(BasicError::new("Bad CPU")),
                     },
@@ -921,6 +926,7 @@ impl<'a> Runtime<'a> {
                 let bytes = match self.asm_cpu {
                     Some(AsmCpu::M6502) => assemble_6502(lines, target as u16),
                     Some(AsmCpu::Z80) => assemble_z80(lines, target as u16),
+                    Some(AsmCpu::X86) => assemble_8086(lines, target as u16),
                     None => unreachable!("checked above"),
                 }
                 .map_err(BasicError::new)?;
@@ -1628,6 +1634,19 @@ impl<'a> Runtime<'a> {
                 cpu.stack_push(0xFE);
                 cpu.run(1_000_000);
                 let result = cpu.a;
+                let mut mem = cpu.into_memory();
+                mem[0xFFFE] = saved;
+                self.mem = mem;
+                result
+            }
+            AsmCpu::X86 => {
+                let mut cpu = X86::with_memory(memory, addr as u16);
+                let saved = cpu.read(0xFFFE);
+                cpu.write(0xFFFE, 0xCC); // INT3
+                cpu.stack_push(0xFF);
+                cpu.stack_push(0xFE);
+                cpu.run(1_000_000);
+                let result = cpu.ax as u8;
                 let mut mem = cpu.into_memory();
                 mem[0xFFFE] = saved;
                 self.mem = mem;
