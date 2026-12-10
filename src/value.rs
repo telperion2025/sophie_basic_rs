@@ -1,3 +1,9 @@
+#[cfg(not(feature = "std"))]
+use alloc::{
+    format,
+    string::{String, ToString},
+};
+
 use crate::error::{BasicError, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,7 +68,7 @@ pub fn format_number(n: f64) -> String {
     if n == 0.0 {
         return "0".to_string();
     }
-    if n.fract() == 0.0 && n.abs() < 1.0e15 {
+    if n.abs() < 1.0e15 && n == (n as i64) as f64 {
         return format!("{}", n as i64);
     }
     let text = format!("{}", n);
@@ -73,7 +79,7 @@ pub fn format_number(n: f64) -> String {
     }
 }
 
-pub fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering> {
+pub fn compare(left: &Value, right: &Value) -> Result<core::cmp::Ordering> {
     match (left, right) {
         (Value::Str(a), Value::Str(b)) => Ok(a.cmp(b)),
         _ => {

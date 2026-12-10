@@ -1,3 +1,6 @@
+#[cfg(not(feature = "std"))]
+use alloc::{boxed::Box, string::String, vec::Vec};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Number(f64),

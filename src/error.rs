@@ -1,4 +1,7 @@
-use std::fmt;
+use core::fmt;
+
+#[cfg(not(feature = "std"))]
+use alloc::string::String;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BasicError {
@@ -46,6 +49,7 @@ impl fmt::Display for BasicError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for BasicError {}
 
-pub type Result<T> = std::result::Result<T, BasicError>;
+pub type Result<T> = core::result::Result<T, BasicError>;

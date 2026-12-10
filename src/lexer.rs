@@ -1,3 +1,10 @@
+#[cfg(not(feature = "std"))]
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
 use crate::error::{BasicError, Result};
 
 #[derive(Debug, Clone, PartialEq)]

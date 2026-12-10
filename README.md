@@ -122,16 +122,19 @@ comma `PRINT` zones, 1-D/2-D string arrays, numeric/string `SWAP`, whole-array `
 numeric + string scalar `PRIVATE`, string procedure parameters, scalar string return outputs,
 string `FN` returns (block and inline), and simple string assignment.
 
-The core is deliberately free of third-party crates. It uses `std` for the
-hosted first milestone, but the module split is intended to make the language
-core and platform boundary separable for a future `no_std` target.
+The core is deliberately free of third-party crates. The language core
+(lexer/parser/AST/values) builds `no_std` + alloc with
+`cargo check --no-default-features` (the `std` feature, on by default, adds
+the hosted runtime, file library loader, CLI, and native ARM compiler);
+`src/platform.rs` defines the console/file traits that hosted and baremetal
+backends will share.
 
 ## Roadmap
 
 1. Full ARM32/ARM64 native compiler for the BASIC runtime and `CALL`.
 2. Emulation backends for non-ARM CPUs.
 3. Shared Python/Rust conformance expansion.
-5. `no_std` core and serial/framebuffer backend.
+5. Serial/framebuffer backend on the `no_std` core.
 6. Baremetal bring-up.
 
 The Python SOPHIE BASIC repository remains the reference implementation and

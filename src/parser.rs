@@ -1,4 +1,13 @@
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+
+#[cfg(not(feature = "std"))]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
@@ -111,7 +120,7 @@ fn split_on_colon(tokens: &[Token]) -> Vec<Vec<Token>> {
     let mut current = Vec::new();
     for token in tokens {
         if token.is_sym(':') {
-            out.push(std::mem::take(&mut current));
+            out.push(core::mem::take(&mut current));
         } else {
             current.push(token.clone());
         }
