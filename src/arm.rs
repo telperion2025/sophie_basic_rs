@@ -5327,7 +5327,7 @@ fn build_native_data_table(c: &mut Compiler, program: &Program) -> Result<()> {
     // fields are line, numeric value, string offset relative to table, string len.
     let mut entries: Vec<(u32, i64, String)> = Vec::new();
     for line in &program.lines {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             if let Stmt::Data(values) = stmt {
                 for value in values {
                     let (num, text) = match value {
@@ -5397,7 +5397,7 @@ fn compile_native_program_inner(
     while scan < program.lines.len() {
         let line = &program.lines[scan];
         let mut skip_to = None;
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             if matches!(stmt, Stmt::Def { .. }) {
                 skip_to = Some(find_native_def_end(program, scan) + 1);
                 break;
@@ -5516,7 +5516,7 @@ fn compile_native_program_inner(
         let mut num_keys: Vec<String> = c.slots.keys().cloned().collect();
         let mut str_keys: Vec<String> = c.str_slots.keys().cloned().collect();
         for (index, line) in program.lines.iter().enumerate() {
-            for stmt in &line.statements {
+            for stmt in line.statements.iter() {
                 let Stmt::Def { params, .. } = stmt else {
                     continue;
                 };
@@ -5533,7 +5533,7 @@ fn compile_native_program_inner(
                     .take(end.min(program.lines.len()))
                     .skip(index + 1)
                 {
-                    for body_stmt in &body_line.statements {
+                    for body_stmt in body_line.statements.iter() {
                         match body_stmt {
                             Stmt::Local(names) | Stmt::Private(names) => {
                                 excluded_names.extend(names.clone());
@@ -5645,7 +5645,7 @@ fn compile_native_program_inner(
     while scan < program.lines.len() {
         let line = &program.lines[scan];
         let mut skip_to = None;
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             if let Stmt::Def {
                 name,
                 is_fn: true,
@@ -5704,7 +5704,7 @@ fn compile_native_program_inner(
 
     let mut definitions = Vec::new();
     for (index, line) in program.lines.iter().enumerate() {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             if let Stmt::Def {
                 name,
                 params,
@@ -6451,7 +6451,7 @@ fn compile_native_range_with_exits(
             c.place_label(label);
         }
         let mut skip_to = None;
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             match stmt {
                 Stmt::For {
                     var,
@@ -6715,7 +6715,7 @@ enum NativeBlock {
 fn find_native_end(program: &Program, start: usize, block: NativeBlock) -> Result<usize> {
     let mut depth = 0i32;
     for (index, line) in program.lines.iter().enumerate().skip(start) {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             let (opens, closes) = match block {
                 NativeBlock::Next => (
                     matches!(stmt, Stmt::For { .. }),
@@ -6750,7 +6750,7 @@ fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usi
     let mut depth = 0i32;
     let mut else_index = None;
     for (index, line) in program.lines.iter().enumerate().skip(start) {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             match stmt {
                 Stmt::IfBlock { .. } => depth += 1,
                 Stmt::ElseWithIf(_) if index == start => depth = 1,
@@ -6833,7 +6833,7 @@ fn find_native_case(program: &Program, start: usize) -> Result<(Vec<usize>, usiz
     let mut depth = 0i32;
     let mut clauses = Vec::new();
     for (index, line) in program.lines.iter().enumerate().skip(start) {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             match stmt {
                 Stmt::Case(_) => depth += 1,
                 Stmt::When { .. } | Stmt::Otherwise { .. } if depth == 1 => clauses.push(index),
@@ -7043,7 +7043,7 @@ fn compile_native_function(
         .take(end.min(program.lines.len()))
         .skip(start + 1)
     {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             collect_native_slots(
                 stmt,
                 &mut slots,
@@ -7133,7 +7133,7 @@ fn compile_native_function(
         .take(end.min(program.lines.len()))
         .skip(start + 1)
     {
-        for nested in &private_line.statements {
+        for nested in private_line.statements.iter() {
             if let Stmt::Private(names) = nested {
                 private_names.extend(names.clone());
             }
@@ -7172,7 +7172,7 @@ fn compile_native_function(
             .take(end.min(program.lines.len()))
             .skip(start + 1)
         {
-            for nested in &local_line.statements {
+            for nested in local_line.statements.iter() {
                 if let Stmt::Local(names) = nested {
                     local_names.extend(names.clone());
                 }
@@ -7340,7 +7340,7 @@ fn find_native_def_end(program: &Program, start: usize) -> usize {
     }
     let mut depth = 0i32;
     for (index, line) in program.lines.iter().enumerate().skip(start) {
-        for stmt in &line.statements {
+        for stmt in line.statements.iter() {
             match stmt {
                 Stmt::Def { .. } => {
                     if index > start && depth == 0 {

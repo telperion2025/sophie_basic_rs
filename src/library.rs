@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::error::{BasicError, Result};
 
@@ -112,7 +113,7 @@ fn renumber_program(program: &mut Program, shift: u32) {
         program.lines.iter().map(|line| line.number).collect();
     for line in &mut program.lines {
         line.number = line.number.saturating_add(shift);
-        for stmt in &mut line.statements {
+        for stmt in Rc::make_mut(&mut line.statements).iter_mut() {
             renumber_stmt(stmt, &numbers, shift);
         }
     }
@@ -190,7 +191,7 @@ fn merge_library_program_inner(
         program.lines.iter().map(|line| line.number).collect();
     for line in &mut program.lines {
         let mut kept = Vec::new();
-        for stmt in std::mem::take(&mut line.statements) {
+        for stmt in (*std::mem::take(&mut line.statements)).iter().cloned() {
             match stmt {
                 Stmt::Library(path) => {
                     let path = if Path::new(&path).is_absolute() {
@@ -218,7 +219,7 @@ fn merge_library_program_inner(
                 other => kept.push(other),
             }
         }
-        line.statements = kept;
+        line.statements = Rc::new(kept);
     }
     program.lines.retain(|line| !line.statements.is_empty());
     program.lines.extend(extra);
@@ -246,7 +247,7 @@ pub fn merge_use_program(mut program: Program, base: &Path) -> Result<Program> {
         program.lines.iter().map(|line| line.number).collect();
     for line in &mut program.lines {
         let mut kept = Vec::new();
-        for stmt in std::mem::take(&mut line.statements) {
+        for stmt in (*std::mem::take(&mut line.statements)).iter().cloned() {
             match stmt {
                 Stmt::Use { path, alias } => {
                     let path = if Path::new(&path).is_absolute() {
@@ -271,7 +272,7 @@ pub fn merge_use_program(mut program: Program, base: &Path) -> Result<Program> {
                 other => kept.push(other),
             }
         }
-        line.statements = kept;
+        line.statements = Rc::new(kept);
     }
     program.lines.retain(|line| !line.statements.is_empty());
     program.lines.extend(extra);
@@ -298,7 +299,7 @@ fn prefix_program(mut program: Program, prefix: &str) -> Result<Program> {
         })
         .collect();
     for line in &mut program.lines {
-        for stmt in &mut line.statements {
+        for stmt in Rc::make_mut(&mut line.statements).iter_mut() {
             rename_stmt(stmt, &names, prefix)?;
         }
     }

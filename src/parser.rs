@@ -1,4 +1,5 @@
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 
 #[cfg(not(feature = "std"))]
 use alloc::{
@@ -16,7 +17,10 @@ use crate::lexer::{lex_line, Token};
 #[derive(Debug, Clone)]
 pub struct Line {
     pub number: u32,
-    pub statements: Vec<Stmt>,
+    /// Shared ownership so span execution can iterate a line's
+    /// statements without cloning the Vec on every entry (loops
+    /// re-enter spans per iteration).
+    pub statements: Rc<Vec<Stmt>>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +42,7 @@ impl Program {
 }
 
 pub fn parse_program(source: &str) -> Result<Program> {
-    let mut map: BTreeMap<u32, Vec<Stmt>> = BTreeMap::new();
+    let mut map: BTreeMap<u32, Rc<Vec<Stmt>>> = BTreeMap::new();
     let mut auto_line = 10u32;
     let mut asm_state: Option<(u32, Option<Expr>, Vec<String>)> = None;
 
@@ -66,7 +70,7 @@ pub fn parse_program(source: &str) -> Result<Program> {
         if asm_state.is_some() {
             if first_word.eq_ignore_ascii_case("ENDASM") {
                 let (start, addr, lines) = asm_state.take().unwrap();
-                map.insert(start, vec![Stmt::Asm { addr, lines }]);
+                map.insert(start, Rc::new(vec![Stmt::Asm { addr, lines }]));
             } else if !trimmed.is_empty() {
                 if let Some((_, _, lines)) = &mut asm_state {
                     lines.push(trimmed.to_string());
@@ -89,7 +93,7 @@ pub fn parse_program(source: &str) -> Result<Program> {
         if tokens.is_empty() || (tokens.len() == 1 && matches!(tokens[0], Token::Number(_))) {
             // Empty line, or a bare number with no statement (tolerated
             // by the original parser; occurs in shipped libraries).
-            map.insert(number, vec![Stmt::Nop]);
+            map.insert(number, Rc::new(vec![Stmt::Nop]));
             continue;
         }
         let stmts = if tokens
@@ -126,7 +130,7 @@ pub fn parse_program(source: &str) -> Result<Program> {
             }
             out
         };
-        map.insert(number, stmts);
+        map.insert(number, Rc::new(stmts));
     }
 
     if let Some((start, _, _)) = asm_state {

@@ -374,6 +374,46 @@ impl GfxState {
     }
 }
 
+/// Loop-exit kinds. The common cases are unit variants so the
+/// per-iteration NEXT flow allocates nothing (this used to be a
+/// String constructed on every loop iteration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExitKind {
+    Next,
+    For,
+    While,
+    Repeat,
+    Proc,
+    Fn,
+    Other(String),
+}
+
+impl ExitKind {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "NEXT" => ExitKind::Next,
+            "FOR" => ExitKind::For,
+            "WHILE" => ExitKind::While,
+            "REPEAT" => ExitKind::Repeat,
+            "PROC" | "PROC/FN" => ExitKind::Proc,
+            "FN" => ExitKind::Fn,
+            _ => ExitKind::Other(name.to_string()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            ExitKind::Next => "NEXT",
+            ExitKind::For => "FOR",
+            ExitKind::While => "WHILE",
+            ExitKind::Repeat => "REPEAT",
+            ExitKind::Proc => "PROC",
+            ExitKind::Fn => "FN",
+            ExitKind::Other(name) => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Flow {
     Next,
@@ -382,7 +422,7 @@ enum Flow {
     /// so statements after NEXT/ENDWHILE/UNTIL on the same line run.
     JumpTo(usize, usize),
     Return,
-    Exit(String),
+    Exit(ExitKind),
     End,
 }
 
@@ -1240,7 +1280,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn collect_defs_and_data(&mut self) {
         let lines = self.program().lines.clone();
         for (line_index, line) in lines.iter().enumerate() {
-            for stmt in &line.statements {
+            for stmt in line.statements.iter() {
                 match stmt {
                     Stmt::Def {
                         name,
@@ -1287,7 +1327,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn find_def_end(&self, start: usize) -> usize {
         let mut depth = 0i32;
         for (index, line) in self.program().lines.iter().enumerate().skip(start) {
-            for stmt in &line.statements {
+            for stmt in line.statements.iter() {
                 match stmt {
                     Stmt::Def { .. } => {
                         if index > start && depth == 0 {
@@ -1330,7 +1370,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             ),
             Ok(Flow::Exit(kind)) => (
                 self.console.into_output(),
-                Err(BasicError::new(format!("EXIT {} outside loop", kind))),
+                Err(BasicError::new(format!(
+                    "EXIT {} outside loop",
+                    kind.as_str()
+                ))),
             ),
             Err(error) => (self.console.into_output(), Err(error)),
         }
@@ -1993,7 +2036,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::When { .. } | Stmt::Otherwise { .. } | Stmt::EndCase => Ok(Flow::Next),
             Stmt::IfBlock { cond } => self.exec_if_block(cond, line_index),
             Stmt::Else | Stmt::ElseWithIf(_) | Stmt::EndIf => Ok(Flow::Next),
-            Stmt::Next(_) => Ok(Flow::Exit("NEXT".to_string())),
+            Stmt::Next(_) => Ok(Flow::Exit(ExitKind::Next)),
             Stmt::While(cond) => self.exec_while(cond, line_index, stmt_index),
             Stmt::EndWhile => Ok(Flow::Next),
             Stmt::Repeat => self.exec_repeat(line_index, stmt_index),
@@ -2022,7 +2065,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 if kind == "PROC" || kind == "FN" || kind == "PROC/FN" {
                     Ok(Flow::Return)
                 } else {
-                    Ok(Flow::Exit(kind.clone()))
+                    Ok(Flow::Exit(ExitKind::from_name(kind)))
                 }
             }
             Stmt::ReturnValue(expr) => {
@@ -2458,7 +2501,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let mut depth = 0i32;
         let mut clauses = Vec::new();
         for (index, line) in self.program().lines.iter().enumerate().skip(start) {
-            for stmt in &line.statements {
+            for stmt in line.statements.iter() {
                 match stmt {
                     Stmt::Case(_) => depth += 1,
                     Stmt::When { .. } | Stmt::Otherwise { .. } if depth == 1 => clauses.push(index),
@@ -2757,7 +2800,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         };
         let mut else_index = None;
         for (index, line) in self.program().lines.iter().enumerate().skip(start) {
-            for stmt in &line.statements {
+            for stmt in line.statements.iter() {
                 match stmt {
                     Stmt::IfBlock { .. } => depth += 1,
                     Stmt::ElseWithIf(_) if depth == 1 => {
@@ -2914,7 +2957,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         match result? {
             Flow::Return | Flow::Next => Ok(Flow::Next),
-            Flow::Exit(kind) if kind == "PROC" || kind == "FN" => Ok(Flow::Next),
+            Flow::Exit(ExitKind::Proc | ExitKind::Fn) => Ok(Flow::Next),
             other => Ok(other),
         }
     }
@@ -3009,7 +3052,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         let mut saved = Vec::with_capacity(params.len());
         for (param, value) in params.iter().zip(values) {
-            let old = self.vars.get(&param.to_ascii_uppercase()).cloned();
+            let old = var_get(&self.vars, param).cloned();
             saved.push((param.clone(), old));
             self.set_var(param, value)?;
         }
@@ -3018,13 +3061,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
 
     fn restore_params(&mut self, saved: Vec<(String, Option<Value>)>) {
         for (param, old) in saved.into_iter().rev() {
-            let key = param.to_ascii_uppercase();
             match old {
-                Some(value) => {
-                    self.vars.insert(key, value);
-                }
+                Some(value) => var_insert(&mut self.vars, &param, value),
                 None => {
-                    self.vars.remove(&key);
+                    self.vars.remove(param.as_str());
+                    let upper = param.to_ascii_uppercase();
+                    if upper != param {
+                        self.vars.remove(&upper);
+                    }
                 }
             }
         }
@@ -3033,7 +3077,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn find_class_end(&self, start: usize) -> usize {
         let mut depth = 0i32;
         for (index, line) in self.program().lines.iter().enumerate().skip(start) {
-            for stmt in &line.statements {
+            for stmt in line.statements.iter() {
                 match stmt {
                     Stmt::Class { .. } => depth += 1,
                     Stmt::EndClass => {
@@ -3651,8 +3695,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let body_flow = self.exec_span(line_index, for_stmt + 1, next_line, next_stmt, true)?;
             match body_flow {
                 Flow::Next => {}
-                Flow::Exit(ref kind) if kind == "NEXT" => {}
-                Flow::Exit(kind) if kind == "FOR" => {
+                Flow::Exit(ExitKind::Next) => {}
+                Flow::Exit(ExitKind::For) => {
                     exited = true;
                     break;
                 }
@@ -3672,7 +3716,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         while self.eval(cond)?.truthy() {
             match self.exec_span(line_index, while_stmt + 1, end_line, end_stmt, true)? {
                 Flow::Next => {}
-                Flow::Exit(kind) if kind == "WHILE" => break,
+                Flow::Exit(ExitKind::While) => break,
                 other => return Ok(other),
             }
         }
@@ -3688,7 +3732,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         loop {
             match self.exec_span(line_index, repeat_stmt + 1, until_line, until_stmt, true)? {
                 Flow::Next => {}
-                Flow::Exit(kind) if kind == "REPEAT" => break,
+                Flow::Exit(ExitKind::Repeat) => break,
                 other => return Ok(other),
             }
             if self.eval(&until_cond)?.truthy() {
@@ -4446,44 +4490,58 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if name == "@%" {
             return Ok(Value::Num(self.at_pct as f64));
         }
-        let key = name.to_ascii_uppercase();
+        let owned_key;
+        let key: &str = if name.bytes().any(|b| b.is_ascii_lowercase()) {
+            owned_key = name.to_ascii_uppercase();
+            &owned_key
+        } else {
+            name
+        };
         // Unqualified field of the current WITH/ME object, unless a
         // parameter/LOCAL/PRIVATE of the same name shadows it.
-        if !self.shadowed(&key) {
+        if !self.shadowed(key) {
             if let Some(obj) = self.member_object() {
                 let field = match &obj {
-                    Value::Obj(data) => data.borrow().fields.borrow().get(&key).cloned(),
+                    Value::Obj(data) => data.borrow().fields.borrow().get(key).cloned(),
                     _ => None,
                 };
                 if let Some(value) = field {
-                    if !self.may_access_private(&obj, &key) {
+                    if !self.may_access_private(&obj, key) {
                         return Err(BasicError::new("No such field"));
                     }
                     return Ok(value);
                 }
             }
         }
-        self.vars
-            .get(&name.to_ascii_uppercase())
+        var_get(&self.vars, key)
             .cloned()
             .ok_or_else(|| BasicError::new("No such variable"))
     }
 
     fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
-        let key = name.to_ascii_uppercase();
-        if !matches!(key.as_str(), "P%" | "@%" | "TIME") && !self.shadowed(&key) {
+        let owned_key;
+        let key: &str = if name.bytes().any(|b| b.is_ascii_lowercase()) {
+            owned_key = name.to_ascii_uppercase();
+            &owned_key
+        } else {
+            name
+        };
+        if !matches!(key, "P%" | "@%" | "TIME") && !self.shadowed(key) {
             if let Some(obj) = self.member_object() {
                 let has_field = match &obj {
-                    Value::Obj(data) => data.borrow().fields.borrow().contains_key(&key),
+                    Value::Obj(data) => data.borrow().fields.borrow().contains_key(key),
                     _ => false,
                 };
                 if has_field {
-                    if !self.may_access_private(&obj, &key) {
+                    if !self.may_access_private(&obj, key) {
                         return Err(BasicError::new("No such field"));
                     }
                     let value = coerce_field_value(name, value)?;
                     if let Value::Obj(data) = &obj {
-                        data.borrow().fields.borrow_mut().insert(key, value);
+                        data.borrow()
+                            .fields
+                            .borrow_mut()
+                            .insert(key.to_string(), value);
                     }
                     return Ok(());
                 }
@@ -4505,7 +4563,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             return Ok(());
         }
-        self.vars.insert(name.to_ascii_uppercase(), value);
+        var_insert(&mut self.vars, name, value);
         Ok(())
     }
 
@@ -4575,6 +4633,30 @@ impl<'a> Runtime<'a, QueueConsole> {
     pub fn with_console(program: &'a Program, console: QueueConsole) -> Self {
         Self::with_console_io(program, console)
     }
+}
+
+/// Variable lookup without allocating: exact (already-uppercase
+/// parser) names hit directly; the uppercase fallback only runs
+/// for mixed-case callers.
+fn var_get<'a>(vars: &'a HashMap<String, Value>, name: &str) -> Option<&'a Value> {
+    vars.get(name)
+        .or_else(|| vars.get(&name.to_ascii_uppercase()))
+}
+
+/// Variable store without allocating when the slot already exists.
+fn var_insert(vars: &mut HashMap<String, Value>, name: &str, value: Value) {
+    if let Some(slot) = vars.get_mut(name) {
+        *slot = value;
+        return;
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper != name {
+        if let Some(slot) = vars.get_mut(&upper) {
+            *slot = value;
+            return;
+        }
+    }
+    vars.insert(upper, value);
 }
 
 /// Field-store coercion (mirrors the original's `coerce` for object
@@ -4669,7 +4751,7 @@ fn is_until(stmt: &Stmt) -> bool {
 #[derive(Clone)]
 struct StoredLine {
     body: String,
-    statements: Vec<Stmt>,
+    statements: Rc<Vec<Stmt>>,
 }
 
 const REPL_HELP: &str = "  AUTO [start[,step]]\n  RENUMBER [start[,step]]\n  LVAR\n  LIST [n|a-b|a-|-b]\n  LOAD/SAVE/APPEND file\n  NEW\n  OLD\n  RUN\n  QUIT\n";
@@ -5249,7 +5331,9 @@ impl<C: ConsoleIO> Session<C> {
         match result {
             Ok(Flow::End | Flow::Next | Flow::JumpTo(..)) => {}
             Ok(Flow::Goto(line)) => self.print_error(&format!("No such line {line}")),
-            Ok(Flow::Exit(kind)) => self.print_error(&format!("EXIT {kind} outside loop")),
+            Ok(Flow::Exit(kind)) => {
+                self.print_error(&format!("EXIT {} outside loop", kind.as_str()))
+            }
             Ok(Flow::Return) => self.print_error("Not in a PROC/FN"),
             Err(error) => self.print_error(&error.message),
         }
@@ -5301,7 +5385,9 @@ impl<C: ConsoleIO> Session<C> {
         match result {
             Ok(Flow::End | Flow::Next | Flow::JumpTo(..)) => {}
             Ok(Flow::Goto(line)) => self.print_error(&format!("No such line {line}")),
-            Ok(Flow::Exit(kind)) => self.print_error(&format!("EXIT {kind} outside loop")),
+            Ok(Flow::Exit(kind)) => {
+                self.print_error(&format!("EXIT {} outside loop", kind.as_str()))
+            }
             Ok(Flow::Return) => self.print_error("Not in a PROC/FN"),
             Err(error) => self.print_error(&error.message),
         }

@@ -1,15 +1,25 @@
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Unique temp dir per call. Nanosecond stamps alone collide when
+/// tests run in parallel threads (same-microsecond starts write
+/// the same main.bas), so include pid + a process-wide counter.
+fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}_{}_{stamp}_{n}", std::process::id()))
+}
 
 use sophie_basic::run_file_with_input;
 
 #[test]
 fn library_files_merge_into_the_program() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("sophie_rust_lib_{stamp}"));
+    let dir = unique_temp_dir("sophie_rust_lib");
     fs::create_dir_all(&dir).unwrap();
     let lib = dir.join("lib.bas");
     let main = dir.join("main.bas");
@@ -26,11 +36,7 @@ fn library_files_merge_into_the_program() {
 
 #[test]
 fn use_namespaces_procedures() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("sophie_rust_use_{stamp}"));
+    let dir = unique_temp_dir("sophie_rust_use");
     fs::create_dir_all(&dir).unwrap();
     let lib = dir.join("lib.bas");
     let main = dir.join("main.bas");
@@ -56,11 +62,7 @@ fn library_statement_without_loader_is_an_error() {
 }
 
 fn temp_main(source: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("sophie_rust_port_{stamp}"));
+    let dir = unique_temp_dir("sophie_rust_port");
     fs::create_dir_all(&dir).unwrap();
     let main = dir.join("main.bas");
     fs::write(&main, source).unwrap();
