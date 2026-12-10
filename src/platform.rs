@@ -1,9 +1,9 @@
 //! Platform boundary for console and file I/O.
 //!
 //! The language core (lexer/parser/AST/values) is `no_std` + alloc only.
-//! Hosted execution currently implements these traits with `std` in the
-//! runtime; the native ARM compiler maps them to Linux syscalls today, and
-//! baremetal targets will map them to UART/storage drivers later.
+//! Hosted execution implements these traits with `std` in the runtime; the
+//! native ARM compiler maps them to Linux syscalls today, and baremetal
+//! targets will map them to UART/storage drivers later.
 
 use alloc::string::String;
 
@@ -14,15 +14,23 @@ pub trait ConsoleIO {
     fn read_line(&mut self) -> Option<String>;
 }
 
+/// Why a file operation failed: unknown/wrong-mode handle vs. I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileError {
+    BadHandle,
+    Io,
+}
+
 /// File access by platform-assigned handle ids (sequential from 1,
 /// never reused, mirroring hosted `OPENIN`/`OPENOUT` channel numbering).
 pub trait FileIO {
     fn open_read(&mut self, path: &str) -> Option<u32>;
     fn open_write(&mut self, path: &str) -> Option<u32>;
     fn open_update(&mut self, path: &str) -> Option<u32>;
-    fn write(&mut self, handle: u32, bytes: &[u8]) -> bool;
-    /// Returns the next line including any terminator, or `None` at EOF.
-    fn read_line(&mut self, handle: u32) -> Option<String>;
-    fn close(&mut self, handle: u32);
+    fn write(&mut self, handle: u32, bytes: &[u8]) -> Result<(), FileError>;
+    /// Returns the next line including any terminator, or `Ok(None)` at EOF.
+    fn read_line(&mut self, handle: u32) -> Result<Option<String>, FileError>;
+    /// Closes a handle; returns whether it was open.
+    fn close(&mut self, handle: u32) -> bool;
     fn close_all(&mut self);
 }

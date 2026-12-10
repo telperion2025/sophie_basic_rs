@@ -126,8 +126,10 @@ The core is deliberately free of third-party crates. The language core
 (lexer/parser/AST/values) builds `no_std` + alloc with
 `cargo check --no-default-features` (the `std` feature, on by default, adds
 the hosted runtime, file library loader, CLI, and native ARM compiler);
-`src/platform.rs` defines the console/file traits that hosted and baremetal
-backends will share.
+`src/platform.rs` defines the console/file traits forming the platform
+boundary; the hosted runtime implements file I/O behind `FileIO`
+(`StdFiles`), while console input/output already go through an injected
+input queue and accumulated output string.
 
 ## Roadmap
 

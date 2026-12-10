@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
+use crate::platform::{FileError, FileIO};
 use crate::value::{compare, format_number, Value};
 
 #[derive(Debug, Clone)]
@@ -77,6 +78,86 @@ enum FileChannel {
     Write(File),
 }
 
+/// Hosted `std` implementation of the platform file boundary.
+struct StdFiles {
+    files: HashMap<u32, FileChannel>,
+    next: u32,
+}
+
+impl StdFiles {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            next: 1,
+        }
+    }
+
+    fn take_id(&mut self) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+}
+
+impl FileIO for StdFiles {
+    fn open_read(&mut self, path: &str) -> Option<u32> {
+        let id = self.take_id();
+        let file = File::open(path).ok()?;
+        self.files
+            .insert(id, FileChannel::Read(BufReader::new(file)));
+        Some(id)
+    }
+
+    fn open_write(&mut self, path: &str) -> Option<u32> {
+        let id = self.take_id();
+        let file = File::create(path).ok()?;
+        self.files.insert(id, FileChannel::Write(file));
+        Some(id)
+    }
+
+    fn open_update(&mut self, path: &str) -> Option<u32> {
+        let id = self.take_id();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .ok()?;
+        self.files.insert(id, FileChannel::Write(file));
+        Some(id)
+    }
+
+    fn write(&mut self, handle: u32, bytes: &[u8]) -> std::result::Result<(), FileError> {
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Write(file)) => file.write_all(bytes).map_err(|_| FileError::Io),
+            _ => Err(FileError::BadHandle),
+        }
+    }
+
+    fn read_line(&mut self, handle: u32) -> std::result::Result<Option<String>, FileError> {
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Read(file)) => {
+                let mut line = String::new();
+                match file.read_line(&mut line) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(line)),
+                    Err(_) => Err(FileError::Io),
+                }
+            }
+            _ => Err(FileError::BadHandle),
+        }
+    }
+
+    fn close(&mut self, handle: u32) -> bool {
+        self.files.remove(&handle).is_some()
+    }
+
+    fn close_all(&mut self) {
+        self.files.clear();
+    }
+}
+
 pub struct Runtime<'a> {
     program: &'a Program,
     vars: HashMap<String, Value>,
@@ -98,8 +179,7 @@ pub struct Runtime<'a> {
     err: i64,
     erl: u32,
     report: String,
-    files: HashMap<i64, FileChannel>,
-    next_channel: i64,
+    files: Box<dyn FileIO>,
 }
 
 impl<'a> Runtime<'a> {
@@ -125,8 +205,7 @@ impl<'a> Runtime<'a> {
             err: 0,
             erl: 0,
             report: String::new(),
-            files: HashMap::new(),
-            next_channel: 1,
+            files: Box::new(StdFiles::new()),
         };
         runtime.collect_defs_and_data();
         runtime
@@ -294,17 +373,13 @@ impl<'a> Runtime<'a> {
             } => {
                 let channel = self.eval(channel)?.as_int()?;
                 let text = self.render_print(items, *newline)?;
-                let file = self
-                    .files
-                    .get_mut(&channel)
-                    .ok_or_else(|| BasicError::new("Bad channel"))?;
-                match file {
-                    FileChannel::Write(file) => {
-                        file.write_all(text.as_bytes())
-                            .map_err(|_| BasicError::new("Cannot write file"))?;
-                    }
-                    FileChannel::Read(_) => return Err(BasicError::new("Bad channel")),
-                }
+                let handle = u32::try_from(channel).map_err(|_| BasicError::new("Bad channel"))?;
+                self.files
+                    .write(handle, text.as_bytes())
+                    .map_err(|e| match e {
+                        FileError::BadHandle => BasicError::new("Bad channel"),
+                        FileError::Io => BasicError::new("Cannot write file"),
+                    })?;
                 Ok(Flow::Next)
             }
             Stmt::Assign {
@@ -523,20 +598,12 @@ impl<'a> Runtime<'a> {
             }
             Stmt::InputHash { channel, names } => {
                 let channel = self.eval(channel)?.as_int()?;
-                let line = {
-                    let file = self
-                        .files
-                        .get_mut(&channel)
-                        .ok_or_else(|| BasicError::new("Bad channel"))?;
-                    match file {
-                        FileChannel::Read(file) => {
-                            let mut line = String::new();
-                            file.read_line(&mut line)
-                                .map_err(|_| BasicError::new("Cannot read file"))?;
-                            line
-                        }
-                        FileChannel::Write(_) => return Err(BasicError::new("Bad channel")),
-                    }
+                let handle = u32::try_from(channel).map_err(|_| BasicError::new("Bad channel"))?;
+                let line = match self.files.read_line(handle) {
+                    Ok(Some(line)) => line,
+                    Ok(None) => String::new(),
+                    Err(FileError::BadHandle) => return Err(BasicError::new("Bad channel")),
+                    Err(FileError::Io) => return Err(BasicError::new("Cannot read file")),
                 };
                 let fields: Vec<&str> = line.trim_end_matches(['\n', '\r']).split(',').collect();
                 for (index, name) in names.iter().enumerate() {
@@ -556,9 +623,13 @@ impl<'a> Runtime<'a> {
             Stmt::CloseHash(channel) => {
                 let channel = self.eval(channel)?.as_int()?;
                 if channel == 0 {
-                    self.files.clear();
-                } else if self.files.remove(&channel).is_none() {
-                    return Err(BasicError::new("Bad channel"));
+                    self.files.close_all();
+                } else {
+                    let handle =
+                        u32::try_from(channel).map_err(|_| BasicError::new("Bad channel"))?;
+                    if !self.files.close(handle) {
+                        return Err(BasicError::new("Bad channel"));
+                    }
                 }
                 Ok(Flow::Next)
             }
@@ -1200,22 +1271,13 @@ impl<'a> Runtime<'a> {
                 return Err(BasicError::new("Mistake"));
             }
             let path = self.eval(&args[0])?.as_str();
-            let channel = self.next_channel;
-            self.next_channel += 1;
-            let file = match upper.as_str() {
-                "OPENOUT" => File::create(path).map(FileChannel::Write),
-                "OPENIN" => File::open(path).map(|file| FileChannel::Read(BufReader::new(file))),
-                _ => OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path)
-                    .map(FileChannel::Write),
+            let handle = match upper.as_str() {
+                "OPENIN" => self.files.open_read(&path),
+                "OPENUP" => self.files.open_update(&path),
+                _ => self.files.open_write(&path),
             }
-            .map_err(|_| BasicError::new("Cannot open file"))?;
-            self.files.insert(channel, file);
-            return Ok(Value::Num(channel as f64));
+            .ok_or_else(|| BasicError::new("Cannot open file"))?;
+            return Ok(Value::Num(handle as f64));
         }
         if upper == "EVAL" && args.len() == 1 {
             let text = self.eval(&args[0])?.as_str();
