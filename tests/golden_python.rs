@@ -5,8 +5,7 @@
 //! as `MSG at line N`, `.in` files feeding INPUT lines, and a
 //! per-case temporary working directory for file programs.
 //!
-//! Categories not yet ported (oop, events, graphics) are skipped
-//! and reported; everything else must pass.
+//! The whole corpus runs: oop, events and graphics are ported.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,10 +79,9 @@ fn run_case(case: &Path) -> Result<(), String> {
     }
 }
 
-fn categorize(cases: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+fn categorize(cases: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut main = Vec::new();
     let mut fileio = Vec::new();
-    let mut skipped = Vec::new();
     for case in cases {
         let rel = case
             .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_py"))
@@ -95,27 +93,11 @@ fn categorize(cases: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
             .map(|c| c.as_os_str().to_str().unwrap_or(""))
             .unwrap_or("");
         match first {
-            "oop" | "events" | "graphics" => skipped.push(case.clone()),
             "fileio" => fileio.push(case.clone()),
-            _ => {
-                // Error cases that exercise unported OOP/CLASS features.
-                const OOP_ERROR_CASES: &[&str] = &[
-                    "interface_args",
-                    "interface_class",
-                    "interface_method",
-                    "no_setter",
-                    "property_type",
-                ];
-                let stem = case.file_stem().unwrap().to_str().unwrap_or("");
-                if OOP_ERROR_CASES.contains(&stem) {
-                    skipped.push(case.clone());
-                } else {
-                    main.push(case.clone());
-                }
-            }
+            _ => main.push(case.clone()),
         }
     }
-    (main, fileio, skipped)
+    (main, fileio)
 }
 
 fn all_cases() -> Vec<PathBuf> {
@@ -130,7 +112,7 @@ fn all_cases() -> Vec<PathBuf> {
 fn python_golden_corpus() {
     let cases = all_cases();
     assert!(!cases.is_empty(), "golden_py corpus is empty");
-    let (main, fileio, skipped) = categorize(&cases);
+    let (main, fileio) = categorize(&cases);
     let mut failures = Vec::new();
     let original_dir = std::env::current_dir().unwrap();
     let stamp = SystemTime::now()
@@ -151,9 +133,8 @@ fn python_golden_corpus() {
         }
     }
     eprintln!(
-        "python golden: {} run, {} skipped (oop/events/graphics/interface), {} failures",
+        "python golden: {} run, {} failures",
         main.len(),
-        skipped.len(),
         failures.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));

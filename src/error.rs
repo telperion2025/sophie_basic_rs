@@ -8,6 +8,9 @@ pub struct BasicError {
     pub message: String,
     pub line: Option<u32>,
     pub code: Option<i64>,
+    /// When true, span error handling must not attach a line (the
+    /// original's class-scan/interface errors report no line).
+    pub line_suppressed: bool,
 }
 
 impl BasicError {
@@ -16,7 +19,14 @@ impl BasicError {
             message: message.into(),
             line: None,
             code: None,
+            line_suppressed: false,
         }
+    }
+
+    pub fn without_line(mut self) -> Self {
+        self.line = None;
+        self.line_suppressed = true;
+        self
     }
 
     pub fn with_code(mut self, code: i64) -> Self {
@@ -25,7 +35,7 @@ impl BasicError {
     }
 
     pub fn with_line(mut self, line: u32) -> Self {
-        if self.line.is_none() {
+        if self.line.is_none() && !self.line_suppressed {
             self.line = Some(line);
         }
         self
@@ -36,6 +46,7 @@ impl BasicError {
             message: message.into(),
             line: Some(line),
             code: None,
+            line_suppressed: false,
         }
     }
 }
@@ -53,6 +64,7 @@ pub fn error_code_for(message: &str) -> i64 {
         ("Missing \"", 9),
         ("Bad DIM", 10),
         ("DIM space", 11),
+        ("No room", 11),
         ("Not LOCAL", 12),
         ("LOCAL outside PROC/FN", 12),
         ("No PROC", 13),

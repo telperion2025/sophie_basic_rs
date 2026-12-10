@@ -149,7 +149,29 @@ fn main() {
         text.lines().map(str::to_string).collect()
     };
 
-    let (output, error) = run_file_capturing(file, input);
+    // The interpreter executes spans recursively, so deep (but
+    // legal) BASIC call nesting needs more host stack than the
+    // main thread carries by default - especially in debug builds.
+    // Run on a big-stack worker; the runtime's own depth cap turns
+    // excess nesting into a BASIC `No room` error before this ends.
+    let file = file.to_string();
+    let (output, error) = match std::thread::Builder::new()
+        .stack_size(512 * 1024 * 1024)
+        .spawn(move || run_file_capturing(&file, input))
+    {
+        Ok(handle) => handle.join().unwrap_or_else(|_| {
+            (
+                String::new(),
+                Some(sophie_basic::error::BasicError::new("Internal error")),
+            )
+        }),
+        Err(_) => (
+            String::new(),
+            Some(sophie_basic::error::BasicError::new(
+                "cannot start interpreter thread",
+            )),
+        ),
+    };
     print!("{output}");
     if let Some(error) = error {
         eprintln!("{error}");

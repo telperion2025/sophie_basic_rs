@@ -1,15 +1,43 @@
+use core::cell::RefCell;
+
 #[cfg(not(feature = "std"))]
 use alloc::{
+    collections::BTreeMap,
     format,
+    rc::Rc,
     string::{String, ToString},
 };
+#[cfg(feature = "std")]
+use std::{collections::BTreeMap, rc::Rc};
 
 use crate::error::{BasicError, Result};
 
-#[derive(Debug, Clone, PartialEq)]
+/// Heap object shared by every alias of a BASIC object value. The
+/// fields map lives in its own cell so a SUPER proxy (same fields,
+/// parent class) can share storage with the receiver.
+#[derive(Debug, Clone)]
+pub struct ObjData {
+    /// Uppercase class name (`""` for the NOTHING sentinel).
+    pub class: String,
+    pub fields: Rc<RefCell<BTreeMap<String, Value>>>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Value {
     Num(f64),
     Str(String),
+    Obj(Rc<RefCell<ObjData>>),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Obj(a), Value::Obj(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl Value {
@@ -17,10 +45,20 @@ impl Value {
         Value::Num(n)
     }
 
+    /// The class-name of an object value ("" for NOTHING), or None
+    /// for numbers/strings.
+    pub fn obj_class(&self) -> Option<String> {
+        match self {
+            Value::Obj(data) => Some(data.borrow().class.clone()),
+            _ => None,
+        }
+    }
+
     pub fn truthy(&self) -> bool {
         match self {
             Value::Num(n) => *n != 0.0,
             Value::Str(s) => !s.is_empty(),
+            Value::Obj(_) => true,
         }
     }
 
@@ -31,6 +69,7 @@ impl Value {
                 .trim()
                 .parse::<f64>()
                 .map_err(|_| BasicError::new("Type mismatch"))?,
+            Value::Obj(_) => return Err(BasicError::new("Type mismatch")),
         };
         // Mirrors the original num() guard: non-finite values are
         // rejected wherever a number is consumed.
@@ -44,6 +83,9 @@ impl Value {
         match self {
             Value::Num(n) => format_number(*n),
             Value::Str(s) => s.clone(),
+            // Objects have no string form; callers that need a type
+            // error check for Obj explicitly (as_num does).
+            Value::Obj(_) => String::new(),
         }
     }
 

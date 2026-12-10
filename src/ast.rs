@@ -14,6 +14,12 @@ pub enum Expr {
         width: u8,
         addr: Box<Expr>,
     },
+    /// Object construction: `NEW(ClassName[, args...])`; the class
+    /// name may be dotted for nested classes (`NEW(Outer.Inner)`).
+    New {
+        class: String,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +45,10 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// Identity comparison (`x IS y` / `x IS NOT y`): object identity
+    /// for objects (NOTHING above all), value equality otherwise.
+    Is,
+    IsNot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -214,7 +224,122 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     EndCase,
+    // ---- OOP: class definitions (scanned at runtime, bodies run
+    // only as methods). Nested CLASS lines nest by name prefix.
+    Class {
+        name: String,
+        parent: Option<String>,
+        implements: Vec<String>,
+    },
+    EndClass,
+    /// `PUBLIC a,b` / field declarations inside a CLASS body.
+    ClassField {
+        private: bool,
+        names: Vec<String>,
+    },
+    /// `SUB name(params)` / `FUNCTION name(params)` inside CLASS.
+    MethodStart {
+        name: String,
+        params: Vec<String>,
+        is_fn: bool,
+    },
+    MethodEnd,
+    /// `PROPERTY name[(params)]` inside CLASS.
+    PropertyStart {
+        name: String,
+        params: Vec<String>,
+    },
+    PropGet,
+    PropSet {
+        params: Vec<String>,
+    },
+    /// `ENDGET` / `ENDSET`.
+    PropSectionEnd,
+    EndProperty,
+    /// `obj.member = expr` (also `ME.`/`SUPER.` prefixes).
+    MemberAssign {
+        base: String,
+        member: String,
+        value: Box<Expr>,
+    },
+    /// `WITH obj` ... `ENDWITH`: unqualified names resolve to fields
+    /// (then properties/methods) of the object.
+    With(Expr),
+    EndWith,
+    // ---- Events
+    RaiseEvent {
+        id: Expr,
+        data: Option<Box<Expr>>,
+    },
+    Wait,
+    OnEvent {
+        id: Expr,
+        handler: EventHandler,
+    },
+    // ---- Graphics (hosted screen model)
+    Mode(Expr),
+    Clg,
+    Gcol {
+        /// Set when the two-argument `GCOL mode,colour` form is used.
+        mode: Option<Box<Expr>>,
+        colour: Expr,
+    },
+    Move {
+        x: Expr,
+        y: Expr,
+    },
+    Draw {
+        x: Expr,
+        y: Expr,
+    },
+    Plot {
+        k: Expr,
+        x: Expr,
+        y: Expr,
+    },
+    Fill {
+        x: Expr,
+        y: Expr,
+    },
+    Circle {
+        x: Expr,
+        y: Expr,
+        r: Expr,
+    },
+    Ellipse {
+        x: Expr,
+        y: Expr,
+        a: Expr,
+        b: Expr,
+    },
+    Rectangle {
+        x: Expr,
+        y: Expr,
+        w: Expr,
+        h: Expr,
+        filled: Option<Box<Expr>>,
+    },
+    Origin {
+        x: Expr,
+        y: Expr,
+    },
     Nop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventHandler {
+    Proc {
+        name: String,
+        params: Vec<String>,
+    },
+    Gosub(u32),
+    Goto(u32),
+    /// `ON EVENT id obj.method[(data)]` - instance method binding.
+    Method {
+        obj: String,
+        member: String,
+        wants_data: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

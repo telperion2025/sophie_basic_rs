@@ -131,6 +131,105 @@ fn then_line_number_is_goto() {
 }
 
 #[test]
+fn two_repeat_loops_on_one_line() {
+    // The inner REPEAT must match the first UNTIL, not the outer.
+    assert_eq!(
+        run("10 A=0:REPEAT:A=A+1:B=0:REPEAT:B=B+1:UNTIL B=2:UNTIL A=2\n20 PRINT A;B\n"),
+        "         22\n"
+    );
+    // Nested WHILEs on one line likewise.
+    assert_eq!(
+        run("10 A=0:WHILE A<2:A=A+1:B=0:WHILE B<3:B=B+1:ENDWHILE:ENDWHILE\n20 PRINT A;B\n"),
+        "         23\n"
+    );
+}
+
+#[test]
+fn on_error_handler_same_line_end() {
+    // Statements after ON ERROR on the same line belong to the
+    // handler, including END (previously the program ended at
+    // registration and printed nothing).
+    assert_eq!(
+        run("10 ON ERROR PRINT \"h\":END\n20 ERROR 1,\"x\"\n30 PRINT \"after\"\n"),
+        "h\n"
+    );
+}
+
+#[test]
+fn otherwise_same_line_no_colon() {
+    let source = r#"
+10 FOR N=1 TO 2
+20 CASE N OF
+30 WHEN 1:PRINT "one"
+40 OTHERWISE PRINT "other"
+50 ENDCASE
+60 NEXT
+"#;
+    assert_eq!(run(source), "one\nother\n");
+}
+
+#[test]
+fn if_then_next_skips_iteration() {
+    // BBC semantics (the Python reference rejects this with
+    // Mistake; divergence is intentional per review).
+    let source = r#"
+10 FOR I=1 TO 3
+20 IF I=2 THEN NEXT
+30 PRINT I
+40 NEXT
+"#;
+    assert_eq!(run(source), "         1\n         3\n");
+}
+
+#[test]
+fn step_limit_is_opt_in_only() {
+    // No cap by default: loops past the old 10M-statement ceiling
+    // shape complete fine (kept small here for debug speed).
+    assert_eq!(
+        run("10 T=0:FOR I=1 TO 200000:T=T+1:NEXT:PRINT T\n"),
+        "    200000\n"
+    );
+    // Embedders can still opt into the guardrail.
+    let program =
+        parse_program("10 T=0\n20 FOR I=1 TO 1000000\n30 T=T+1\n40 NEXT\n50 PRINT T\n").unwrap();
+    let (_, result) = Runtime::new(&program, Vec::new())
+        .with_step_limit(1000)
+        .run_capturing();
+    let error = result.unwrap_err();
+    assert!(error.message.contains("Program step limit"), "{error}");
+}
+
+#[test]
+fn deep_recursion_reports_no_room_not_crash() {
+    // The interpreter is recursive over spans; without a depth cap
+    // this aborts the host process with a stack overflow. Runs on
+    // a big-stack thread (as the CLI does) so the cap is reached
+    // (and reported as a BASIC error) well before the host stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let program = parse_program(
+                "10 X=FNf(1)\n20 PRINT X\n100 DEF FNf(N)\n110 =FNf(N+1)\n120 ENDFUNCTION\n",
+            )
+            .unwrap();
+            Runtime::new(&program, Vec::new()).run_capturing()
+        })
+        .unwrap();
+    let (_, result) = handle.join().unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.message, "No room");
+    // GOSUB recursion is capped the same way.
+    let program = parse_program(
+        "10 D=0:GOSUB 100\n20 PRINT D\n30 END\n100 D=D+1\n110 GOSUB 100\n120 RETURN\n",
+    )
+    .unwrap();
+    let (_, result) = Runtime::new(&program, Vec::new())
+        .with_call_depth_limit(16)
+        .run_capturing();
+    assert_eq!(result.unwrap_err().message, "No room");
+}
+
+#[test]
 fn def_same_line_body() {
     let source = r#"
 10 PRINT FNf(1)
@@ -139,6 +238,76 @@ fn def_same_line_body() {
 100 DEF FNf(N) IF N<2 THEN =N ELSE =9
 "#;
     assert_eq!(run(source), "         1\n         9\n");
+}
+
+#[test]
+fn oop_class_property_and_super() {
+    let source = r#"
+10 a=NEW(A)
+20 a.p=5
+30 PRINT a.p
+40 PRINT a.m$()
+50 PRINT a IS NOTHING
+60 PRINT a IS a
+70 END
+100 CLASS B
+110 FUNCTION m$()
+120 = "B"
+130 ENDFUNCTION
+140 ENDCLASS
+150 CLASS A INHERITS B
+160 PRIVATE x
+170 PROPERTY p
+180 GET
+190 = x+1
+200 ENDGET
+210 SET(v)
+220 x=v*2
+230 ENDSET
+240 ENDPROPERTY
+250 FUNCTION m$()
+260 = SUPER.m$()+"A"
+270 ENDFUNCTION
+280 ENDCLASS
+"#;
+    assert_eq!(run(source), "        11\nBA\n         0\n        -1\n");
+}
+
+#[test]
+fn events_raise_wait_and_count() {
+    let source = r#"
+10 ON EVENT 1 PROCshow(msg$)
+20 RAISEEVENT 1,"READY"
+30 PRINT EVENTCOUNT
+40 WAIT
+50 PRINT EVENTCOUNT
+60 W=WAITNEXTEVENT()
+70 RAISEEVENT 3,42
+80 PRINT WAITNEXTEVENT();EVENTDATA
+90 PRINT W
+100 END
+110 DEF PROCshow(m$)
+120 PRINT m$
+130 ENDPROC
+"#;
+    assert_eq!(
+        run(source),
+        "         1\nREADY\n         0\n         342\n         0\n"
+    );
+}
+
+#[test]
+fn graphics_plot_point_and_fill() {
+    let source = r#"
+10 MODE 1
+20 CLG
+30 MOVE 0,0
+40 DRAW 10,10
+50 PRINT POINT(5,5)
+60 PRINT POINT(2,8)
+70 END
+"#;
+    assert_eq!(run(source), "         3\n         0\n");
 }
 
 #[test]

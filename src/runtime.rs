@@ -9,25 +9,30 @@ use alloc::collections::BTreeMap;
 #[cfg(not(feature = "std"))]
 use alloc::{
     boxed::Box,
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     format,
+    rc::Rc,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
+use core::cell::RefCell;
+#[cfg(feature = "std")]
+use std::{collections::BTreeSet, rc::Rc};
 
 /// Ordered map used for all runtime tables (std HashMap is unavailable in
 /// no_std builds; lookup-only access patterns make ordering unobservable).
 type HashMap<K, V> = BTreeMap<K, V>;
+type HashSet<K> = BTreeSet<K>;
 
-use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, EventHandler, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::cpu::{
     assemble_6502, assemble_8086, assemble_arm, assemble_z80, Arm, Cpu, Mos6502, X86, Z80,
 };
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::platform::{ConsoleIO, FileError, FileIO};
-use crate::value::{compare, format_number, format_number_at, Value};
+use crate::value::{compare, format_number, format_number_at, ObjData, Value};
 
 #[derive(Debug, Clone)]
 struct Array {
@@ -84,6 +89,289 @@ struct FunctionDef {
     is_fn: bool,
     inline: Option<Expr>,
     inline_stmts: Vec<Stmt>,
+}
+
+/// A method (SUB/FUNCTION, property GET, or property SET) inside a
+/// CLASS body: a statement span (start_line,start_stmt)..
+/// (end_line,end_stmt) in the program, terminator excluded.
+#[derive(Debug, Clone)]
+struct MethodDef {
+    params: Vec<String>,
+    is_fn: bool,
+    start_line: usize,
+    start_stmt: usize,
+    end_line: usize,
+    end_stmt: usize,
+}
+
+/// A scanned CLASS definition (mirrors the original's class table).
+#[derive(Debug, Clone)]
+struct ClassDef {
+    parent: Option<String>,
+    implements: Vec<String>,
+    /// Field defaults by uppercase name.
+    fields: HashMap<String, Value>,
+    private: HashSet<String>,
+    public: HashSet<String>,
+    props: HashSet<String>,
+    methods: HashMap<String, MethodDef>,
+}
+
+impl ClassDef {
+    fn new(parent: Option<String>, implements: Vec<String>) -> Self {
+        Self {
+            parent,
+            implements,
+            fields: HashMap::new(),
+            private: HashSet::new(),
+            public: HashSet::new(),
+            props: HashSet::new(),
+            methods: HashMap::new(),
+        }
+    }
+}
+
+/// Screen-model graphics state (mirrors the original Screen pixel
+/// model: logical colour indices in a sparse pixel map).
+#[derive(Debug, Clone)]
+struct GfxState {
+    width: i64,
+    height: i64,
+    ncolours: i64,
+    gx: i64,
+    gy: i64,
+    origin_x: i64,
+    origin_y: i64,
+    gcol_v: i64,
+    gcol_mode: i64,
+    pixels: HashMap<(i64, i64), i64>,
+    visited: Vec<(i64, i64)>,
+}
+
+/// (width, height, ncolours) per MODE, as in the original modes table.
+fn mode_dims(mode: i64) -> Option<(i64, i64, i64)> {
+    Some(match mode {
+        0 => (640, 256, 2),
+        1 => (320, 256, 4),
+        2 => (160, 256, 16),
+        3 => (160, 256, 2),
+        4 => (320, 256, 2),
+        5 => (160, 256, 4),
+        6 => (320, 200, 2),
+        20 => (960, 384, 16),
+        21 => (1280, 512, 16),
+        22 => (640, 512, 256),
+        23 => (960, 720, 256),
+        24 => (640, 512, 65536),
+        25 => (960, 720, 65536),
+        26 => (1024, 768, 65536),
+        27 => (640, 512, 16777216),
+        28 => (960, 720, 16777216),
+        29 => (1024, 768, 16777216),
+        _ => return None,
+    })
+}
+
+fn fg_index(n: i64, ncolours: i64) -> i64 {
+    let n = n.max(0);
+    if ncolours <= 2 {
+        if n & 1 != 0 {
+            1
+        } else {
+            0
+        }
+    } else if ncolours == 4 {
+        n & 3
+    } else if ncolours <= 16 {
+        n & 15
+    } else {
+        n & (ncolours - 1)
+    }
+}
+
+impl GfxState {
+    fn new() -> Self {
+        let mut gfx = Self {
+            width: 640,
+            height: 256,
+            ncolours: 2,
+            gx: 0,
+            gy: 0,
+            origin_x: 0,
+            origin_y: 0,
+            gcol_v: 0,
+            gcol_mode: 0,
+            pixels: HashMap::new(),
+            visited: Vec::new(),
+        };
+        gfx.reset_pen();
+        gfx
+    }
+
+    fn reset_pen(&mut self) {
+        // Graphics pen starts white: logical 15 in the 2/4/16-colour
+        // ranges, top index in the wider ranges.
+        let pen = if self.ncolours <= 16 {
+            15
+        } else {
+            self.ncolours - 1
+        };
+        self.gcol_v = fg_index(pen, self.ncolours);
+        self.gcol_mode = 0;
+    }
+
+    fn set_mode(&mut self, mode: i64) -> Result<()> {
+        let Some((width, height, ncolours)) = mode_dims(mode) else {
+            return Err(BasicError::new("Bad mode"));
+        };
+        self.width = width;
+        self.height = height;
+        self.ncolours = ncolours;
+        self.gx = 0;
+        self.gy = 0;
+        self.origin_x = 0;
+        self.origin_y = 0;
+        self.reset_pen();
+        self.visited.clear();
+        self.pixels.clear();
+        Ok(())
+    }
+
+    fn plot_pixel(&mut self, x: i64, y: i64) {
+        let old = self.pixels.get(&(x, y)).copied().unwrap_or(0);
+        let new = self.gcol_v;
+        let v = match self.gcol_mode {
+            1 => old | new,
+            2 => old & new,
+            3 => old ^ new,
+            4 => (self.ncolours - 1) ^ old,
+            _ => new,
+        };
+        self.pixels.insert((x, y), v);
+    }
+
+    fn move_to(&mut self, x: i64, y: i64) {
+        self.gx = x;
+        self.gy = y;
+        self.visited.push((x, y));
+    }
+
+    fn draw_to(&mut self, x: i64, y: i64, style: i64) {
+        let (mut x0, mut y0) = (self.gx, self.gy);
+        let dx = (x - x0).abs();
+        let sx: i64 = if x0 < x { 1 } else { -1 };
+        let dy = -(y - y0).abs();
+        let sy: i64 = if y0 < y { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut n: i64 = 0;
+        loop {
+            let plotted = match style {
+                1 => n % 2 == 0,
+                2 => (n / 4) % 2 == 0,
+                _ => true,
+            };
+            if plotted {
+                self.plot_pixel(x0, y0);
+            }
+            if x0 == x && y0 == y {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+            n += 1;
+        }
+        self.gx = x;
+        self.gy = y;
+        self.visited.push((x, y));
+    }
+
+    fn point(&self, x: i64, y: i64) -> i64 {
+        self.pixels.get(&(x, y)).copied().unwrap_or(0)
+    }
+
+    fn fill(&mut self, x: i64, y: i64) {
+        let new = self.gcol_v;
+        let start = self.point(x, y);
+        if start == new {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        let mut stack = vec![(x, y)];
+        let mut seen: HashSet<(i64, i64)> = HashSet::new();
+        while let Some((cx, cy)) = stack.pop() {
+            if seen.contains(&(cx, cy)) || !(0 <= cx && cx < w && 0 <= cy && cy < h) {
+                continue;
+            }
+            if self.point(cx, cy) != start {
+                continue;
+            }
+            seen.insert((cx, cy));
+            self.plot_pixel(cx, cy);
+            stack.push((cx + 1, cy));
+            stack.push((cx - 1, cy));
+            stack.push((cx, cy + 1));
+            stack.push((cx, cy - 1));
+        }
+    }
+
+    fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let (mut x, mut y, mut w, mut h) = (x, y, w, h);
+        if w < 0 {
+            x += w;
+            w = -w;
+        }
+        if h < 0 {
+            y += h;
+            h = -h;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width);
+        let y1 = (y + h).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                if self.gcol_mode == 0 {
+                    let colour = self.gcol_v;
+                    self.pixels.insert((xx, yy), colour);
+                } else {
+                    self.plot_pixel(xx, yy);
+                }
+            }
+        }
+    }
+
+    fn triangle(&mut self, a: (i64, i64), b: (i64, i64), c: (i64, i64)) {
+        let (x0, y0) = a;
+        let (x1, y1) = b;
+        let (x2, y2) = c;
+        let minx = x0.min(x1).min(x2).max(0);
+        let maxx = x0.max(x1).max(x2).min(self.width - 1);
+        let miny = y0.min(y1).min(y2).max(0);
+        let maxy = y0.max(y1).max(y2).min(self.height - 1);
+        let cross = |ax: i64, ay: i64, bx: i64, by: i64, px: i64, py: i64| -> i64 {
+            (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        };
+        for y in miny..=maxy {
+            for x in minx..=maxx {
+                let c0 = cross(x0, y0, x1, y1, x, y);
+                let c1 = cross(x1, y1, x2, y2, x, y);
+                let c2 = cross(x2, y2, x0, y0, x, y);
+                if (c0 >= 0 && c1 >= 0 && c2 >= 0) || (c0 <= 0 && c1 <= 0 && c2 <= 0) {
+                    self.plot_pixel(x, y);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,6 +1023,16 @@ pub struct Runtime<'a, C = QueueConsole> {
     console: C,
     rng: u64,
     steps: usize,
+    /// Optional statement cap (None = unlimited, the default). Only
+    /// embedders/test harnesses that want a guardrail should set
+    /// it via `with_step_limit`; hosted runs are unbounded.
+    step_limit: Option<usize>,
+    /// Nested user-call activations (PROC/FN/method/GOSUB). The
+    /// interpreter is recursive over spans, so depth is capped to
+    /// report a BASIC `No room` error instead of overflowing the
+    /// host stack; embedders on big-stack threads may raise it.
+    call_depth: usize,
+    call_depth_limit: usize,
     functions: HashMap<String, FunctionDef>,
     data: Vec<(u32, Value)>,
     data_pos: usize,
@@ -766,6 +1064,22 @@ pub struct Runtime<'a, C = QueueConsole> {
     asm_cpu: Option<AsmCpu>,
     p_percent: i64,
     asm_next: i64,
+    // ---- OOP / events / graphics state
+    classes: HashMap<String, ClassDef>,
+    classes_scanned: bool,
+    me_stack: Vec<Value>,
+    with_stack: Vec<Value>,
+    /// Param/LOCAL names per activation, shadowing member fields
+    /// during unqualified variable resolution (parallel push/pop
+    /// with the frames stack in the call paths).
+    local_shadow: Vec<Vec<String>>,
+    events: VecDeque<(i64, Option<Value>)>,
+    last_event: Option<(i64, Option<Value>)>,
+    on_event: HashMap<i64, EventHandler>,
+    gfx: GfxState,
+    /// The NOTHING singleton (shared Rc, so `x IS NOTHING` holds by
+    /// identity after `x=NOTHING`).
+    nothing: Value,
 }
 
 impl<'a, C: ConsoleIO> Runtime<'a, C> {
@@ -779,6 +1093,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             console,
             rng: 0x5EED_1234_ABCD_0001,
             steps: 0,
+            step_limit: None,
+            call_depth: 0,
+            call_depth_limit: 512,
             functions: HashMap::new(),
             data: Vec::new(),
             data_pos: 0,
@@ -807,9 +1124,50 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             asm_cpu: None,
             p_percent: 0x8000,
             asm_next: 0x8000,
+            classes: HashMap::new(),
+            classes_scanned: false,
+            me_stack: Vec::new(),
+            with_stack: Vec::new(),
+            local_shadow: Vec::new(),
+            events: VecDeque::new(),
+            last_event: None,
+            on_event: HashMap::new(),
+            gfx: GfxState::new(),
+            nothing: Value::Obj(Rc::new(RefCell::new(ObjData {
+                class: String::new(),
+                fields: Rc::new(RefCell::new(HashMap::new())),
+            }))),
         };
         runtime.collect_defs_and_data();
         runtime
+    }
+
+    /// Sets an optional statement-count cap (`Program step limit`
+    /// when exceeded). Default is unlimited; this exists for test
+    /// harnesses and embedders that want a guardrail, never as a
+    /// limit on hosted programs (game/event loops run forever).
+    pub fn with_step_limit(mut self, limit: usize) -> Self {
+        self.step_limit = Some(limit);
+        self
+    }
+
+    /// Sets the nested user-call depth cap reported as `No room`
+    /// (default 512).
+    pub fn with_call_depth_limit(mut self, limit: usize) -> Self {
+        self.call_depth_limit = limit;
+        self
+    }
+
+    fn enter_call(&mut self) -> Result<()> {
+        if self.call_depth >= self.call_depth_limit {
+            return Err(BasicError::new("No room"));
+        }
+        self.call_depth += 1;
+        Ok(())
+    }
+
+    fn leave_call(&mut self) {
+        self.call_depth = self.call_depth.saturating_sub(1);
     }
 
     fn collect_defs_and_data(&mut self) {
@@ -943,8 +1301,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
                 let stmt = &statements[si];
                 self.steps += 1;
-                if self.steps > 10_000_000 {
-                    return Err(BasicError::at("Program step limit", number));
+                if let Some(limit) = self.step_limit {
+                    if self.steps > limit {
+                        return Err(BasicError::at("Program step limit", number));
+                    }
                 }
                 let flow = match self.exec_stmt(stmt, index, si) {
                     Ok(flow) => flow,
@@ -1049,6 +1409,322 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn exec_stmt(&mut self, stmt: &Stmt, line_index: usize, stmt_index: usize) -> Result<Flow> {
         match stmt {
             Stmt::Nop => Ok(Flow::Next),
+            Stmt::Class { .. } => {
+                let end = self.find_class_end(line_index);
+                match self.program.line_number(end + 1) {
+                    Some(line) => Ok(Flow::Goto(line)),
+                    None => Ok(Flow::End),
+                }
+            }
+            Stmt::EndClass
+            | Stmt::ClassField { .. }
+            | Stmt::MethodStart { .. }
+            | Stmt::MethodEnd
+            | Stmt::PropertyStart { .. }
+            | Stmt::PropGet
+            | Stmt::PropSet { .. }
+            | Stmt::PropSectionEnd
+            | Stmt::EndProperty => Ok(Flow::Next),
+            Stmt::MemberAssign {
+                base,
+                member,
+                value,
+            } => {
+                let value = self.eval(value)?;
+                let obj = if base.eq_ignore_ascii_case("SUPER") {
+                    self.super_proxy()?
+                } else if base.eq_ignore_ascii_case("ME") {
+                    self.me_stack
+                        .last()
+                        .cloned()
+                        .ok_or_else(|| BasicError::new("Not in a method"))?
+                } else {
+                    self.get_var(base)?
+                };
+                let class_name = obj
+                    .obj_class()
+                    .filter(|class| !class.is_empty())
+                    .ok_or_else(|| BasicError::new("Type mismatch"))?;
+                self.ensure_classes()?;
+                let member_upper = member.to_ascii_uppercase();
+                let is_prop = self
+                    .classes
+                    .get(&class_name)
+                    .is_some_and(|cls| cls.props.contains(&member_upper));
+                if is_prop {
+                    self.call_method(obj, &format!("{member_upper}#SET"), vec![value])?;
+                } else {
+                    let has_field = match &obj {
+                        Value::Obj(data) => {
+                            data.borrow().fields.borrow().contains_key(&member_upper)
+                        }
+                        _ => false,
+                    };
+                    if !has_field {
+                        return Err(BasicError::new("No such field"));
+                    }
+                    if !self.may_access_private(&obj, &member_upper) {
+                        return Err(BasicError::new("No such field"));
+                    }
+                    let value = coerce_field_value(member, value)?;
+                    if let Value::Obj(data) = &obj {
+                        data.borrow()
+                            .fields
+                            .borrow_mut()
+                            .insert(member_upper, value);
+                    }
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::With(expr) => {
+                let obj = self.eval(expr)?;
+                match &obj {
+                    Value::Obj(data) if !data.borrow().class.is_empty() => {}
+                    _ => return Err(BasicError::new("Type mismatch")),
+                }
+                self.with_stack.push(obj);
+                Ok(Flow::Next)
+            }
+            Stmt::EndWith => {
+                self.with_stack.pop();
+                Ok(Flow::Next)
+            }
+            Stmt::RaiseEvent { id, data } => {
+                let id = self.eval(id)?.as_int()?;
+                let data = match data {
+                    Some(expr) => Some(self.eval(expr)?),
+                    None => None,
+                };
+                self.events.push_back((id, data));
+                Ok(Flow::Next)
+            }
+            Stmt::Wait => {
+                let Some((eid, data)) = self.pop_event() else {
+                    return Ok(Flow::Next);
+                };
+                let Some(handler) = self.on_event.get(&eid).cloned() else {
+                    return Ok(Flow::Next);
+                };
+                match handler {
+                    EventHandler::Proc { name, params } => {
+                        if params.len() > 1 {
+                            return Err(BasicError::new("Mistake"));
+                        }
+                        let args = if params.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![data.unwrap_or(Value::Num(0.0))]
+                        };
+                        self.call_proc_values(&name, args)?;
+                        Ok(Flow::Next)
+                    }
+                    EventHandler::Gosub(target) => {
+                        let target_index = self
+                            .program
+                            .index_of(target)
+                            .ok_or_else(|| BasicError::new(format!("No such line {target}")))?;
+                        self.enter_call()?;
+                        let result = self.exec_lines(target_index, self.program.lines.len(), true);
+                        self.leave_call();
+                        match result? {
+                            Flow::Return | Flow::Next => Ok(Flow::Next),
+                            other => Ok(other),
+                        }
+                    }
+                    EventHandler::Goto(target) => {
+                        if self.program.index_of(target).is_none() {
+                            return Err(BasicError::new(format!("No such line {target}")));
+                        }
+                        Ok(Flow::Goto(target))
+                    }
+                    EventHandler::Method {
+                        obj: obj_name,
+                        member,
+                        wants_data,
+                    } => {
+                        let obj = if obj_name.eq_ignore_ascii_case("ME") {
+                            self.me_stack
+                                .last()
+                                .cloned()
+                                .ok_or_else(|| BasicError::new("Type mismatch"))?
+                        } else {
+                            self.get_var(&obj_name)?
+                        };
+                        match &obj {
+                            Value::Obj(data) if !data.borrow().class.is_empty() => {}
+                            _ => return Err(BasicError::new("Type mismatch")),
+                        }
+                        let args = if wants_data {
+                            vec![data.unwrap_or(Value::Num(0.0))]
+                        } else {
+                            Vec::new()
+                        };
+                        self.call_method(obj, &member, args)?;
+                        Ok(Flow::Next)
+                    }
+                }
+            }
+            Stmt::OnEvent { id, handler } => {
+                let id = self.eval(id)?.as_int()?;
+                self.on_event.insert(id, handler.clone());
+                Ok(Flow::Next)
+            }
+            Stmt::Mode(expr) => {
+                let mode = self.eval(expr)?.as_int()?;
+                self.gfx.set_mode(mode)?;
+                Ok(Flow::Next)
+            }
+            Stmt::Clg => {
+                self.gfx.pixels.clear();
+                Ok(Flow::Next)
+            }
+            Stmt::Gcol { mode, colour } => {
+                let mode_value = match mode {
+                    Some(expr) => Some(self.eval(expr)?.as_int()?),
+                    None => None,
+                };
+                let colour = self.eval(colour)?.as_int()?;
+                self.gfx.gcol_v = fg_index(colour, self.gfx.ncolours);
+                if let Some(mode) = mode_value {
+                    self.gfx.gcol_mode = mode;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Move { x, y } => {
+                let x = self.eval(x)?.as_num()?;
+                let y = self.eval(y)?.as_num()?;
+                let (ox, oy) = (self.gfx.origin_x, self.gfx.origin_y);
+                self.gfx
+                    .move_to((x - ox as f64) as i64, (y - oy as f64) as i64);
+                Ok(Flow::Next)
+            }
+            Stmt::Draw { x, y } => {
+                let x = self.eval(x)?.as_num()?;
+                let y = self.eval(y)?.as_num()?;
+                let (ox, oy) = (self.gfx.origin_x, self.gfx.origin_y);
+                self.gfx
+                    .draw_to((x - ox as f64) as i64, (y - oy as f64) as i64, 0);
+                Ok(Flow::Next)
+            }
+            Stmt::Plot { k, x, y } => {
+                let k = self.eval(k)?.as_int()?;
+                let x = self.eval(x)?.as_num()?;
+                let y = self.eval(y)?.as_num()?;
+                if (80..=87).contains(&k) {
+                    let (tx, ty) = if k & 8 != 0 {
+                        (
+                            (self.gfx.gx as f64 + x) as i64,
+                            (self.gfx.gy as f64 + y) as i64,
+                        )
+                    } else {
+                        (
+                            (x - self.gfx.origin_x as f64) as i64,
+                            (y - self.gfx.origin_y as f64) as i64,
+                        )
+                    };
+                    let visited = self.gfx.visited.clone();
+                    if visited.len() >= 2 {
+                        let (a, b) = (visited[visited.len() - 2], visited[visited.len() - 1]);
+                        self.gfx.triangle(a, b, (tx, ty));
+                    }
+                    self.gfx.move_to(tx, ty);
+                    return Ok(Flow::Next);
+                }
+                let style = if k & 0x10 != 0 {
+                    1
+                } else if k & 0x20 != 0 {
+                    2
+                } else {
+                    0
+                };
+                if k & 8 != 0 {
+                    let tx = (self.gfx.gx as f64 + x) as i64;
+                    let ty = (self.gfx.gy as f64 + y) as i64;
+                    self.gfx.draw_to(tx, ty, style);
+                } else if k & 4 != 0 {
+                    let tx = (x - self.gfx.origin_x as f64) as i64;
+                    let ty = (y - self.gfx.origin_y as f64) as i64;
+                    self.gfx.move_to(tx, ty);
+                } else {
+                    let tx = (x - self.gfx.origin_x as f64) as i64;
+                    let ty = (y - self.gfx.origin_y as f64) as i64;
+                    self.gfx.draw_to(tx, ty, style);
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Fill { x, y } => {
+                let x = self.eval(x)?.as_num()?;
+                let y = self.eval(y)?.as_num()?;
+                let (ox, oy) = (self.gfx.origin_x, self.gfx.origin_y);
+                self.gfx
+                    .fill((x - ox as f64) as i64, (y - oy as f64) as i64);
+                Ok(Flow::Next)
+            }
+            Stmt::Circle { x, y, r } => {
+                let cx = self.eval(x)?.as_num()?;
+                let cy = self.eval(y)?.as_num()?;
+                let r = self.eval(r)?.as_num()?;
+                let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
+                let n = ((r.abs() as i64) * 4 + 8).max(8);
+                self.gfx.move_to((cx + r - ox) as i64, (cy - oy) as i64);
+                for i in 1..=n {
+                    let angle = 2.0 * core::f64::consts::PI * i as f64 / n as f64;
+                    self.gfx.draw_to(
+                        (cx + r * float_cos(angle) - ox) as i64,
+                        (cy + r * float_sin(angle) - oy) as i64,
+                        0,
+                    );
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Ellipse { x, y, a, b } => {
+                let cx = self.eval(x)?.as_num()?;
+                let cy = self.eval(y)?.as_num()?;
+                let a = self.eval(a)?.as_num()?;
+                let b = self.eval(b)?.as_num()?;
+                let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
+                let n = (((a.abs() + b.abs()) as i64) * 4 + 8).max(8);
+                self.gfx.move_to((cx + a - ox) as i64, (cy - oy) as i64);
+                for i in 1..=n {
+                    let angle = 2.0 * core::f64::consts::PI * i as f64 / n as f64;
+                    self.gfx.draw_to(
+                        (cx + a * float_cos(angle) - ox) as i64,
+                        (cy + b * float_sin(angle) - oy) as i64,
+                        0,
+                    );
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Rectangle { x, y, w, h, filled } => {
+                let x = self.eval(x)?.as_num()?;
+                let y = self.eval(y)?.as_num()?;
+                let w = self.eval(w)?.as_num()?;
+                let h = self.eval(h)?.as_num()?;
+                let is_filled = match filled {
+                    Some(expr) => self.eval(expr)?.truthy(),
+                    None => false,
+                };
+                let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
+                if is_filled {
+                    self.gfx
+                        .fill_rect((x - ox) as i64, (y - oy) as i64, w as i64, h as i64);
+                } else {
+                    let (x0, y0) = (x - ox, y - oy);
+                    self.gfx.move_to(x0 as i64, y0 as i64);
+                    self.gfx.draw_to((x0 + w) as i64, y0 as i64, 0);
+                    self.gfx.draw_to((x0 + w) as i64, (y0 + h) as i64, 0);
+                    self.gfx.draw_to(x0 as i64, (y0 + h) as i64, 0);
+                    self.gfx.draw_to(x0 as i64, y0 as i64, 0);
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::Origin { x, y } => {
+                let x = self.eval(x)?.as_int()?;
+                let y = self.eval(y)?.as_int()?;
+                self.gfx.origin_x = x;
+                self.gfx.origin_y = y;
+                Ok(Flow::Next)
+            }
             Stmt::Print { items, newline } => {
                 let text = self.render_print(items, *newline)?;
                 self.console.write(text.as_bytes());
@@ -1077,7 +1753,32 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             } => {
                 let value = self.eval(value)?;
                 if indices.is_empty() {
-                    self.set_var(name, value)?;
+                    // Unqualified property assignment inside WITH/ME.
+                    let upper = name.to_ascii_uppercase();
+                    let prop_obj = if !self.shadowed(&upper) {
+                        self.member_object().filter(|obj| {
+                            let in_fields = match obj {
+                                Value::Obj(data) => {
+                                    data.borrow().fields.borrow().contains_key(&upper)
+                                }
+                                _ => false,
+                            };
+                            !in_fields
+                                && obj.obj_class().is_some_and(|class| {
+                                    self.classes
+                                        .get(&class)
+                                        .is_some_and(|cls| cls.props.contains(&upper))
+                                })
+                        })
+                    } else {
+                        None
+                    };
+                    match prop_obj {
+                        Some(obj) => {
+                            self.call_method(obj, &format!("{upper}#SET"), vec![value])?;
+                        }
+                        None => self.set_var(name, value)?,
+                    }
                 } else {
                     let idx = self.eval_indices(indices)?;
                     let value = self.coerce_index_value(name, value);
@@ -1099,12 +1800,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 } else {
                     (else_body, stmt_index + 1 + then_body.len())
                 };
-                // The original's inline-IF executor rejects NEXT as a
-                // branch statement (block-form NEXT still exits the
-                // loop via the NEXT flow below).
-                if branch.iter().any(|s| matches!(s, Stmt::Next(_))) {
-                    return Err(BasicError::new("Mistake"));
-                }
+                // A NEXT in an inline branch exits the current loop
+                // iteration (BBC semantics; the Python reference
+                // rejects this form with Mistake - divergence noted).
                 for (pos, nested) in branch.iter().enumerate() {
                     match self.exec_stmt(nested, line_index, offset + pos)? {
                         Flow::Next => {}
@@ -1196,7 +1894,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             .program
                             .index_of(target)
                             .ok_or_else(|| BasicError::new(format!("No such line {}", target)))?;
-                        match self.exec_lines(target_index, self.program.lines.len(), true)? {
+                        self.enter_call()?;
+                        let result = self.exec_lines(target_index, self.program.lines.len(), true);
+                        self.leave_call();
+                        match result? {
                             Flow::Return | Flow::Next => Ok(Flow::Next),
                             other => Ok(other),
                         }
@@ -1238,7 +1939,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     .program
                     .index_of(*line)
                     .ok_or_else(|| BasicError::new(format!("No such line {}", line)))?;
-                match self.exec_lines(target, self.program.lines.len(), true)? {
+                self.enter_call()?;
+                let result = self.exec_lines(target, self.program.lines.len(), true);
+                self.leave_call();
+                match result? {
                     Flow::Return | Flow::Next => Ok(Flow::Next),
                     other => Ok(other),
                 }
@@ -1572,6 +2276,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::Call(expr) => {
                 let value = self.eval(expr)?;
                 match value {
+                    Value::Obj(_) => Err(BasicError::new("Type mismatch")),
                     Value::Str(_) => Err(BasicError::new("CALL string not supported")),
                     Value::Num(n) => {
                         self.run_native_code(n as i64)?;
@@ -1789,6 +2494,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if let Some(frame) = self.frames.last_mut() {
             frame.extend(saved);
         }
+        if let Some(top) = self.local_shadow.last_mut() {
+            for name in names {
+                let key = name.to_ascii_uppercase();
+                if key != "ERROR" && key != "DATA" && !top.contains(&key) {
+                    top.push(key);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2005,6 +2718,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         args: &[Expr],
         ret_args: &[Option<String>],
     ) -> Result<Flow> {
+        // Object method statement: obj.method(args) / SUPER.m() / ME.m().
+        // Library aliases keep their dotted-name resolution below.
+        if name.contains('.') {
+            let base = name.split('.').next().unwrap_or("");
+            if base.eq_ignore_ascii_case("SUPER")
+                || base.eq_ignore_ascii_case("ME")
+                || self.dotted_object_base(base).is_some()
+            {
+                self.call_dotted(name, args)?;
+                return Ok(Flow::Next);
+            }
+        }
         let lookup = name.to_ascii_uppercase().replace('.', "_");
         let def = self
             .functions
@@ -2045,11 +2770,45 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 values.push(self.eval(arg)?);
             }
         }
-        let saved = self.bind_params(&def.params, values)?;
+        self.run_proc_body(&def, &lookup, values, outputs)
+    }
+
+    /// Calls a PROC by name with already-evaluated argument values
+    /// (event handlers and other internal callers).
+    fn call_proc_values(&mut self, name: &str, values: Vec<Value>) -> Result<Flow> {
+        let lookup = name.to_ascii_uppercase().replace('.', "_");
+        let def = self
+            .functions
+            .get(&lookup)
+            .cloned()
+            .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
+        if values.len() != def.params.len() {
+            return Err(BasicError::new("Mistake"));
+        }
+        self.run_proc_body(&def, &lookup, values, Vec::new())
+    }
+
+    fn run_proc_body(
+        &mut self,
+        def: &FunctionDef,
+        lookup: &str,
+        values: Vec<Value>,
+        outputs: Vec<(usize, String)>,
+    ) -> Result<Flow> {
+        self.enter_call()?;
+        self.local_shadow.push(def.params.clone());
+        let saved = match self.bind_params(&def.params, values) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.local_shadow.pop();
+                self.leave_call();
+                return Err(error);
+            }
+        };
         self.frames.push(Vec::new());
         self.error_saves.push(None);
         self.data_saves.push(None);
-        self.call_stack.push((false, lookup.clone()));
+        self.call_stack.push((false, lookup.to_string()));
         self.private_calls.push(Vec::new());
         let mut result: Result<Flow> = Ok(Flow::Next);
         for (idx, stmt) in def.inline_stmts.iter().enumerate() {
@@ -2076,6 +2835,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         self.restore_frame();
         self.call_stack.pop();
+        self.local_shadow.pop();
+        self.leave_call();
         self.restore_params(saved);
         for (caller, value) in out_values {
             self.set_var(&caller, value)?;
@@ -2097,8 +2858,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if !def.is_fn {
             return Err(BasicError::new("Type mismatch"));
         }
-        let values = self.eval_args(args)?;
-        let saved = self.bind_params(&def.params, values)?;
+        self.enter_call()?;
+        let values = match self.eval_args(args) {
+            Ok(values) => values,
+            Err(error) => {
+                self.leave_call();
+                return Err(error);
+            }
+        };
+        self.local_shadow.push(def.params.clone());
+        let saved = match self.bind_params(&def.params, values) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.local_shadow.pop();
+                self.leave_call();
+                return Err(error);
+            }
+        };
         self.frames.push(Vec::new());
         self.error_saves.push(None);
         self.data_saves.push(None);
@@ -2138,6 +2914,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         };
         self.restore_frame();
         self.call_stack.pop();
+        self.local_shadow.pop();
+        self.leave_call();
         self.restore_params(saved);
         result
     }
@@ -2181,6 +2959,593 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
+    fn find_class_end(&self, start: usize) -> usize {
+        let mut depth = 0i32;
+        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+            for stmt in &line.statements {
+                match stmt {
+                    Stmt::Class { .. } => depth += 1,
+                    Stmt::EndClass => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return index;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.program.lines.len()
+    }
+
+    fn ensure_classes(&mut self) -> Result<()> {
+        if !self.classes_scanned {
+            self.scan_classes().map_err(|e| e.without_line())?;
+            self.classes_scanned = true;
+        }
+        Ok(())
+    }
+
+    /// Collects CLASS definitions from the program (mirrors the
+    /// original's scan_classes): fields, methods and properties,
+    /// with nested classes flattened to `Outer.Inner` names.
+    /// Interface problems surface here, as they do in the original
+    /// when the first object is created.
+    fn scan_classes(&mut self) -> Result<()> {
+        #[derive(PartialEq)]
+        enum Section {
+            Get,
+            Set,
+        }
+        let mut classes: HashMap<String, ClassDef> = HashMap::new();
+        let mut cur: Option<String> = None;
+        let mut stack: Vec<Option<String>> = Vec::new();
+        let mut method: Option<(String, String)> = None;
+        // Active PROPERTY state.
+        let mut prop_name: Option<String> = None;
+        let mut prop_class = String::new();
+        let mut prop_params: Vec<String> = Vec::new();
+        let mut prop_start = (0usize, 0usize);
+        let mut prop_get: Option<(usize, usize, usize, usize)> = None;
+        let mut prop_set: Option<(Vec<String>, usize, usize, usize, usize)> = None;
+        let mut section: Option<Section> = None;
+        let mut section_params: Vec<String> = Vec::new();
+        let mut section_start = (0usize, 0usize);
+
+        for (li, line) in self.program.lines.iter().enumerate() {
+            for (si, stmt) in line.statements.iter().enumerate() {
+                if prop_name.is_some() {
+                    match stmt {
+                        Stmt::PropGet => {
+                            section = Some(Section::Get);
+                            section_start = (li, si);
+                        }
+                        Stmt::PropSet { params } => {
+                            section = Some(Section::Set);
+                            section_params = params.clone();
+                            section_start = (li, si);
+                        }
+                        Stmt::PropSectionEnd => {
+                            match section {
+                                Some(Section::Get) => {
+                                    prop_get = Some((section_start.0, section_start.1, li, si));
+                                }
+                                Some(Section::Set) => {
+                                    prop_set = Some((
+                                        section_params.clone(),
+                                        section_start.0,
+                                        section_start.1,
+                                        li,
+                                        si,
+                                    ));
+                                }
+                                None => {}
+                            }
+                            section = None;
+                        }
+                        Stmt::EndProperty => {
+                            let name = prop_name.take().unwrap();
+                            let class = prop_class.clone();
+                            let had_sections = prop_get.is_some() || prop_set.is_some();
+                            if let Some(cls) = classes.get_mut(&class) {
+                                if let Some((gl, gs, el, es)) = prop_get.take() {
+                                    cls.methods.insert(
+                                        name.clone(),
+                                        MethodDef {
+                                            params: Vec::new(),
+                                            is_fn: true,
+                                            start_line: gl,
+                                            start_stmt: gs + 1,
+                                            end_line: el,
+                                            end_stmt: es,
+                                        },
+                                    );
+                                }
+                                if let Some((params, gl, gs, el, es)) = prop_set.take() {
+                                    cls.methods.insert(
+                                        format!("{name}#SET"),
+                                        MethodDef {
+                                            params,
+                                            is_fn: true,
+                                            start_line: gl,
+                                            start_stmt: gs + 1,
+                                            end_line: el,
+                                            end_stmt: es,
+                                        },
+                                    );
+                                }
+                                if !had_sections {
+                                    // Shorthand PROPERTY name[(params)] body.
+                                    let (params, is_fn) = if prop_params.is_empty() {
+                                        (Vec::new(), true)
+                                    } else {
+                                        (prop_params.clone(), true)
+                                    };
+                                    let key = if params.is_empty() {
+                                        name.clone()
+                                    } else {
+                                        format!("{name}#SET")
+                                    };
+                                    cls.methods.insert(
+                                        key,
+                                        MethodDef {
+                                            params,
+                                            is_fn,
+                                            start_line: prop_start.0,
+                                            start_stmt: prop_start.1 + 1,
+                                            end_line: li,
+                                            end_stmt: si,
+                                        },
+                                    );
+                                }
+                            }
+                            prop_get = None;
+                            prop_set = None;
+                            section = None;
+                            method = None;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match stmt {
+                    Stmt::Class {
+                        name,
+                        parent,
+                        implements,
+                    } => {
+                        let full = match &cur {
+                            Some(prefix) => format!("{prefix}.{name}"),
+                            None => name.clone(),
+                        };
+                        stack.push(cur.clone());
+                        cur = Some(full.clone());
+                        classes.insert(full, ClassDef::new(parent.clone(), implements.clone()));
+                        method = None;
+                    }
+                    Stmt::EndClass => {
+                        cur = stack.pop().unwrap_or_default();
+                        method = None;
+                    }
+                    _ => {
+                        let Some(class_name) = cur.clone() else {
+                            continue;
+                        };
+                        match stmt {
+                            Stmt::ClassField { names, .. } | Stmt::Private(names)
+                                if method.is_none() =>
+                            {
+                                let private = matches!(stmt, Stmt::Private(_))
+                                    || matches!(stmt, Stmt::ClassField { private: true, .. });
+                                if let Some(cls) = classes.get_mut(&class_name) {
+                                    for field in names {
+                                        let key = field.to_ascii_uppercase();
+                                        cls.fields
+                                            .entry(key.clone())
+                                            .or_insert_with(|| Value::default_for_name(&key));
+                                        if private {
+                                            cls.private.insert(key.clone());
+                                            cls.public.remove(&key);
+                                        } else {
+                                            cls.public.insert(key.clone());
+                                            cls.private.remove(&key);
+                                        }
+                                    }
+                                }
+                            }
+                            Stmt::PropertyStart { name, params } => {
+                                if let Some(cls) = classes.get_mut(&class_name) {
+                                    cls.props.insert(name.clone());
+                                }
+                                prop_name = Some(name.clone());
+                                prop_class = class_name;
+                                prop_params = params.clone();
+                                prop_start = (li, si);
+                                prop_get = None;
+                                prop_set = None;
+                                section = None;
+                                method = None;
+                            }
+                            Stmt::MethodStart {
+                                name,
+                                params,
+                                is_fn,
+                            } => {
+                                let key = if let Some(cls) = classes.get(&class_name) {
+                                    if cls.props.contains(name) {
+                                        format!("{name}#SET")
+                                    } else {
+                                        name.clone()
+                                    }
+                                } else {
+                                    name.clone()
+                                };
+                                if let Some(cls) = classes.get_mut(&class_name) {
+                                    cls.methods.insert(
+                                        key.clone(),
+                                        MethodDef {
+                                            params: params.clone(),
+                                            is_fn: *is_fn,
+                                            start_line: li,
+                                            start_stmt: si + 1,
+                                            end_line: li,
+                                            end_stmt: si,
+                                        },
+                                    );
+                                }
+                                method = Some((class_name, key));
+                            }
+                            Stmt::MethodEnd | Stmt::EndDef => {
+                                if let Some((mclass, mkey)) = method.take() {
+                                    if let Some(cls) = classes.get_mut(&mclass) {
+                                        if let Some(m) = cls.methods.get_mut(&mkey) {
+                                            m.end_line = li;
+                                            m.end_stmt = si;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // Inheritance resolution: copy parent members down (the
+        // original repeats until stable for multi-level chains).
+        for _ in 0..=classes.len() {
+            let names: Vec<String> = classes.keys().cloned().collect();
+            for name in names {
+                let parent = classes.get(&name).and_then(|cls| cls.parent.clone());
+                let Some(parent) = parent else { continue };
+                if !classes.contains_key(&parent) {
+                    continue;
+                }
+                let (pfields, pmethods, pprops, pprivate) = {
+                    let p = classes.get(&parent).unwrap();
+                    (
+                        p.fields.clone(),
+                        p.methods.clone(),
+                        p.props.clone(),
+                        p.private.clone(),
+                    )
+                };
+                let cls = classes.get_mut(&name).unwrap();
+                let public = cls.public.clone();
+                for (field, default) in pfields {
+                    cls.fields.entry(field).or_insert(default);
+                }
+                for (method_name, def) in pmethods {
+                    cls.methods.entry(method_name).or_insert(def);
+                }
+                cls.props.extend(pprops);
+                cls.private.extend(pprivate);
+                cls.private.retain(|key| !public.contains(key));
+            }
+        }
+        // Interface conformance.
+        let class_names: Vec<String> = classes.keys().cloned().collect();
+        for name in &class_names {
+            let implements = classes.get(name).unwrap().implements.clone();
+            for iface in &implements {
+                let Some(iface_def) = classes.get(iface) else {
+                    return Err(BasicError::new(format!("No such class {iface}")));
+                };
+                let required: Vec<(String, usize)> = iface_def
+                    .methods
+                    .iter()
+                    .map(|(m, def)| (m.clone(), def.params.len()))
+                    .collect();
+                let cls = classes.get(name).unwrap();
+                for (mname, argc) in required {
+                    let Some(def) = cls.methods.get(&mname) else {
+                        return Err(BasicError::new(format!("No such method {mname} in {name}")));
+                    };
+                    if def.params.len() != argc {
+                        return Err(BasicError::new(format!("Arguments for {mname} in {name}")));
+                    }
+                }
+            }
+        }
+        self.classes = classes;
+        Ok(())
+    }
+
+    fn new_object(&mut self, cname: &str, args: Vec<Value>) -> Result<Value> {
+        self.ensure_classes()?;
+        let key = cname.to_ascii_uppercase();
+        let (fields, has_new) = {
+            let Some(cls) = self.classes.get(&key) else {
+                return Err(BasicError::new("No such class"));
+            };
+            (cls.fields.clone(), cls.methods.contains_key("NEW"))
+        };
+        if !args.is_empty() && !has_new {
+            return Err(BasicError::new("Mistake"));
+        }
+        let obj = Value::Obj(Rc::new(RefCell::new(ObjData {
+            class: key,
+            fields: Rc::new(RefCell::new(fields)),
+        })));
+        if has_new {
+            self.call_method(obj.clone(), "NEW", args)?;
+        }
+        Ok(obj)
+    }
+
+    fn call_method(&mut self, obj: Value, name: &str, args: Vec<Value>) -> Result<Value> {
+        self.ensure_classes()?;
+        let key = name.to_ascii_uppercase();
+        let class_name = obj.obj_class().unwrap_or_default();
+        let def = self
+            .classes
+            .get(&class_name)
+            .and_then(|cls| cls.methods.get(&key))
+            .cloned()
+            .ok_or_else(|| BasicError::new("No such method"))?;
+        if def.params.len() != args.len() {
+            return Err(BasicError::new("Mistake"));
+        }
+        self.enter_call()?;
+        self.local_shadow.push(def.params.clone());
+        let saved = match self.bind_params(&def.params, args) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.local_shadow.pop();
+                self.leave_call();
+                return Err(error);
+            }
+        };
+        self.frames.push(Vec::new());
+        self.error_saves.push(None);
+        self.data_saves.push(None);
+        self.call_stack
+            .push((def.is_fn, format!("{class_name}.{key}")));
+        self.private_calls.push(Vec::new());
+        let with_base = self.with_stack.len();
+        self.me_stack.push(obj.clone());
+        // A non-LOCAL ON ERROR handler is not run inside a method:
+        // errors propagate to the call site (Python semantics), so
+        // ERL names the caller's line. LOCAL handlers stay active.
+        let saved_error_state = (
+            self.on_error.clone(),
+            self.on_error_local,
+            self.on_error_prev.clone(),
+        );
+        if !self.on_error_local {
+            self.on_error = None;
+        }
+        let raw = self.exec_span(
+            def.start_line,
+            def.start_stmt,
+            def.end_line,
+            def.end_stmt,
+            true,
+        );
+        let result = match raw {
+            Ok(Flow::Return | Flow::Next | Flow::Exit(_)) => {
+                Ok(self.return_value.take().unwrap_or_else(|| {
+                    if def.is_fn {
+                        Value::default_for_name(name)
+                    } else {
+                        Value::Num(0.0)
+                    }
+                }))
+            }
+            Ok(Flow::Goto(target)) => Err(BasicError::new(format!("GOTO {target} from method"))),
+            Ok(Flow::JumpTo(line_idx, _)) => Err(BasicError::new(format!(
+                "GOTO {} from method",
+                self.program.line_number(line_idx).unwrap_or(0)
+            ))),
+            Ok(Flow::End) => Err(BasicError::new("END from method")),
+            Err(error) => Err(error),
+        };
+        self.me_stack.pop();
+        self.with_stack.truncate(with_base);
+        self.restore_frame();
+        self.on_error = saved_error_state.0;
+        self.on_error_local = saved_error_state.1;
+        self.on_error_prev = saved_error_state.2;
+        self.call_stack.pop();
+        self.local_shadow.pop();
+        self.leave_call();
+        self.restore_params(saved);
+        match result {
+            Ok(value) => Ok(value),
+            Err(mut error) => {
+                // The original's synthetic method bodies carry no
+                // line of their own: ERL names the call-site line,
+                // which the enclosing span attaches on propagation.
+                error.line = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn member_object(&self) -> Option<Value> {
+        self.with_stack
+            .last()
+            .or_else(|| self.me_stack.last())
+            .cloned()
+    }
+
+    fn shadowed(&self, key_upper: &str) -> bool {
+        self.local_shadow
+            .iter()
+            .any(|frame| frame.iter().any(|name| name == key_upper))
+            || self
+                .private_calls
+                .iter()
+                .any(|frame| frame.iter().any(|name| name == key_upper))
+    }
+
+    fn may_access_private(&self, obj: &Value, member: &str) -> bool {
+        let Some(obj_class) = obj.obj_class() else {
+            return false;
+        };
+        let Some(cls) = self.classes.get(&obj_class) else {
+            return true;
+        };
+        if !cls.private.contains(member) {
+            return true;
+        }
+        let Some(me) = self.me_stack.last() else {
+            return false;
+        };
+        let mut cname = me.obj_class();
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(current) = cname {
+            if current == obj_class {
+                return true;
+            }
+            if !seen.insert(current.clone()) {
+                break;
+            }
+            cname = self
+                .classes
+                .get(&current)
+                .and_then(|cls| cls.parent.clone());
+        }
+        false
+    }
+
+    fn super_proxy(&mut self) -> Result<Value> {
+        let obj = self
+            .me_stack
+            .last()
+            .cloned()
+            .ok_or_else(|| BasicError::new("SUPER outside method"))?;
+        let class_name = obj.obj_class().unwrap_or_default();
+        let parent = self
+            .classes
+            .get(&class_name)
+            .and_then(|cls| cls.parent.clone())
+            .filter(|parent| self.classes.contains_key(parent))
+            .ok_or_else(|| BasicError::new("No superclass"))?;
+        let fields = match &obj {
+            Value::Obj(data) => data.borrow().fields.clone(),
+            _ => unreachable!(),
+        };
+        Ok(Value::Obj(Rc::new(RefCell::new(ObjData {
+            class: parent,
+            fields,
+        }))))
+    }
+
+    /// Reads `member` (field or property GET) from an object value.
+    fn read_member(&mut self, obj: Value, member: &str) -> Result<Value> {
+        self.ensure_classes()?;
+        let member = member.to_ascii_uppercase();
+        let class_name = obj
+            .obj_class()
+            .ok_or_else(|| BasicError::new("Type mismatch"))?;
+        let is_prop = self
+            .classes
+            .get(&class_name)
+            .is_some_and(|cls| cls.props.contains(&member));
+        if is_prop {
+            return self.call_method(obj, &member, Vec::new());
+        }
+        let field = match &obj {
+            Value::Obj(data) => data.borrow().fields.borrow().get(&member).cloned(),
+            _ => None,
+        };
+        match field {
+            Some(value) => {
+                if !self.may_access_private(&obj, &member) {
+                    return Err(BasicError::new("No such field"));
+                }
+                Ok(value)
+            }
+            None => Err(BasicError::new("No such field")),
+        }
+    }
+
+    /// Resolves the base of a dotted name: SUPER/ME are special,
+    /// anything else is a variable.
+    fn resolve_dotted_base(&mut self, base: &str) -> Result<Value> {
+        if base.eq_ignore_ascii_case("SUPER") {
+            self.super_proxy()
+        } else if base.eq_ignore_ascii_case("ME") {
+            self.me_stack
+                .last()
+                .cloned()
+                .ok_or_else(|| BasicError::new("Not in a method"))
+        } else {
+            self.get_var(base)
+        }
+    }
+
+    /// Evaluates a dotted variable (`a.b.c`) as chained member reads.
+    fn read_dotted(&mut self, name: &str) -> Result<Value> {
+        let mut parts = name.split('.');
+        let base = parts.next().unwrap_or("");
+        let mut obj = self.resolve_dotted_base(base)?;
+        for member in parts {
+            obj = self.read_member(obj, member)?;
+        }
+        Ok(obj)
+    }
+
+    /// Evaluates a dotted call (`a.b.c(args)`) as chained reads
+    /// ending in a method call.
+    fn call_dotted(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
+        let parts: Vec<&str> = name.split('.').collect();
+        let Some((member, chain)) = parts.split_last() else {
+            return self.eval_call(name, args);
+        };
+        let mut obj = self.resolve_dotted_base(chain[0])?;
+        for intermediate in &chain[1..] {
+            obj = self.read_member(obj, intermediate)?;
+        }
+        let values = self.eval_args(args)?;
+        self.call_method(obj, member, values)
+    }
+
+    /// If `base` currently holds an object (or is SUPER/ME), returns
+    /// it for a dotted member call; otherwise None so library-style
+    /// dotted names keep their existing resolution.
+    fn dotted_object_base(&mut self, base: &str) -> Option<Value> {
+        if base.eq_ignore_ascii_case("SUPER") {
+            return self.super_proxy().ok();
+        }
+        if base.eq_ignore_ascii_case("ME") {
+            return self.me_stack.last().cloned();
+        }
+        match self.get_var(base) {
+            Ok(obj @ Value::Obj(_)) => Some(obj),
+            _ => None,
+        }
+    }
+
+    fn pop_event(&mut self) -> Option<(i64, Option<Value>)> {
+        let event = self.events.pop_front();
+        if let Some(event) = &event {
+            self.last_event = Some(event.clone());
+        }
+        event
+    }
+
     fn exec_for(
         &mut self,
         var: &str,
@@ -2190,7 +3555,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         line_index: usize,
         for_stmt: usize,
     ) -> Result<Flow> {
-        let (next_line, next_stmt) = self.find_matching(line_index, "NEXT")?;
+        let (next_line, next_stmt) = self.find_matching(line_index, for_stmt, "NEXT")?;
         let start_value = self.eval(start)?.as_num()?;
         let end_value = self.eval(end)?.as_num()?;
         let step_value = match step {
@@ -2232,7 +3597,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn exec_while(&mut self, cond: &Expr, line_index: usize, while_stmt: usize) -> Result<Flow> {
-        let (end_line, end_stmt) = self.find_matching(line_index, "ENDWHILE")?;
+        let (end_line, end_stmt) = self.find_matching(line_index, while_stmt, "ENDWHILE")?;
         while self.eval(cond)?.truthy() {
             match self.exec_span(line_index, while_stmt + 1, end_line, end_stmt, true)? {
                 Flow::Next => {}
@@ -2244,7 +3609,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn exec_repeat(&mut self, line_index: usize, repeat_stmt: usize) -> Result<Flow> {
-        let (until_line, until_stmt) = self.find_matching(line_index, "UNTIL")?;
+        let (until_line, until_stmt) = self.find_matching(line_index, repeat_stmt, "UNTIL")?;
         let until_cond = match self.program.lines[until_line].statements.get(until_stmt) {
             Some(Stmt::Until(expr)) => expr.clone(),
             _ => return Err(BasicError::new("Mistake")),
@@ -2262,10 +3627,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(Flow::JumpTo(until_line, until_stmt + 1))
     }
 
-    fn find_matching(&self, start: usize, closing: &str) -> Result<(usize, usize)> {
+    /// Finds the closer matching the opener at (start_line,
+    /// start_stmt). The scan begins *after* that opener statement:
+    /// openers earlier on the same line belong to outer loops (two
+    /// REPEATs on one line previously matched the inner loop to the
+    /// outer UNTIL and hung).
+    fn find_matching(
+        &self,
+        start_line: usize,
+        start_stmt: usize,
+        closing: &str,
+    ) -> Result<(usize, usize)> {
         let mut depth = 0i32;
-        for (index, line) in self.program.lines.iter().enumerate().skip(start) {
+        for (index, line) in self.program.lines.iter().enumerate().skip(start_line) {
             for (stmt_idx, stmt) in line.statements.iter().enumerate() {
+                if index == start_line && stmt_idx <= start_stmt {
+                    continue;
+                }
                 let (open, close) = match closing {
                     "NEXT" => (is_for(stmt), is_next(stmt)),
                     "ENDWHILE" => (is_while(stmt), is_endwhile(stmt)),
@@ -2282,7 +3660,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         _ => 1,
                     };
                     depth -= closed;
-                    if depth <= 0 {
+                    if depth < 0 {
                         return Ok((index, stmt_idx));
                     }
                 }
@@ -2307,7 +3685,64 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         match expr {
             Expr::Number(n) => Ok(Value::Num(*n)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
-            Expr::Var(name) => self.get_var(name),
+            Expr::Var(name) => {
+                let upper = name.to_ascii_uppercase();
+                match upper.as_str() {
+                    "NOTHING" => return Ok(self.nothing.clone()),
+                    "EVENTCOUNT" => {
+                        return Ok(Value::Num(self.events.len() as f64));
+                    }
+                    "EVENTDATA" => {
+                        return Ok(self
+                            .last_event
+                            .as_ref()
+                            .and_then(|(_, data)| data.clone())
+                            .unwrap_or(Value::Num(0.0)));
+                    }
+                    "WHAT" | "EVENTTYPE" => {
+                        return Ok(Value::Num(
+                            self.last_event
+                                .as_ref()
+                                .map(|(id, _)| *id as f64)
+                                .unwrap_or(0.0),
+                        ));
+                    }
+                    "WAITNEXTEVENT" => {
+                        return Ok(Value::Num(
+                            self.pop_event().map(|(id, _)| id as f64).unwrap_or(0.0),
+                        ));
+                    }
+                    _ => {}
+                }
+                if name.contains('.') {
+                    return self.read_dotted(name);
+                }
+                // Unqualified property/method of the WITH/ME object
+                // (fields fall through to get_var's member lookup).
+                if !self.shadowed(&upper) {
+                    if let Some(obj) = self.member_object() {
+                        let in_fields = match &obj {
+                            Value::Obj(data) => data.borrow().fields.borrow().contains_key(&upper),
+                            _ => false,
+                        };
+                        if !in_fields {
+                            let callable = obj.obj_class().is_some_and(|class| {
+                                self.classes.get(&class).is_some_and(|cls| {
+                                    cls.props.contains(&upper) || cls.methods.contains_key(&upper)
+                                })
+                            });
+                            if callable {
+                                return self.call_method(obj, &upper, Vec::new());
+                            }
+                        }
+                    }
+                }
+                self.get_var(name)
+            }
+            Expr::New { class, args } => {
+                let values = self.eval_args(args)?;
+                self.new_object(class, values)
+            }
             Expr::Peek { width, addr } => {
                 let base = self.eval(addr)?.as_int()? as u16;
                 if *width == 1 {
@@ -2321,6 +3756,15 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
             Expr::Call(name, args) => {
+                if name.contains('.') {
+                    let base = name.split('.').next().unwrap_or("");
+                    if base.eq_ignore_ascii_case("SUPER")
+                        || base.eq_ignore_ascii_case("ME")
+                        || self.dotted_object_base(base).is_some()
+                    {
+                        return self.call_dotted(name, args);
+                    }
+                }
                 if self.arrays.contains_key(&name.to_ascii_uppercase()) {
                     let indices = self.eval_indices(args)?;
                     let array = self.arrays.get(&name.to_ascii_uppercase()).unwrap();
@@ -2432,6 +3876,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             BinOp::Ge => Ok(bool_value(
                 compare(&left, &right)? != core::cmp::Ordering::Less,
             )),
+            BinOp::Is => Ok(bool_value(values_identical(&left, &right))),
+            BinOp::IsNot => Ok(bool_value(!values_identical(&left, &right))),
             BinOp::And | BinOp::Or => unreachable!(),
         }
     }
@@ -2624,6 +4070,30 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let fn_name = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
         if self.functions.get(&fn_name).is_some_and(|def| def.is_fn) {
             return self.call_fn(&fn_name, args);
+        }
+        if upper == "WAITNEXTEVENT" && args.is_empty() {
+            return Ok(Value::Num(
+                self.pop_event().map(|(id, _)| id as f64).unwrap_or(0.0),
+            ));
+        }
+        if upper == "POINT" && args.len() == 2 {
+            let x = self.eval(&args[0])?.as_int()?;
+            let y = self.eval(&args[1])?.as_int()?;
+            return Ok(Value::Num(self.gfx.point(x, y) as f64));
+        }
+        // Unqualified method of the WITH/ME object.
+        if !self.shadowed(&upper) {
+            if let Some(obj) = self.member_object() {
+                let callable = obj.obj_class().is_some_and(|class| {
+                    self.classes.get(&class).is_some_and(|cls| {
+                        cls.props.contains(&upper) || cls.methods.contains_key(&upper)
+                    })
+                });
+                if callable {
+                    let values = self.eval_args(args)?;
+                    return self.call_method(obj, &upper, values);
+                }
+            }
         }
         if upper == "PI" && args.is_empty() {
             return Ok(Value::Num(core::f64::consts::PI));
@@ -2905,6 +4375,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if name == "@%" {
             return Ok(Value::Num(self.at_pct as f64));
         }
+        let key = name.to_ascii_uppercase();
+        // Unqualified field of the current WITH/ME object, unless a
+        // parameter/LOCAL/PRIVATE of the same name shadows it.
+        if !self.shadowed(&key) {
+            if let Some(obj) = self.member_object() {
+                let field = match &obj {
+                    Value::Obj(data) => data.borrow().fields.borrow().get(&key).cloned(),
+                    _ => None,
+                };
+                if let Some(value) = field {
+                    if !self.may_access_private(&obj, &key) {
+                        return Err(BasicError::new("No such field"));
+                    }
+                    return Ok(value);
+                }
+            }
+        }
         self.vars
             .get(&name.to_ascii_uppercase())
             .cloned()
@@ -2912,6 +4399,25 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if !matches!(key.as_str(), "P%" | "@%" | "TIME") && !self.shadowed(&key) {
+            if let Some(obj) = self.member_object() {
+                let has_field = match &obj {
+                    Value::Obj(data) => data.borrow().fields.borrow().contains_key(&key),
+                    _ => false,
+                };
+                if has_field {
+                    if !self.may_access_private(&obj, &key) {
+                        return Err(BasicError::new("No such field"));
+                    }
+                    let value = coerce_field_value(name, value)?;
+                    if let Value::Obj(data) = &obj {
+                        data.borrow().fields.borrow_mut().insert(key, value);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let value = coerce_for_name(name, value)?;
         if name.eq_ignore_ascii_case("P%") {
             self.p_percent = value.as_int()?;
@@ -2962,6 +4468,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     format_number_at(*n, self.at_pct as i64)
                 }
                 Value::Str(s) => s.clone(),
+                Value::Obj(_) => return Err(BasicError::new("Type mismatch")),
             };
             if index == 0 && matches!(value, Value::Num(_)) {
                 let width = (self.at_pct & 0xFF) as usize;
@@ -2991,7 +4498,33 @@ impl<'a> Runtime<'a, QueueConsole> {
     }
 }
 
+/// Field-store coercion (mirrors the original's `coerce` for object
+/// fields): stricter than plain variables - a string into a numeric
+/// field (or vice versa) is a Type mismatch. Objects pass through.
+fn coerce_field_value(name: &str, value: Value) -> Result<Value> {
+    if matches!(value, Value::Obj(_)) {
+        return Ok(value);
+    }
+    if name.ends_with('$') {
+        return match value {
+            Value::Str(_) => Ok(value),
+            _ => Err(BasicError::new("Type mismatch")),
+        };
+    }
+    if name.ends_with('%') {
+        let rounded = floor_f64(value.as_num()? + 0.5);
+        return Ok(Value::Num(rounded as i64 as i32 as f64));
+    }
+    match value {
+        Value::Num(_) => Ok(value),
+        _ => Err(BasicError::new("Type mismatch")),
+    }
+}
+
 fn coerce_for_name(name: &str, value: Value) -> Result<Value> {
+    if matches!(value, Value::Obj(_)) {
+        return Ok(value);
+    }
     if name.ends_with('$') {
         Ok(Value::Str(value.as_str()))
     } else if name.ends_with('%') {
@@ -3001,6 +4534,17 @@ fn coerce_for_name(name: &str, value: Value) -> Result<Value> {
         Ok(Value::Num(rounded as i64 as i32 as f64))
     } else {
         Ok(value)
+    }
+}
+
+/// `IS` identity: object identity for objects (NOTHING compares
+/// equal to NOTHING), value equality otherwise.
+fn values_identical(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Obj(a), Value::Obj(b)) => {
+            Rc::ptr_eq(a, b) || (a.borrow().class.is_empty() && b.borrow().class.is_empty())
+        }
+        _ => left == right,
     }
 }
 

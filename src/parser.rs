@@ -9,7 +9,7 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, EventHandler, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::lexer::{lex_line, Token};
 
@@ -99,11 +99,30 @@ pub fn parse_program(source: &str) -> Result<Program> {
             vec![parse_statement(&tokens).map_err(|e| at_line(e, number))?]
         } else {
             let mut out = Vec::new();
-            for group in split_on_colon(&tokens) {
+            let groups = split_on_colon(&tokens);
+            let mut index = 0;
+            while index < groups.len() {
+                let group = &groups[index];
                 if group.is_empty() || (group.len() == 1 && matches!(group[0], Token::Number(_))) {
+                    index += 1;
                     continue;
                 }
-                out.push(parse_statement(&group).map_err(|e| at_line(e, number))?);
+                // An ON ERROR handler runs to the end of the line:
+                // `ON ERROR PRINT "h":END` keeps END in the handler
+                // instead of ending the program at registration.
+                let is_on_error =
+                    group[0].is_ident("ON") && group.get(1).is_some_and(|t| t.is_ident("ERROR"));
+                if is_on_error && index + 1 < groups.len() {
+                    let mut merged = group.clone();
+                    for rest in &groups[index + 1..] {
+                        merged.push(Token::Sym(':'));
+                        merged.extend(rest.iter().cloned());
+                    }
+                    out.push(parse_statement(&merged).map_err(|e| at_line(e, number))?);
+                    break;
+                }
+                out.push(parse_statement(group).map_err(|e| at_line(e, number))?);
+                index += 1;
             }
             out
         };
@@ -176,6 +195,113 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "WHEN" => parse_when(tokens),
         "OTHERWISE" => parse_otherwise(tokens),
         "ENDCASE" => Ok(Stmt::EndCase),
+        "CLASS" => parse_class(&tokens[1..]),
+        "ENDCLASS" => Ok(Stmt::EndClass),
+        "PUBLIC" => Ok(Stmt::ClassField {
+            private: false,
+            names: parse_ident_list(&tokens[1..])?,
+        }),
+        "SUB" => parse_method_start(&tokens[1..], false),
+        "FUNCTION" => parse_method_start(&tokens[1..], true),
+        "ENDSUB" => Ok(Stmt::MethodEnd),
+        "PROPERTY" => parse_property_start(&tokens[1..]),
+        "ENDGET" | "ENDSET" => Ok(Stmt::PropSectionEnd),
+        "ENDPROPERTY" => Ok(Stmt::EndProperty),
+        "SET" => {
+            if tokens.get(1).is_some_and(|t| t.is_sym('(')) {
+                let mut parser = Parser::new(&tokens[1..]);
+                let params = parse_paren_params(&mut parser)?;
+                if parser.eof() {
+                    return Ok(Stmt::PropSet { params });
+                }
+            }
+            parse_assignment(tokens)
+        }
+        "WITH" => Ok(Stmt::With(parse_all_expr(&tokens[1..])?)),
+        "ENDWITH" => Ok(Stmt::EndWith),
+        "RAISEEVENT" => parse_raise_event(&tokens[1..]),
+        "WAIT" => {
+            if tokens.len() == 1 {
+                Ok(Stmt::Wait)
+            } else {
+                parse_assignment(tokens)
+            }
+        }
+        "MODE" => Ok(Stmt::Mode(parse_all_expr(&tokens[1..])?)),
+        "CLG" => Ok(Stmt::Clg),
+        "GCOL" => {
+            let values = parse_expr_list(&tokens[1..])?;
+            match values.len() {
+                1 => Ok(Stmt::Gcol {
+                    mode: None,
+                    colour: values.into_iter().next().unwrap(),
+                }),
+                2 => {
+                    let mut iter = values.into_iter();
+                    let mode = iter.next().unwrap();
+                    Ok(Stmt::Gcol {
+                        mode: Some(Box::new(mode)),
+                        colour: iter.next().unwrap(),
+                    })
+                }
+                _ => Err(BasicError::new("Mistake")),
+            }
+        }
+        "MOVE" => {
+            let (x, y) = expr_pair(&tokens[1..])?;
+            Ok(Stmt::Move { x, y })
+        }
+        "DRAW" => {
+            let (x, y) = expr_pair(&tokens[1..])?;
+            Ok(Stmt::Draw { x, y })
+        }
+        "PLOT" => {
+            let (k, x, y) = expr_triple(&tokens[1..])?;
+            Ok(Stmt::Plot { k, x, y })
+        }
+        "FILL" => {
+            let (x, y) = expr_pair(&tokens[1..])?;
+            Ok(Stmt::Fill { x, y })
+        }
+        "CIRCLE" => {
+            let (x, y, r) = expr_triple(&tokens[1..])?;
+            Ok(Stmt::Circle { x, y, r })
+        }
+        "ELLIPSE" => {
+            let values = parse_expr_list(&tokens[1..])?;
+            if values.len() != 3 && values.len() != 4 {
+                return Err(BasicError::new("Mistake"));
+            }
+            let mut iter = values.into_iter();
+            Ok(Stmt::Ellipse {
+                x: iter.next().unwrap(),
+                y: iter.next().unwrap(),
+                a: iter.next().unwrap(),
+                b: iter.next().unwrap(),
+            })
+        }
+        "RECTANGLE" => {
+            let values = parse_expr_list(&tokens[1..])?;
+            if values.len() != 4 && values.len() != 5 {
+                return Err(BasicError::new("Mistake"));
+            }
+            let mut iter = values.into_iter();
+            let x = iter.next().unwrap();
+            let y = iter.next().unwrap();
+            let w = iter.next().unwrap();
+            let h = iter.next().unwrap();
+            Ok(Stmt::Rectangle {
+                x,
+                y,
+                w,
+                h,
+                filled: iter.next().map(Box::new),
+            })
+        }
+        "ORIGIN" => {
+            let (x, y) = expr_pair(&tokens[1..])?;
+            Ok(Stmt::Origin { x, y })
+        }
         "SWAP" => parse_swap(tokens),
         "ON" => parse_on(tokens),
         "ERROR" => parse_error(tokens),
@@ -235,7 +361,9 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         }
         "BPUT" => parse_bput(tokens),
         "GET" => {
-            if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
+            if tokens.len() == 1 {
+                Ok(Stmt::PropGet)
+            } else if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
                 parse_get_hash(tokens)
             } else {
                 parse_assignment(tokens)
@@ -264,7 +392,11 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "=" => Ok(Stmt::ReturnValue(parse_all_expr(tokens)?)),
         "REM" => Ok(Stmt::Nop),
         _ if head.starts_with("PROC") => parse_proc_call(tokens),
-        _ if tokens.get(1).is_some_and(|t| t.is_sym('.')) => parse_member_proc_call(tokens),
+        _ if tokens.get(1).is_some_and(|t| t.is_sym('.'))
+            && !tokens.get(3).is_some_and(|t| t.is_sym('=')) =>
+        {
+            parse_member_proc_call(tokens)
+        }
         _ => parse_assignment(tokens),
     }
 }
@@ -522,6 +654,9 @@ fn parse_restore(tokens: &[Token]) -> Result<Stmt> {
 }
 
 fn parse_on(tokens: &[Token]) -> Result<Stmt> {
+    if tokens.get(1).is_some_and(|t| t.is_ident("EVENT")) {
+        return parse_on_event(tokens);
+    }
     if !tokens.get(1).is_some_and(|t| t.is_ident("ERROR")) {
         // ON expr GOTO/GOSUB target,...
         let mut parser = Parser::new(&tokens[1..]);
@@ -565,6 +700,244 @@ fn parse_on(tokens: &[Token]) -> Result<Stmt> {
     })
 }
 
+/// `ON EVENT id GOSUB|GOTO line`, `ON EVENT id PROCname[(params)]`,
+/// or `ON EVENT id obj.method[(data)]`.
+fn parse_on_event(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[2..]);
+    let id = parser.parse_expr()?;
+    // Instance-method binding: obj '.' member.
+    let is_method = parser.peek().is_some_and(|t| t.ident().is_some())
+        && parser
+            .tokens
+            .get(parser.pos + 1)
+            .is_some_and(|t| t.is_sym('.'));
+    if is_method {
+        let obj = parser.next_ident().unwrap().to_ascii_uppercase();
+        parser.expect_sym('.')?;
+        let member = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        let mut wants_data = false;
+        if parser.peek().is_some_and(|t| t.is_sym('(')) {
+            let params = parse_paren_params(&mut parser)?;
+            if params.len() > 1 {
+                return Err(BasicError::new("Mistake"));
+            }
+            wants_data = !params.is_empty();
+        }
+        return Ok(Stmt::OnEvent {
+            id,
+            handler: EventHandler::Method {
+                obj,
+                member,
+                wants_data,
+            },
+        });
+    }
+    let keyword = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    if keyword == "GOSUB" || keyword == "GOTO" {
+        let line = parser.parse_expr()?;
+        let line = match line {
+            Expr::Number(n) if n >= 0.0 => n as u32,
+            _ => return Err(BasicError::new("Mistake")),
+        };
+        return Ok(Stmt::OnEvent {
+            id,
+            handler: if keyword == "GOSUB" {
+                EventHandler::Gosub(line)
+            } else {
+                EventHandler::Goto(line)
+            },
+        });
+    }
+    let name = if keyword == "PROC" {
+        parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase()
+    } else if let Some(rest) = keyword.strip_prefix("PROC") {
+        if rest.is_empty() {
+            return Err(BasicError::new("Mistake"));
+        }
+        rest.to_string()
+    } else {
+        return Err(BasicError::new("Mistake"));
+    };
+    let params = if parser.peek().is_some_and(|t| t.is_sym('(')) {
+        parse_paren_params(&mut parser)?
+    } else {
+        Vec::new()
+    };
+    Ok(Stmt::OnEvent {
+        id,
+        handler: EventHandler::Proc { name, params },
+    })
+}
+
+fn parse_raise_event(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let id = parser.parse_expr()?;
+    let data = if parser.accept_sym(',') {
+        Some(Box::new(parser.parse_expr()?))
+    } else {
+        None
+    };
+    Ok(Stmt::RaiseEvent { id, data })
+}
+
+fn parse_expr_list(tokens: &[Token]) -> Result<Vec<Expr>> {
+    let mut parser = Parser::new(tokens);
+    let mut values = Vec::new();
+    if !parser.eof() {
+        loop {
+            values.push(parser.parse_expr()?);
+            if !parser.accept_sym(',') {
+                break;
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn expr_pair(tokens: &[Token]) -> Result<(Expr, Expr)> {
+    let mut values = parse_expr_list(tokens)?.into_iter();
+    match (values.next(), values.next(), values.next()) {
+        (Some(x), Some(y), None) => Ok((x, y)),
+        _ => Err(BasicError::new("Mistake")),
+    }
+}
+
+fn expr_triple(tokens: &[Token]) -> Result<(Expr, Expr, Expr)> {
+    let mut values = parse_expr_list(tokens)?.into_iter();
+    match (values.next(), values.next(), values.next(), values.next()) {
+        (Some(x), Some(y), Some(z), None) => Ok((x, y, z)),
+        _ => Err(BasicError::new("Mistake")),
+    }
+}
+
+fn parse_ident_list(tokens: &[Token]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for token in tokens {
+        if let Some(name) = token.ident() {
+            names.push(name.to_ascii_uppercase());
+        }
+    }
+    Ok(names)
+}
+
+/// Parses `(a,b,...)` at the current position as bare parameter
+/// names (uppercased). The opening '(' must be next.
+fn parse_paren_params(parser: &mut Parser) -> Result<Vec<String>> {
+    parser.expect_sym('(')?;
+    let mut params = Vec::new();
+    if parser.accept_sym(')') {
+        return Ok(params);
+    }
+    loop {
+        let param = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        params.push(param);
+        if parser.accept_sym(',') {
+            continue;
+        }
+        parser.expect_sym(')')?;
+        break;
+    }
+    Ok(params)
+}
+
+/// Parses a dotted name (`Outer.Inner`) of one or more identifiers.
+fn parse_dotted_name(parser: &mut Parser) -> Result<String> {
+    let first = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let mut name = first;
+    while parser.accept_sym('.') {
+        let part = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        name = format!("{name}.{part}");
+    }
+    Ok(name)
+}
+
+fn parse_class(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let mut parent = None;
+    let mut implements = Vec::new();
+    while !parser.eof() {
+        if parser.accept_word("INHERITS") || parser.accept_word("EXTENDS") {
+            parent = Some(parse_dotted_name(&mut parser)?);
+        } else if parser.accept_word("IMPLEMENTS") {
+            while let Some(iface) = parser.next_ident() {
+                implements.push(iface.to_ascii_uppercase());
+                if !parser.accept_sym(',') {
+                    break;
+                }
+            }
+        } else if parser.accept_sym('(') {
+            // CLASS Name(Parent) spelling.
+            if let Some(ident) = parser.next_ident() {
+                parent = Some(ident.to_ascii_uppercase());
+            }
+            while !parser.eof() && !parser.accept_sym(')') {
+                parser.pos += 1;
+            }
+        } else {
+            return Err(BasicError::new("Mistake"));
+        }
+    }
+    Ok(Stmt::Class {
+        name,
+        parent,
+        implements,
+    })
+}
+
+fn parse_method_start(tokens: &[Token], is_fn: bool) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let params = if parser.peek().is_some_and(|t| t.is_sym('(')) {
+        parse_paren_params(&mut parser)?
+    } else {
+        Vec::new()
+    };
+    Ok(Stmt::MethodStart {
+        name,
+        params,
+        is_fn,
+    })
+}
+
+fn parse_property_start(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(tokens);
+    let name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let params = if parser.peek().is_some_and(|t| t.is_sym('(')) {
+        parse_paren_params(&mut parser)?
+    } else {
+        Vec::new()
+    };
+    Ok(Stmt::PropertyStart { name, params })
+}
+
 fn parse_error(tokens: &[Token]) -> Result<Stmt> {
     let mut parser = Parser::new(&tokens[1..]);
     if parser.eof() {
@@ -599,7 +972,13 @@ fn parse_when(tokens: &[Token]) -> Result<Stmt> {
 }
 
 fn parse_otherwise(tokens: &[Token]) -> Result<Stmt> {
-    let (_, body) = split_clause_body(&tokens[1..]);
+    // `OTHERWISE PRINT "x"` (no colon) and `OTHERWISE:PRINT "x"`
+    // both put the statement in the clause body.
+    let body = if tokens[1..].iter().any(|t| t.is_sym(':')) {
+        split_clause_body(&tokens[1..]).1
+    } else {
+        tokens[1..].to_vec()
+    };
     Ok(Stmt::Otherwise {
         body: parse_inline(&body)?,
     })
@@ -1156,6 +1535,20 @@ fn parse_assignment(tokens: &[Token]) -> Result<Stmt> {
         .next_ident()
         .ok_or_else(|| BasicError::new("Mistake"))?
         .to_ascii_uppercase();
+    // Object member assignment: obj.member = expr
+    if parser.accept_sym('.') {
+        let member = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        parser.expect_sym('=')?;
+        let value = parser.parse_expr()?;
+        return Ok(Stmt::MemberAssign {
+            base: name,
+            member,
+            value: Box::new(value),
+        });
+    }
     let mut indices = Vec::new();
     if parser.accept_sym('(') {
         loop {
@@ -1293,6 +1686,16 @@ impl<'a> Parser<'a> {
     fn parse_compare(&mut self) -> Result<Expr> {
         let mut expr = self.parse_add()?;
         loop {
+            if self.accept_word("IS") {
+                let negate = self.accept_word("NOT");
+                let rhs = self.parse_add()?;
+                expr = Expr::Binary(
+                    if negate { BinOp::IsNot } else { BinOp::Is },
+                    Box::new(expr),
+                    Box::new(rhs),
+                );
+                continue;
+            }
             let op = match self.peek() {
                 Some(Token::Sym('=')) => Some(BinOp::Eq),
                 Some(Token::Op(s)) if s == "<>" => Some(BinOp::Ne),
@@ -1406,7 +1809,24 @@ impl<'a> Parser<'a> {
                         .to_ascii_uppercase();
                     upper = format!("FN{}", next);
                 }
-                if self.accept_sym('.') {
+                if upper == "NEW" {
+                    let class = if self.accept_sym('(') {
+                        let class = parse_dotted_name(self)?;
+                        let mut args = Vec::new();
+                        while self.accept_sym(',') {
+                            args.push(self.parse_expr()?);
+                        }
+                        self.expect_sym(')')?;
+                        return Ok(Expr::New { class, args });
+                    } else {
+                        parse_dotted_name(self)?
+                    };
+                    return Ok(Expr::New {
+                        class,
+                        args: Vec::new(),
+                    });
+                }
+                while self.accept_sym('.') {
                     let member = self
                         .next_ident()
                         .ok_or_else(|| BasicError::new("Mistake"))?
