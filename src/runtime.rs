@@ -174,6 +174,13 @@ impl FileIO for StdFiles {
         }
     }
 
+    fn is_eof(&mut self, handle: u32) -> bool {
+        match self.files.get_mut(&handle) {
+            Some(FileChannel::Read(file)) => file.fill_buf().map(|b| b.is_empty()).unwrap_or(false),
+            _ => false,
+        }
+    }
+
     fn close(&mut self, handle: u32) -> bool {
         self.files.remove(&handle).is_some()
     }
@@ -973,7 +980,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::Case(expr) => self.exec_case(expr, line_index),
             Stmt::When { .. } | Stmt::Otherwise { .. } | Stmt::EndCase => Ok(Flow::Next),
             Stmt::IfBlock { cond } => self.exec_if_block(cond, line_index),
-            Stmt::Else | Stmt::EndIf => Ok(Flow::Next),
+            Stmt::Else | Stmt::ElseWithIf(_) | Stmt::EndIf => Ok(Flow::Next),
             Stmt::Next(_) => Ok(Flow::Next),
             Stmt::While(cond) => self.exec_while(cond, line_index),
             Stmt::EndWhile => Ok(Flow::Next),
@@ -1014,7 +1021,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     None => Ok(Flow::End),
                 }
             }
-            Stmt::EndDef => Ok(Flow::Next),
+            Stmt::EndDef => Ok(Flow::Return),
             Stmt::ProcCall {
                 name,
                 args,
@@ -1101,6 +1108,50 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         )
                     };
                     self.set_var(name, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::LineInput { channel, targets } => {
+                for (name, indices) in targets {
+                    let line = match channel {
+                        Some(chan_expr) => {
+                            let handle = u32::try_from(self.eval(chan_expr)?.as_int()?)
+                                .map_err(|_| BasicError::new("Bad channel"))?;
+                            match self.files.read_line(handle) {
+                                Ok(Some(raw)) => raw.trim_end_matches(['\n', '\r']).to_string(),
+                                Ok(None) => return Err(BasicError::new("No more DATA")),
+                                Err(FileError::BadHandle) => {
+                                    return Err(BasicError::new("Bad channel"))
+                                }
+                                Err(FileError::Io) => {
+                                    return Err(BasicError::new("Cannot read file"))
+                                }
+                            }
+                        }
+                        None => self.console.read_line().unwrap_or_default(),
+                    };
+                    if channel.is_some() && !name.ends_with('$') {
+                        return Err(BasicError::new("Type mismatch"));
+                    }
+                    if indices.is_empty() {
+                        self.set_var(name, Value::Str(line))?;
+                    } else {
+                        let idx = self.eval_indices(indices)?;
+                        let value = self.coerce_index_value(name, Value::Str(line));
+                        let array = self
+                            .arrays
+                            .get_mut(&name.to_ascii_uppercase())
+                            .ok_or_else(|| BasicError::new("Bad subscript"))?;
+                        array.set(&idx, value)?;
+                    }
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::HwCall(args) => {
+                // No hardware backend in the Rust port yet: evaluate
+                // arguments for errors/side effects, discard result.
+                for arg in args {
+                    self.eval(arg)?;
                 }
                 Ok(Flow::Next)
             }
@@ -1230,7 +1281,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 other => return Ok(other),
                             }
                         }
-                        match self.exec_lines(body_start, next, false)? {
+                        match self.exec_lines(body_start, next, true)? {
                             Flow::Next => {}
                             other => return Ok(other),
                         }
@@ -1244,7 +1295,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             other => return Ok(other),
                         }
                     }
-                    match self.exec_lines(body_start, next, false)? {
+                    match self.exec_lines(body_start, next, true)? {
                         Flow::Next => {}
                         other => return Ok(other),
                     }
@@ -1482,12 +1533,28 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             (line_index + 1, else_index.unwrap_or(end_index))
         } else {
             match else_index {
-                Some(index) => (index + 1, end_index),
+                Some(index) => {
+                    // ELSE IF on the else line: evaluate its condition
+                    // in turn (recursing for block form, which shares
+                    // this construct's ENDIF).
+                    let nested =
+                        self.program.lines[index]
+                            .statements
+                            .iter()
+                            .find_map(|s| match s {
+                                Stmt::ElseWithIf(inner) => Some((**inner).clone()),
+                                _ => None,
+                            });
+                    if let Some(inner) = nested {
+                        return self.exec_else_if(&inner, index, end_index);
+                    }
+                    (index + 1, end_index)
+                }
                 None => (end_index, end_index),
             }
         };
         if branch.0 < branch.1 {
-            match self.exec_lines(branch.0, branch.1, false)? {
+            match self.exec_lines(branch.0, branch.1, true)? {
                 Flow::Next => {}
                 other => return Ok(other),
             }
@@ -1498,14 +1565,46 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
+    fn exec_else_if(&mut self, inner: &Stmt, else_index: usize, end_index: usize) -> Result<Flow> {
+        match inner {
+            Stmt::IfBlock { cond } => self.exec_if_block(cond, else_index),
+            other => match self.exec_stmt(other, else_index)? {
+                Flow::Next => match self.program.line_number(end_index + 1) {
+                    Some(line) => Ok(Flow::Goto(line)),
+                    None => Ok(Flow::End),
+                },
+                flow => Ok(flow),
+            },
+        }
+    }
+
     fn find_if_parts(&self, start: usize) -> Result<(Option<usize>, usize)> {
-        let mut depth = 0i32;
+        // Called on an ELSE IF line itself: its inner IF is the subject
+        // and the shared ENDIF closes it, so start at depth 1.
+        let mut depth = if self.program.lines.get(start).is_some_and(|line| {
+            line.statements
+                .iter()
+                .any(|s| matches!(s, Stmt::ElseWithIf(_)))
+        }) {
+            1
+        } else {
+            0
+        };
         let mut else_index = None;
         for (index, line) in self.program.lines.iter().enumerate().skip(start) {
             for stmt in &line.statements {
                 match stmt {
                     Stmt::IfBlock { .. } => depth += 1,
-                    Stmt::Else if depth == 1 => else_index = Some(index),
+                    Stmt::ElseWithIf(_) if depth == 1 => {
+                        if index != start && else_index.is_none() {
+                            else_index = Some(index);
+                        }
+                    }
+                    Stmt::Else if depth == 1 => {
+                        if else_index.is_none() {
+                            else_index = Some(index);
+                        }
+                    }
                     Stmt::EndIf => {
                         depth -= 1;
                         if depth == 0 {
@@ -1700,7 +1799,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 break;
             }
             self.set_var(var, Value::Num(value))?;
-            match self.exec_lines(line_index + 1, next_index, false)? {
+            match self.exec_lines(line_index + 1, next_index, true)? {
                 Flow::Next => {}
                 Flow::Exit(kind) if kind == "FOR" => break,
                 other => return Ok(other),
@@ -1717,7 +1816,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn exec_while(&mut self, cond: &Expr, line_index: usize) -> Result<Flow> {
         let end_index = self.find_matching(line_index, "ENDWHILE")?;
         while self.eval(cond)?.truthy() {
-            match self.exec_lines(line_index + 1, end_index, false)? {
+            match self.exec_lines(line_index + 1, end_index, true)? {
                 Flow::Next => {}
                 Flow::Exit(kind) if kind == "WHILE" => break,
                 other => return Ok(other),
@@ -1737,7 +1836,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             _ => return Err(BasicError::new("Mistake")),
         };
         loop {
-            match self.exec_lines(line_index + 1, until_index, false)? {
+            match self.exec_lines(line_index + 1, until_index, true)? {
                 Flow::Next => {}
                 Flow::Exit(kind) if kind == "REPEAT" => break,
                 other => return Ok(other),
@@ -1994,6 +2093,15 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let addr = self.eval(&args[0])?.as_int()?;
             return Ok(Value::Num(self.run_native_code(addr)? as f64));
         }
+        if upper == "EOF#" && args.len() == 1 {
+            let handle = u32::try_from(self.eval(&args[0])?.as_int()?)
+                .map_err(|_| BasicError::new("Bad channel"))?;
+            return Ok(Value::Num(if self.files.is_eof(handle) {
+                -1.0
+            } else {
+                0.0
+            }));
+        }
         if upper == "EVAL" && args.len() == 1 {
             let text = self.eval(&args[0])?.as_str();
             let expr = parse_expression(&text)?;
@@ -2018,6 +2126,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         match upper.as_str() {
             "ABS" => one_num(&values, f64::abs),
+            // Host hardware bridge: no backend in the Rust port yet.
+            "HW" => Ok(Value::Num(0.0)),
             "INT" => one_num(&values, trunc_f64),
             "SGN" => {
                 let n = values
@@ -2160,11 +2270,15 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             "VAL" => {
                 let s = one_str(&values)?;
-                Ok(Value::Num(
-                    s.trim()
-                        .parse::<f64>()
-                        .map_err(|_| BasicError::new("Type mismatch"))?,
-                ))
+                // Original semantics: whole-string float parse, 0 on
+                // any failure (including non-finite results).
+                let n = s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                Ok(Value::Num(n))
             }
             "INSTR" => {
                 let haystack = one_str(&values)?;
@@ -2396,9 +2510,8 @@ pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
     let source = std::fs::read_to_string(path)
         .map_err(|error| BasicError::new(format!("Cannot load {:?}: {}", path, error)))?;
     let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let mut stack = Vec::new();
-    let expanded = crate::library::expand_library_source(&source, base, &mut stack)?;
-    let program = crate::parser::parse_program(&expanded)?;
+    let program = crate::parser::parse_program(&source)?;
+    let program = crate::library::merge_library_program(program, base)?;
     let program = crate::library::merge_use_program(program, base)?;
     run_program(&program, input)
 }

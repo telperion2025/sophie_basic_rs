@@ -79,6 +79,9 @@ pub enum Stmt {
         cond: Expr,
     },
     Else,
+    /// `ELSE IF ...` line: an else branch whose first statement is a
+    /// nested IF (block or inline) sharing the outer ENDIF.
+    ElseWithIf(Box<Stmt>),
     EndIf,
     Exit(String),
     For {
@@ -104,6 +107,16 @@ pub enum Stmt {
         names: Vec<String>,
     },
     CloseHash(Expr),
+    /// Host hardware bridge call as a statement: `HW handle, "cmd", ...`
+    /// (expression form `HW(...)` is an ordinary call). The Rust port
+    /// has no hardware backend yet: arguments are evaluated for their
+    /// effects/errors and the result discarded (expression form
+    /// returns 0).
+    HwCall(Vec<Expr>),
+    LineInput {
+        channel: Option<Box<Expr>>,
+        targets: Vec<(String, Vec<Expr>)>,
+    },
     Def {
         name: String,
         params: Vec<String>,

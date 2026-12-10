@@ -39,6 +39,10 @@ pub trait FileIO {
     fn write(&mut self, handle: u32, bytes: &[u8]) -> Result<(), FileError>;
     /// Returns the next line including any terminator, or `Ok(None)` at EOF.
     fn read_line(&mut self, handle: u32) -> Result<Option<String>, FileError>;
+    /// Whether the handle is positioned at end-of-file (for `EOF#`).
+    fn is_eof(&mut self, _handle: u32) -> bool {
+        false
+    }
     /// Closes a handle; returns whether it was open.
     fn close(&mut self, handle: u32) -> bool;
     fn close_all(&mut self);

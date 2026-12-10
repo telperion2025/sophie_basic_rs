@@ -86,7 +86,9 @@ pub fn parse_program(source: &str) -> Result<Program> {
             continue;
         }
         let tokens = lex_line(body)?;
-        if tokens.is_empty() {
+        if tokens.is_empty() || (tokens.len() == 1 && matches!(tokens[0], Token::Number(_))) {
+            // Empty line, or a bare number with no statement (tolerated
+            // by the original parser; occurs in shipped libraries).
             map.insert(number, vec![Stmt::Nop]);
             continue;
         }
@@ -98,7 +100,7 @@ pub fn parse_program(source: &str) -> Result<Program> {
         } else {
             let mut out = Vec::new();
             for group in split_on_colon(&tokens) {
-                if group.is_empty() {
+                if group.is_empty() || (group.len() == 1 && matches!(group[0], Token::Number(_))) {
                     continue;
                 }
                 out.push(parse_statement(&group).map_err(|e| at_line(e, number))?);
@@ -179,7 +181,13 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "ERROR" => parse_error(tokens),
         "LOCAL" => parse_local(tokens, false),
         "PRIVATE" => parse_local(tokens, true),
-        "ELSE" => Ok(Stmt::Else),
+        "ELSE" => {
+            if tokens.get(1).is_some_and(|t| t.is_ident("IF")) {
+                Ok(Stmt::ElseWithIf(Box::new(parse_if(&tokens[1..])?)))
+            } else {
+                Ok(Stmt::Else)
+            }
+        }
         "ENDIF" => Ok(Stmt::EndIf),
         "EXIT" => {
             let kind = tokens
@@ -205,6 +213,8 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "STOP" => Ok(Stmt::Stop),
         "DIM" => parse_dim(&tokens[1..]),
         "INPUT" => parse_input(&tokens[1..]),
+        "HW" => parse_hw_call(tokens),
+        "LINE" => parse_line_input(tokens),
         "CLOSE" => parse_close(&tokens[1..]),
         "CPU" => parse_cpu(tokens),
         "CALL" => Ok(Stmt::Call(parse_all_expr(&tokens[1..])?)),
@@ -802,6 +812,84 @@ fn parse_dim(tokens: &[Token]) -> Result<Stmt> {
     Ok(Stmt::Dim(defs))
 }
 
+fn parse_line_input(tokens: &[Token]) -> Result<Stmt> {
+    // LINE INPUT [prompt;] var$  /  LINE INPUT#channel, var$
+    // Anything else starting with LINE keeps the previous behaviour.
+    if !tokens.get(1).is_some_and(|t| t.is_ident("INPUT")) {
+        return parse_assignment(tokens);
+    }
+    let mut parser = Parser::new(&tokens[2..]);
+    let channel = if parser.accept_sym('#') {
+        let channel = parser.parse_expr()?;
+        parser.accept_sym(',');
+        Some(Box::new(channel))
+    } else {
+        None
+    };
+    let mut targets = Vec::new();
+    while !parser.eof() {
+        if let Some(Token::Str(_)) = parser.peek() {
+            parser.pos += 1;
+            parser.accept_sym(';');
+            continue;
+        }
+        if parser.accept_sym(',') || parser.accept_sym(';') {
+            continue;
+        }
+        let name = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        let mut indices = Vec::new();
+        if parser.accept_sym('(') {
+            loop {
+                indices.push(parser.parse_expr()?);
+                if parser.accept_sym(',') {
+                    continue;
+                }
+                parser.expect_sym(')')?;
+                break;
+            }
+        }
+        targets.push((name, indices));
+        if !parser.accept_sym(',') {
+            break;
+        }
+    }
+    if targets.is_empty() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(Stmt::LineInput { channel, targets })
+}
+
+fn parse_hw_call(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    let mut args = Vec::new();
+    if parser.accept_sym('(') {
+        if !parser.accept_sym(')') {
+            loop {
+                args.push(parser.parse_expr()?);
+                if parser.accept_sym(',') {
+                    continue;
+                }
+                parser.expect_sym(')')?;
+                break;
+            }
+        }
+    } else {
+        loop {
+            args.push(parser.parse_expr()?);
+            if !parser.accept_sym(',') {
+                break;
+            }
+        }
+    }
+    if args.is_empty() {
+        return Err(BasicError::new("Mistake"));
+    }
+    Ok(Stmt::HwCall(args))
+}
+
 fn parse_input(tokens: &[Token]) -> Result<Stmt> {
     let mut parser = Parser::new(tokens);
     let hash = parser.accept_sym('#');
@@ -1096,6 +1184,11 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => {
                 self.pos += 1;
                 let mut upper = name.to_ascii_uppercase();
+                if upper == "EOF" && self.peek().is_some_and(|t| t.is_sym('#')) {
+                    self.pos += 1;
+                    let channel = self.parse_atom()?;
+                    return Ok(Expr::Call("EOF#".to_string(), vec![channel]));
+                }
                 if upper == "FN" {
                     let next = self
                         .next_ident()

@@ -81,8 +81,160 @@ fn unquote(text: &str) -> String {
 use crate::ast::{CaseTest, Expr, Stmt};
 use crate::parser::{parse_program, Line, Program};
 
+/// Shifts all line numbers in `program` by `shift`, rewriting
+/// GOTO/GOSUB/RESTORE line references that point inside the program.
+/// Used so merged libraries never collide with main-program lines
+/// (the parser deduplicates by line number).
+/// Shift needed to merge `library` without collisions: 0 when no
+/// library line number is already taken (preserving main->library
+/// line references), else enough to lift it above everything seen.
+fn collision_shift(
+    library: &Program,
+    taken: &std::collections::HashSet<u32>,
+    existing_max: u32,
+) -> u32 {
+    if library
+        .lines
+        .iter()
+        .any(|line| taken.contains(&line.number))
+    {
+        existing_max.saturating_add(1000)
+    } else {
+        0
+    }
+}
+
+fn renumber_program(program: &mut Program, shift: u32) {
+    if shift == 0 {
+        return;
+    }
+    let numbers: std::collections::HashSet<u32> =
+        program.lines.iter().map(|line| line.number).collect();
+    for line in &mut program.lines {
+        line.number = line.number.saturating_add(shift);
+        for stmt in &mut line.statements {
+            renumber_stmt(stmt, &numbers, shift);
+        }
+    }
+}
+
+fn renumber_stmt(stmt: &mut Stmt, numbers: &std::collections::HashSet<u32>, shift: u32) {
+    match stmt {
+        Stmt::Goto(n) | Stmt::Gosub(n) => {
+            if numbers.contains(n) {
+                *n = n.saturating_add(shift);
+            }
+        }
+        Stmt::Restore(Some(Expr::Number(value))) => {
+            if value.fract() == 0.0 && *value >= 0.0 && numbers.contains(&(*value as u32)) {
+                *value += shift as f64;
+            }
+        }
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for nested in then_body.iter_mut().chain(else_body.iter_mut()) {
+                renumber_stmt(nested, numbers, shift);
+            }
+        }
+        Stmt::When { body, .. } | Stmt::Otherwise { body } => {
+            for nested in body.iter_mut() {
+                renumber_stmt(nested, numbers, shift);
+            }
+        }
+        Stmt::OnError { handler, .. } => {
+            for nested in handler.iter_mut() {
+                renumber_stmt(nested, numbers, shift);
+            }
+        }
+        Stmt::ElseWithIf(inner) => renumber_stmt(inner, numbers, shift),
+        _ => {}
+    }
+}
+
+fn load_program_file(path: &Path, what: &str) -> Result<Program> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| BasicError::new(format!("Cannot load {what} {path:?}: {error}")))?;
+    parse_program(&text)
+}
+
+pub fn merge_library_program(program: Program, base: &Path) -> Result<Program> {
+    let mut stack = Vec::new();
+    merge_library_program_inner(program, base, &mut stack)
+}
+
+fn merge_library_program_inner(
+    mut program: Program,
+    base: &Path,
+    stack: &mut Vec<PathBuf>,
+) -> Result<Program> {
+    let mut extra: Vec<Line> = Vec::new();
+    let mut existing_max = program
+        .lines
+        .iter()
+        .map(|line| line.number)
+        .max()
+        .unwrap_or(0);
+    let mut taken: std::collections::HashSet<u32> =
+        program.lines.iter().map(|line| line.number).collect();
+    for line in &mut program.lines {
+        let mut kept = Vec::new();
+        for stmt in std::mem::take(&mut line.statements) {
+            match stmt {
+                Stmt::Library(path) => {
+                    let path = if Path::new(&path).is_absolute() {
+                        PathBuf::from(&path)
+                    } else {
+                        base.join(&path)
+                    };
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if stack.contains(&canonical) {
+                        return Err(BasicError::new(format!("LIBRARY cycle: {path:?}")));
+                    }
+                    let library_base = path.parent().unwrap_or_else(|| Path::new("."));
+                    let mut library = load_program_file(&path, "library")?;
+                    stack.push(canonical);
+                    library = merge_library_program_inner(library, library_base, stack)?;
+                    stack.pop();
+                    let shift = collision_shift(&library, &taken, existing_max);
+                    renumber_program(&mut library, shift);
+                    for line in &library.lines {
+                        taken.insert(line.number);
+                        existing_max = existing_max.max(line.number);
+                    }
+                    extra.extend(library.lines);
+                }
+                other => kept.push(other),
+            }
+        }
+        line.statements = kept;
+    }
+    program.lines.retain(|line| !line.statements.is_empty());
+    program.lines.extend(extra);
+    program.lines.sort_by_key(|line| line.number);
+    for pair in program.lines.windows(2) {
+        if pair[0].number == pair[1].number {
+            return Err(BasicError::new(format!(
+                "LIBRARY line number collision at {}",
+                pair[0].number
+            )));
+        }
+    }
+    Ok(program)
+}
+
 pub fn merge_use_program(mut program: Program, base: &Path) -> Result<Program> {
     let mut extra = Vec::new();
+    let mut existing_max = program
+        .lines
+        .iter()
+        .map(|line| line.number)
+        .max()
+        .unwrap_or(0);
+    let mut taken: std::collections::HashSet<u32> =
+        program.lines.iter().map(|line| line.number).collect();
     for line in &mut program.lines {
         let mut kept = Vec::new();
         for stmt in std::mem::take(&mut line.statements) {
@@ -93,16 +245,18 @@ pub fn merge_use_program(mut program: Program, base: &Path) -> Result<Program> {
                     } else {
                         base.join(&path)
                     };
-                    let text = std::fs::read_to_string(&path).map_err(|error| {
-                        BasicError::new(format!("Cannot load USE {:?}: {}", path, error))
-                    })?;
                     let library_base = path.parent().unwrap_or_else(|| Path::new("."));
-                    let mut stack = Vec::new();
-                    let expanded = expand_library_source(&text, library_base, &mut stack)?;
-                    let library = parse_program(&expanded)?;
-                    let library =
+                    let mut library = load_program_file(&path, "USE")?;
+                    library = merge_library_program(library, library_base)?;
+                    let mut library =
                         prefix_program(library, &format!("{}_", alias.to_ascii_uppercase()))?;
-                    let library = merge_use_program(library, library_base)?;
+                    library = merge_use_program(library, library_base)?;
+                    let shift = collision_shift(&library, &taken, existing_max);
+                    renumber_program(&mut library, shift);
+                    for line in &library.lines {
+                        taken.insert(line.number);
+                        existing_max = existing_max.max(line.number);
+                    }
                     extra.extend(library.lines);
                 }
                 other => kept.push(other),
@@ -142,6 +296,20 @@ fn prefix_program(mut program: Program, prefix: &str) -> Result<Program> {
     Ok(program)
 }
 
+/// Def/call name with the one-word FN/PROC prefix stripped (parser
+/// stores def names bare; expression calls keep e.g. `FNSM_ALLOC`).
+fn bare_call_name(name: &str) -> String {
+    let upper = name.to_ascii_uppercase();
+    for prefix in ["PROC", "FN"] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    upper
+}
+
 fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
     match stmt {
         Stmt::Def {
@@ -161,8 +329,11 @@ fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
             }
         }
         Stmt::ProcCall { name, args, .. } => {
-            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                *name = format!("{}{}", prefix, name);
+            if names
+                .iter()
+                .any(|n| bare_call_name(n) == bare_call_name(name))
+            {
+                *name = format!("{}{}", prefix, bare_call_name(name));
             }
             for arg in args {
                 rename_expr(arg, names, prefix)?;
@@ -212,6 +383,12 @@ fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
                 rename_stmt(nested, names, prefix)?;
             }
         }
+        Stmt::ElseWithIf(inner) => rename_stmt(inner, names, prefix)?,
+        Stmt::HwCall(args) => {
+            for arg in args {
+                rename_expr(arg, names, prefix)?;
+            }
+        }
         Stmt::Error { code, message } => {
             if let Some(code) = code {
                 rename_expr(code, names, prefix)?;
@@ -253,8 +430,11 @@ fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
 fn rename_expr(expr: &mut Expr, names: &[String], prefix: &str) -> Result<()> {
     match expr {
         Expr::Call(name, args) => {
-            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                *name = format!("{}{}", prefix, name);
+            if names
+                .iter()
+                .any(|n| bare_call_name(n) == bare_call_name(name))
+            {
+                *name = format!("{}{}", prefix, bare_call_name(name));
             }
             for arg in args {
                 rename_expr(arg, names, prefix)?;
