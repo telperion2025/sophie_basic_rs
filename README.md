@@ -61,8 +61,8 @@ Not yet implemented:
 - events, graphics, sound
 - full native ARM ABI: string params/ops, more output-parameter forms
 - float formatting
-- CPU cabinet / emulation backends beyond the 6502/Z80/8086 cores (`ARM` emulation)
-- inline assembler beyond the 6502/Z80/8086 subsets (`ASM`/`CPU`/`?&`/`!&` hosted support exists for those three CPUs only; native-ARM `CALL`/`USR` take a runtime address and branch to it with genuine machine code)
+- CPU cabinet / emulation backends beyond the retained 6502/Z80/8086/ARMv1-3 subset cores
+- inline assembler beyond the 6502/Z80/8086/ARM subsets (`ASM`/`CPU`/`?&`/`!&` hosted support exists for those CPUs; native-ARM `CALL`/`USR` take a runtime address and branch to it with genuine machine code)
 - SOPHIE libraries
 - REPL
 - `no_std` / baremetal platform layer
@@ -137,7 +137,8 @@ the `framebuffer` example runs an interpreted BASIC program on it
 (`FB-OK` over the UART when the program ends);
 `src/platform.rs` defines the console/file traits forming the platform
 boundary, `src/cpu.rs` defines the CPU emulation trait with MOS 6502,
-Z80, and 8086 cores for non-ARM targets, and the interpreter runtime is
+Z80, 8086, and classic ARM cores for the retained (emulated) targets,
+and the interpreter runtime is
 generic over its console backend (`Runtime::with_console_io`); the hosted
 runtime implements file I/O behind `FileIO` (`StdFiles`) and console I/O
 behind `ConsoleIO` (`QueueConsole`, an injected input queue plus

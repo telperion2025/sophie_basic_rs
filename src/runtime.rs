@@ -21,7 +21,9 @@ use alloc::{
 type HashMap<K, V> = BTreeMap<K, V>;
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
-use crate::cpu::{assemble_6502, assemble_8086, assemble_z80, Cpu, Mos6502, X86, Z80};
+use crate::cpu::{
+    assemble_6502, assemble_8086, assemble_arm, assemble_z80, Arm, Cpu, Mos6502, X86, Z80,
+};
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::platform::{ConsoleIO, FileError, FileIO};
@@ -577,6 +579,8 @@ enum AsmCpu {
     M6502,
     Z80,
     X86,
+    /// Classic ARM, version 1..3 (one shared 32-bit subset core).
+    Arm(u8),
 }
 
 pub struct Runtime<'a, C = QueueConsole> {
@@ -1054,22 +1058,36 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             Some(AsmCpu::M6502) => "6502",
                             Some(AsmCpu::Z80) => "Z80",
                             Some(AsmCpu::X86) => "8086",
+                            Some(AsmCpu::Arm(1)) => "ARMv1",
+                            Some(AsmCpu::Arm(2)) => "ARMv2",
+                            Some(AsmCpu::Arm(_)) => "ARMv3",
                             None => "none",
                         };
                         self.console.write(format!("CPU {current}\n").as_bytes());
                     }
                     Some(n) if n == "?" || n == "LIST" => {
-                        self.console.write(b"CPUs: 6502 Z80 8086\n");
+                        self.console
+                            .write(b"CPUs: 6502 8086 ARMv1 ARMv2 ARMv3 Z80\n");
                     }
                     Some(n) => match n {
                         "6502" | "6502A" => {
                             self.asm_cpu = Some(AsmCpu::M6502);
                         }
-                        "Z80" | "Z80A" => {
+                        "Z80" | "Z80A" | "Z800" | "Z180" | "Z280" | "EZ80" | "HD64180"
+                        | "Z80180" => {
                             self.asm_cpu = Some(AsmCpu::Z80);
                         }
-                        "8086" | "8088" => {
+                        "8086" | "8088" | "X86-16" | "X86_16" => {
                             self.asm_cpu = Some(AsmCpu::X86);
+                        }
+                        "ARM1" | "ARMV1" => {
+                            self.asm_cpu = Some(AsmCpu::Arm(1));
+                        }
+                        "ARM2" | "ARMV2" => {
+                            self.asm_cpu = Some(AsmCpu::Arm(2));
+                        }
+                        "ARM3" | "ARMV3" => {
+                            self.asm_cpu = Some(AsmCpu::Arm(3));
                         }
                         _ => return Err(BasicError::new("Bad CPU")),
                     },
@@ -1098,6 +1116,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     Some(AsmCpu::M6502) => assemble_6502(lines, target as u16),
                     Some(AsmCpu::Z80) => assemble_z80(lines, target as u16),
                     Some(AsmCpu::X86) => assemble_8086(lines, target as u16),
+                    Some(AsmCpu::Arm(_)) => assemble_arm(lines, target as u16),
                     None => unreachable!("checked above"),
                 }
                 .map_err(BasicError::new)?;
@@ -1776,7 +1795,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
-    fn run_native_code(&mut self, addr: i64) -> Result<u8> {
+    fn run_native_code(&mut self, addr: i64) -> Result<i64> {
         let Some(kind) = self.asm_cpu else {
             return Err(BasicError::new("No CPU selected"));
         };
@@ -1791,7 +1810,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 cpu.stack_push(0xFF);
                 cpu.stack_push(0xFE);
                 cpu.run(1_000_000);
-                let result = cpu.a;
+                let result = cpu.a as i64;
                 let mut mem = cpu.into_memory();
                 mem[0xFFFE] = saved;
                 self.mem = mem;
@@ -1804,7 +1823,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 cpu.stack_push(0xFF);
                 cpu.stack_push(0xFE);
                 cpu.run(1_000_000);
-                let result = cpu.a;
+                let result = cpu.a as i64;
                 let mut mem = cpu.into_memory();
                 mem[0xFFFE] = saved;
                 self.mem = mem;
@@ -1817,9 +1836,28 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 cpu.stack_push(0xFF);
                 cpu.stack_push(0xFE);
                 cpu.run(1_000_000);
-                let result = cpu.ax as u8;
+                let result = cpu.ax as u8 as i64;
                 let mut mem = cpu.into_memory();
                 mem[0xFFFE] = saved;
+                self.mem = mem;
+                result
+            }
+            AsmCpu::Arm(_) => {
+                let mut cpu = Arm::with_memory(memory, addr as u16);
+                // LR already holds the sentinel (0xFFFFFFF0); also plant
+                // a SWI word at the wrapped sentinel address 0xFFF0 so
+                // either return path halts. Bytes restored afterwards.
+                let mut saved = [0u8; 4];
+                for (i, slot) in saved.iter_mut().enumerate() {
+                    *slot = cpu.read(0xFFF0 + i as u16);
+                }
+                for (i, byte) in [0x00u8, 0x00, 0x00, 0xEF].iter().enumerate() {
+                    cpu.write(0xFFF0 + i as u16, *byte); // SWI 0
+                }
+                cpu.run(1_000_000);
+                let result = cpu.r[0] as u32 as i64;
+                let mut mem = cpu.into_memory();
+                mem[0xFFF0..0xFFF4].copy_from_slice(&saved);
                 self.mem = mem;
                 result
             }

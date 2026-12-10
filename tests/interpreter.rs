@@ -381,7 +381,7 @@ fn asm_labels_loop_z80() {
 #[test]
 fn cpu_z80_statement() {
     assert_eq!(run("10 CPU Z80\n20 CPU\n"), "CPU Z80\n");
-    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 Z80 8086\n");
+    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 8086 ARMv1 ARMv2 ARMv3 Z80\n");
 }
 
 #[test]
@@ -405,7 +405,34 @@ fn asm_and_call_8086() {
 #[test]
 fn cpu_8086_statement() {
     assert_eq!(run("10 CPU 8086\n20 CPU\n"), "CPU 8086\n");
-    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 Z80 8086\n");
+    assert_eq!(run("10 CPU ?\n"), "CPUs: 6502 8086 ARMv1 ARMv2 ARMv3 Z80\n");
+}
+
+#[test]
+fn asm_and_call_arm() {
+    let source = r#"
+10 CPU ARM3
+20 C=P%
+30 ASM
+40 MOV R1,#0x1000
+50 MOV R0,#65
+60 STR R0,[R1]
+70 MOV PC,LR
+80 ENDASM
+90 CALL C
+100 PRINT ?&1000
+110 PRINT USR(C)
+120 END
+"#;
+    assert_eq!(run(source), "        65\n        65\n");
+}
+
+#[test]
+fn cpu_arm_statement() {
+    assert_eq!(run("10 CPU ARMv3\n20 CPU\n"), "CPU ARMv3\n");
+    assert_eq!(run("10 CPU ARM1\n20 CPU\n"), "CPU ARMv1\n");
+    assert_eq!(run("10 CPU ARM2\n20 CPU\n"), "CPU ARMv2\n");
+    assert!(run_source("10 CPU ARM\n", Vec::new()).is_err());
 }
 
 #[test]

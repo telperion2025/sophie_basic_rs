@@ -1,11 +1,14 @@
-//! CPU emulation boundary for non-ARM targets.
+//! CPU emulation boundary for the non-native targets.
 //!
-//! The native compiler emits genuine ARM32/AArch64 machine code; every other
-//! CPU is reached only through emulation behind this trait. This module
-//! provides the boundary plus MOS 6502, Z80 and 8086 cores (6502 binary
-//! arithmetic only: decimal mode executes as binary, matching the integer
-//! model elsewhere; 8086 segment physical addresses wrap into the 64 KiB
-//! flat memory).
+//! The native compiler emits genuine ARM32/AArch64 machine code; the
+//! retained SOPHIE CPUs are reached only through emulation behind this
+//! trait. This module provides the boundary plus MOS 6502, Z80, 8086
+//! and classic ARM (ARMv1/v2/v3-era, 32-bit model) cores with matching
+//! assembler subsets (6502 binary arithmetic only: decimal mode
+//! executes as binary, matching the integer model elsewhere; 8086
+//! segment physical addresses wrap into the 64 KiB flat memory; ARM
+//! addresses likewise wrap at 16 bits and 26-bit legacy PC masking is
+//! not modelled).
 
 use alloc::string::{String, ToString};
 
@@ -4419,6 +4422,1884 @@ pub fn assemble_8086(
     Ok(out)
 }
 
+// ---- ARM (classic 32-bit subset) ----
+
+/// Link-register sentinel: execution stops when PC reaches it
+/// (`MOV PC,LR` return path, mirroring the Python cabinet).
+pub const ARM_SENTINEL: u32 = 0xFFFF_FFF0;
+
+/// Classic ARM core (ARMv1/v2/v3-era instruction set, 32-bit model):
+/// data processing with all shift forms, MUL/MLA/MLS and long
+/// multiplies, word/byte/halfword/signed load-store, SWP, LDM/STM,
+/// MRS/MSR, MOVW/MOVT, CLZ/REV/RBIT, UDIV/SDIV, BX/BLX. Memory is a
+/// flat 64 KiB image (addresses wrap at 16 bits, like the 8086 core).
+/// 26-bit legacy PC masking of ARMv1/v2 is not modelled; unimplemented
+/// encodings halt execution. Reset state: R13 = 0x1000,
+/// R14 = ARM_SENTINEL, CPSR = 0x10 (USR mode, flags clear).
+#[derive(Debug)]
+pub struct Arm {
+    pub r: [u32; 16],
+    cpsr: u32,
+    spsr: u32,
+    halted: bool,
+    memory: alloc::vec::Vec<u8>,
+}
+
+impl Default for Arm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Arm {
+    pub fn new() -> Self {
+        let mut r = [0u32; 16];
+        r[13] = 0x1000;
+        r[14] = ARM_SENTINEL;
+        Self {
+            r,
+            cpsr: 0x10,
+            spsr: 0,
+            halted: false,
+            memory: alloc::vec![0; 65536],
+        }
+    }
+
+    pub fn with_memory(memory: alloc::vec::Vec<u8>, pc: u16) -> Self {
+        let mut cpu = Self::new();
+        cpu.memory = memory;
+        cpu.r[15] = pc as u32;
+        cpu
+    }
+
+    pub fn into_memory(self) -> alloc::vec::Vec<u8> {
+        self.memory
+    }
+
+    pub fn set_pc(&mut self, pc: u16) {
+        self.r[15] = pc as u32;
+    }
+
+    fn read_byte(&self, addr: u32) -> u8 {
+        self.memory[(addr & 0xFFFF) as usize]
+    }
+
+    fn write_byte(&mut self, addr: u32, value: u8) {
+        self.memory[(addr & 0xFFFF) as usize] = value;
+    }
+
+    fn read_word(&self, addr: u32) -> u32 {
+        let a = addr & 0xFFFF;
+        let b = |i: u32| self.memory[((a + i) & 0xFFFF) as usize] as u32;
+        b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24)
+    }
+
+    fn write_word(&mut self, addr: u32, value: u32) {
+        let a = addr & 0xFFFF;
+        for i in 0..4u32 {
+            self.memory[((a + i) & 0xFFFF) as usize] = (value >> (8 * i)) as u8;
+        }
+    }
+
+    fn flag_n(&self) -> bool {
+        self.cpsr & 0x8000_0000 != 0
+    }
+    fn flag_z(&self) -> bool {
+        self.cpsr & 0x4000_0000 != 0
+    }
+    fn flag_c(&self) -> bool {
+        self.cpsr & 0x2000_0000 != 0
+    }
+    fn flag_v(&self) -> bool {
+        self.cpsr & 0x1000_0000 != 0
+    }
+
+    fn set_flag_bits(
+        &mut self,
+        n: Option<bool>,
+        z: Option<bool>,
+        c: Option<bool>,
+        v: Option<bool>,
+    ) {
+        let mut mask = 0u32;
+        let mut apply = |bit: u32, value: Option<bool>| {
+            if let Some(value) = value {
+                mask |= bit;
+                if value {
+                    self.cpsr |= bit;
+                } else {
+                    self.cpsr &= !bit;
+                }
+            }
+        };
+        apply(0x8000_0000, n);
+        apply(0x4000_0000, z);
+        apply(0x2000_0000, c);
+        apply(0x1000_0000, v);
+        let _ = mask;
+    }
+
+    fn set_nz(&mut self, result: u32) {
+        self.set_flag_bits(
+            Some(result & 0x8000_0000 != 0),
+            Some(result == 0),
+            None,
+            None,
+        );
+    }
+
+    fn cond_true(&self, cond: u32) -> bool {
+        let (n, z, c, v) = (self.flag_n(), self.flag_z(), self.flag_c(), self.flag_v());
+        match cond & 0xF {
+            0x0 => z,
+            0x1 => !z,
+            0x2 => c,
+            0x3 => !c,
+            0x4 => n,
+            0x5 => !n,
+            0x6 => v,
+            0x7 => !v,
+            0x8 => c && !z,
+            0x9 => !c || z,
+            0xA => n == v,
+            0xB => n != v,
+            0xC => !z && n == v,
+            0xD => z || n != v,
+            0xE => true,
+            _ => false,
+        }
+    }
+
+    /// Register read during execution: R15 reads as (address of the
+    /// instruction being executed) + 8, since r[15] was pre-incremented
+    /// past the fetched instruction.
+    fn get_reg(&self, index: u32) -> u32 {
+        if index == 15 {
+            self.r[15].wrapping_add(4)
+        } else {
+            self.r[index as usize]
+        }
+    }
+
+    fn set_reg(&mut self, index: u32, value: u32) {
+        self.r[index as usize] = value;
+    }
+
+    fn shift_value(&self, value: u32, typ: u32, amount: u32, imm_form: bool) -> (u32, bool) {
+        let carry = self.flag_c();
+        match typ {
+            0 => {
+                // LSL
+                if amount == 0 {
+                    (value, carry)
+                } else if amount < 32 {
+                    (value << amount, (value >> (32 - amount)) & 1 != 0)
+                } else if amount == 32 {
+                    (0, value & 1 != 0)
+                } else {
+                    (0, false)
+                }
+            }
+            1 => {
+                // LSR
+                if amount == 0 {
+                    if imm_form {
+                        (0, value & 0x8000_0000 != 0)
+                    } else {
+                        (value, carry)
+                    }
+                } else if amount < 32 {
+                    (value >> amount, (value >> (amount - 1)) & 1 != 0)
+                } else if amount == 32 {
+                    (0, value & 0x8000_0000 != 0)
+                } else {
+                    (0, false)
+                }
+            }
+            2 => {
+                // ASR
+                let signed = value as i32;
+                if amount == 0 && imm_form {
+                    (if signed < 0 { 0xFFFF_FFFF } else { 0 }, signed < 0)
+                } else if amount == 0 {
+                    (value, carry)
+                } else if amount >= 32 {
+                    (if signed < 0 { 0xFFFF_FFFF } else { 0 }, signed < 0)
+                } else {
+                    ((signed >> amount) as u32, (signed >> (amount - 1)) & 1 != 0)
+                }
+            }
+            _ => {
+                // ROR / RRX (imm_form with amount 0 encodes RRX)
+                if amount == 0 {
+                    if imm_form {
+                        ((carry as u32) << 31 | (value >> 1), value & 1 != 0)
+                    } else {
+                        (value, carry)
+                    }
+                } else {
+                    (
+                        value.rotate_right(amount & 31),
+                        (value >> ((amount - 1) & 31)) & 1 != 0,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Operand2 field of a data-processing instruction: (value, carry).
+    fn operand2(&self, instr: u32) -> (u32, bool) {
+        if instr & 0x0200_0000 != 0 {
+            // Immediate: 8-bit value rotated right by 2*rot.
+            let imm8 = instr & 0xFF;
+            let rot = (instr >> 8) & 0xF;
+            let value = imm8.rotate_right(rot * 2);
+            let carry = if rot == 0 {
+                self.flag_c()
+            } else {
+                value & 0x8000_0000 != 0
+            };
+            (value, carry)
+        } else {
+            let rm = self.get_reg(instr & 0xF);
+            let typ = (instr >> 5) & 0x3;
+            if instr & 0x10 != 0 {
+                // Register-specified shift.
+                let amount = self.get_reg((instr >> 8) & 0xF) & 0xFF;
+                self.shift_value(rm, typ, amount, false)
+            } else {
+                let amount = (instr >> 7) & 0x1F;
+                self.shift_value(rm, typ, amount, true)
+            }
+        }
+    }
+
+    fn exec_dp(&mut self, instr: u32) {
+        let opcode = (instr >> 21) & 0xF;
+        let s_flag = instr & 0x0010_0000 != 0;
+        let rn = (instr >> 16) & 0xF;
+        let rd = (instr >> 12) & 0xF;
+        let (op2, sh_carry) = self.operand2(instr);
+        let a = self.get_reg(rn);
+        let carry_in = self.flag_c();
+        let is_test = matches!(opcode, 8..=11);
+        let (result, carry, overflow): (u32, Option<bool>, Option<bool>) = match opcode {
+            0 | 8 => (a & op2, Some(sh_carry), None), // AND / TST
+            1 | 9 => (a ^ op2, Some(sh_carry), None), // EOR / TEQ
+            2 | 10 => {
+                // SUB / CMP
+                let diff = a as i64 - op2 as i64;
+                (
+                    diff as u32,
+                    Some(diff >= 0),
+                    Some(!(i32::MIN as i64..=i32::MAX as i64).contains(&diff)),
+                )
+            }
+            3 => {
+                // RSB
+                let diff = op2 as i64 - a as i64;
+                (
+                    diff as u32,
+                    Some(diff >= 0),
+                    Some(!(i32::MIN as i64..=i32::MAX as i64).contains(&diff)),
+                )
+            }
+            4 | 11 => {
+                // ADD / CMN
+                let sum = a as u64 + op2 as u64;
+                let signed = a as i32 as i64 + op2 as i32 as i64;
+                (
+                    sum as u32,
+                    Some(sum > 0xFFFF_FFFF),
+                    Some(!(i32::MIN as i64..=i32::MAX as i64).contains(&signed)),
+                )
+            }
+            5 => {
+                // ADC
+                let sum = a as u64 + op2 as u64 + carry_in as u64;
+                let signed = a as i32 as i64 + op2 as i32 as i64 + carry_in as i64;
+                (
+                    sum as u32,
+                    Some(sum > 0xFFFF_FFFF),
+                    Some(!(i32::MIN as i64..=i32::MAX as i64).contains(&signed)),
+                )
+            }
+            6 => {
+                // SBC: a - op2 - (1 - C)
+                let borrow = (!carry_in) as i64;
+                let diff = a as i64 - op2 as i64 - borrow;
+                (
+                    diff as u32,
+                    Some(diff >= 0),
+                    Some(!(i32::MIN as i64..=i32::MAX as i64).contains(&diff)),
+                )
+            }
+            7 => {
+                // RSC: op2 - a - (1 - C)
+                let borrow = (!carry_in) as i64;
+                let diff = op2 as i64 - a as i64 - borrow;
+                (
+                    diff as u32,
+                    Some(diff >= 0),
+                    Some(!(i32::MIN as i64..=i32::MAX as i64).contains(&diff)),
+                )
+            }
+            12 => (a | op2, Some(sh_carry), None),  // ORR
+            13 => (op2, Some(sh_carry), None),      // MOV
+            14 => (a & !op2, Some(sh_carry), None), // BIC
+            _ => (!op2, Some(sh_carry), None),      // MVN
+        };
+        if s_flag || is_test {
+            self.set_flag_bits(
+                Some(result & 0x8000_0000 != 0),
+                Some(result == 0),
+                carry,
+                overflow,
+            );
+        }
+        if !is_test {
+            self.set_reg(rd, result);
+        }
+    }
+
+    fn offset_value(&self, instr: u32, reg_offset: bool) -> u32 {
+        if reg_offset {
+            let rm = self.get_reg(instr & 0xF);
+            let typ = (instr >> 5) & 0x3;
+            let amount = (instr >> 7) & 0x1F;
+            self.shift_value(rm, typ, amount, true).0
+        } else {
+            instr & 0xFFF
+        }
+    }
+
+    fn exec_load_store(&mut self, instr: u32, instr_pc: u32) {
+        let load = instr & 0x0010_0000 != 0;
+        let byte = instr & 0x0040_0000 != 0;
+        let pre = instr & 0x0100_0000 != 0;
+        let up = instr & 0x0080_0000 != 0;
+        let wb = instr & 0x0020_0000 != 0;
+        let reg_offset = instr & 0x0200_0000 != 0;
+        let rn = (instr >> 16) & 0xF;
+        let rd = (instr >> 12) & 0xF;
+        let offset = self.offset_value(instr, reg_offset);
+        let base = self.get_reg(rn);
+        let addr = if pre {
+            if up {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            }
+        } else {
+            base
+        };
+        if load {
+            let value = if byte {
+                self.read_byte(addr) as u32
+            } else {
+                self.read_word(addr)
+            };
+            self.set_reg(rd, value);
+        } else {
+            let value = if rd == 15 {
+                instr_pc.wrapping_add(12)
+            } else {
+                self.get_reg(rd)
+            };
+            if byte {
+                self.write_byte(addr, value as u8);
+            } else {
+                self.write_word(addr, value);
+            }
+        }
+        if pre && wb {
+            self.set_reg(rn, addr);
+        } else if !pre {
+            let new_base = if up {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            };
+            self.set_reg(rn, new_base);
+        }
+    }
+
+    fn exec_extra_load_store(&mut self, instr: u32) {
+        let load = instr & 0x0010_0000 != 0;
+        let pre = instr & 0x0100_0000 != 0;
+        let up = instr & 0x0080_0000 != 0;
+        let imm_form = instr & 0x0040_0000 != 0;
+        let wb = instr & 0x0020_0000 != 0;
+        let rn = (instr >> 16) & 0xF;
+        let rd = (instr >> 12) & 0xF;
+        let hop = (instr >> 4) & 0xF;
+        let offset = if imm_form {
+            (((instr >> 8) & 0xF) << 4) | (instr & 0xF)
+        } else {
+            self.get_reg(instr & 0xF)
+        };
+        let base = self.get_reg(rn);
+        let addr = if pre {
+            if up {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            }
+        } else {
+            base
+        };
+        match hop {
+            0xB if load => {
+                let value = self.read_byte(addr) as u32
+                    | ((self.read_byte(addr.wrapping_add(1)) as u32) << 8);
+                self.set_reg(rd, value);
+            }
+            0xB => {
+                let value = self.get_reg(rd);
+                self.write_byte(addr, value as u8);
+                self.write_byte(addr.wrapping_add(1), (value >> 8) as u8);
+            }
+            0xD => {
+                let value = self.read_byte(addr) as i8 as i32 as u32;
+                self.set_reg(rd, value);
+            }
+            0xF => {
+                let half = self.read_byte(addr) as u32
+                    | ((self.read_byte(addr.wrapping_add(1)) as u32) << 8);
+                let value = half as u16 as i16 as i32 as u32;
+                self.set_reg(rd, value);
+            }
+            _ => {
+                self.halted = true;
+                return;
+            }
+        }
+        if pre && wb {
+            self.set_reg(rn, addr);
+        } else if !pre {
+            let new_base = if up {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            };
+            self.set_reg(rn, new_base);
+        }
+    }
+
+    fn exec_block_transfer(&mut self, instr: u32, instr_pc: u32) {
+        let load = instr & 0x0010_0000 != 0;
+        let pre = instr & 0x0100_0000 != 0;
+        let up = instr & 0x0080_0000 != 0;
+        let wb = instr & 0x0020_0000 != 0;
+        let rn = (instr >> 16) & 0xF;
+        let list = instr & 0xFFFF;
+        let count = list.count_ones();
+        if count == 0 {
+            self.halted = true;
+            return;
+        }
+        let base = self.get_reg(rn);
+        // First transfer address and direction by mode (P/U).
+        let (mut addr, step): (u32, i64) = match (pre, up) {
+            (false, true) => (base, 4),                  // IA
+            (true, true) => (base.wrapping_add(4), 4),   // IB
+            (false, false) => (base, -4),                // DA
+            (true, false) => (base.wrapping_sub(4), -4), // DB
+        };
+        for reg in 0..16u32 {
+            if list & (1 << reg) == 0 {
+                continue;
+            }
+            if load {
+                let value = self.read_word(addr);
+                self.set_reg(reg, value);
+            } else {
+                let value = if reg == 15 {
+                    instr_pc.wrapping_add(12)
+                } else {
+                    self.get_reg(reg)
+                };
+                self.write_word(addr, value);
+            }
+            addr = addr.wrapping_add(step as u32);
+        }
+        if wb && !(load && list & (1 << rn) != 0) {
+            let total = 4 * count;
+            let new_base = if up {
+                base.wrapping_add(total)
+            } else {
+                base.wrapping_sub(total)
+            };
+            self.set_reg(rn, new_base);
+        }
+    }
+
+    fn exec_multiply(&mut self, instr: u32) {
+        let s_flag = instr & 0x0010_0000 != 0;
+        let rd = (instr >> 16) & 0xF;
+        let rn = (instr >> 12) & 0xF;
+        let rs = (instr >> 8) & 0xF;
+        let rm = instr & 0xF;
+        let top = (instr >> 21) & 0x7F;
+        let (a, b) = (self.get_reg(rm), self.get_reg(rs));
+        match top {
+            0x00 | 0x01 | 0x03 => {
+                // MUL / MLA / MLS
+                let product = a.wrapping_mul(b);
+                let result = match top {
+                    0x00 => product,
+                    0x01 => product.wrapping_add(self.get_reg(rn)),
+                    _ => self.get_reg(rn).wrapping_sub(product),
+                };
+                if s_flag {
+                    self.set_nz(result);
+                }
+                self.set_reg(rd, result);
+            }
+            0x02 => {
+                // UMAAL: RdHi:RdLo += Rm*Rs (unsigned, carry-chaining)
+                let acc_lo = self.get_reg(rn);
+                let acc_hi = self.get_reg(rd);
+                let product = a as u64 * b as u64;
+                let lo = acc_lo as u64 + (product & 0xFFFF_FFFF);
+                let carry = if lo > 0xFFFF_FFFF { 1u64 } else { 0 };
+                let hi = acc_hi as u64 + (product >> 32) + carry;
+                self.set_reg(rn, lo as u32);
+                self.set_reg(rd, hi as u32);
+            }
+            0x04..=0x07 => {
+                // Long multiply: U = top bit1, A = top bit0.
+                let signed = top & 0x2 != 0;
+                let accumulate = top & 0x1 != 0;
+                let product: u64 = if signed {
+                    (a as i32 as i64 * b as i32 as i64) as u64
+                } else {
+                    a as u64 * b as u64
+                };
+                let result = if accumulate {
+                    let acc = (self.get_reg(rd) as u64) << 32 | self.get_reg(rn) as u64;
+                    acc.wrapping_add(product)
+                } else {
+                    product
+                };
+                if s_flag {
+                    self.set_flag_bits(
+                        Some(result & 0x8000_0000_0000_0000 != 0),
+                        Some(result == 0),
+                        None,
+                        None,
+                    );
+                }
+                self.set_reg(rn, result as u32);
+                self.set_reg(rd, (result >> 32) as u32);
+            }
+            _ => self.halted = true,
+        }
+    }
+
+    fn exec_psr_transfer(&mut self, instr: u32) {
+        // MRS: bits27-20 = 00010R00, bits19-16 = 1111, bits11-0 = 0.
+        if ((instr >> 20) & 0xF8) == 0x10
+            && (instr >> 21) & 1 == 0
+            && (instr >> 16) & 0xF == 0xF
+            && instr & 0xFFF == 0
+        {
+            let rd = (instr >> 12) & 0xF;
+            let value = if instr & 0x0040_0000 != 0 {
+                self.spsr
+            } else {
+                self.cpsr
+            };
+            self.set_reg(rd, value);
+            return;
+        }
+        // MSR register: bits27-20 = 00010R10, Rd field = 1111, bits11-4 = 0.
+        if ((instr >> 20) & 0xF8) == 0x10
+            && (instr >> 21) & 1 == 1
+            && (instr >> 12) & 0xF == 0xF
+            && (instr >> 4) & 0xFF == 0
+        {
+            let mask = (instr >> 16) & 0xF;
+            let value = self.get_reg(instr & 0xF);
+            self.write_psr_fields(instr & 0x0040_0000 != 0, mask, value);
+            return;
+        }
+        // MSR immediate: bits27-20 = 00110R10, bits15-12 = 1111.
+        if ((instr >> 20) & 0xFF) & 0xFB == 0x32 && (instr >> 12) & 0xF == 0xF {
+            let mask = (instr >> 16) & 0xF;
+            let value = (instr & 0xFF).rotate_right(((instr >> 8) & 0xF) * 2);
+            self.write_psr_fields(instr & 0x0040_0000 != 0, mask, value);
+            return;
+        }
+        self.halted = true;
+    }
+
+    fn write_psr_fields(&mut self, spsr: bool, mask: u32, value: u32) {
+        let target = if spsr { &mut self.spsr } else { &mut self.cpsr };
+        if mask & 0x8 != 0 {
+            *target = (*target & 0x00FF_FFFF) | (value & 0xFF00_0000);
+        }
+        if mask & 0x4 != 0 {
+            *target = (*target & 0xFF00_FFFF) | (value & 0x00FF_0000);
+        }
+        if mask & 0x2 != 0 {
+            *target = (*target & 0xFFFF_00FF) | (value & 0x0000_FF00);
+        }
+        if mask & 0x1 != 0 {
+            *target = (*target & 0xFFFF_FF00) | (value & 0x0000_00FF);
+        }
+    }
+
+    fn exec_media_unary(&mut self, instr: u32) -> bool {
+        // REV family / CLZ / UDIV / SDIV space (bits27-25 = 011 or 000
+        // media forms); returns false when the encoding is not ours.
+        let rd = (instr >> 12) & 0xF;
+        let rm = instr & 0xF;
+        let hi8 = (instr >> 20) & 0xFF;
+        let mid = (instr >> 8) & 0xF;
+        let lo = (instr >> 4) & 0xF;
+        if hi8 == 0x16 && mid == 0xF && lo == 0x1 {
+            // CLZ
+            let value = self.get_reg(rm).leading_zeros();
+            self.set_reg(rd, value);
+            return true;
+        }
+        if mid == 0xF {
+            match (hi8, lo) {
+                (0x6B, 0x3) => {
+                    self.set_reg(rd, self.get_reg(rm).swap_bytes());
+                    return true;
+                }
+                (0x6B, 0xB) => {
+                    let v = self.get_reg(rm);
+                    let swapped = ((v & 0x00FF_00FF) << 8) | ((v & 0xFF00_FF00) >> 8);
+                    self.set_reg(rd, swapped);
+                    return true;
+                }
+                (0x6F, 0xB) => {
+                    let v = self.get_reg(rm);
+                    let swapped = ((v & 0x00FF_00FF) << 8) | ((v & 0xFF00_FF00) >> 8);
+                    let half = (swapped & 0xFFFF) as u16 as i16 as i32 as u32;
+                    self.set_reg(rd, half);
+                    return true;
+                }
+                (0x6F, 0x3) => {
+                    self.set_reg(rd, self.get_reg(rm).reverse_bits());
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if hi8 == 0x71 || hi8 == 0x73 {
+            // SDIV (0x71) / UDIV (0x73): Rd(19-16) = dividend / divisor(11-8)
+            let dividend = self.get_reg((instr >> 16) & 0xF);
+            let divisor = self.get_reg((instr >> 8) & 0xF);
+            let result = if divisor == 0 {
+                0
+            } else if hi8 == 0x71 {
+                (dividend as i32).wrapping_div(divisor as i32) as u32
+            } else {
+                dividend / divisor
+            };
+            self.set_reg((instr >> 16) & 0xF, result);
+            return true;
+        }
+        false
+    }
+}
+
+impl Cpu for Arm {
+    fn read(&self, addr: u16) -> u8 {
+        self.read_byte(addr as u32)
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        self.write_byte(addr as u32, value);
+    }
+
+    fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    fn step(&mut self) -> bool {
+        if self.halted {
+            return false;
+        }
+        let instr_pc = self.r[15];
+        if instr_pc == ARM_SENTINEL {
+            self.halted = true;
+            return false;
+        }
+        let instr = self.read_word(instr_pc);
+        self.r[15] = instr_pc.wrapping_add(4);
+        let cond = instr >> 28;
+        if cond != 0xE && !self.cond_true(cond) {
+            return true;
+        }
+        // SWI/SVC: halt (used as the planted sentinel word too).
+        if (instr >> 24) & 0xF == 0xF {
+            self.halted = true;
+            return false;
+        }
+        // BX / BLX register.
+        if instr & 0x0FFF_FFF0 == 0x012F_FF10 {
+            let target = self.get_reg(instr & 0xF);
+            self.r[15] = target;
+            return true;
+        }
+        if instr & 0x0FFF_FFF0 == 0x012F_FF30 {
+            let target = self.get_reg(instr & 0xF);
+            self.r[14] = self.r[15];
+            self.r[15] = target;
+            return true;
+        }
+        // MOVW / MOVT (before data-processing immediate).
+        let top8 = (instr >> 20) & 0xFF;
+        if top8 == 0x30 || top8 == 0x34 {
+            let rd = (instr >> 12) & 0xF;
+            let imm16 = (((instr >> 4) & 0xF) << 12) | (instr & 0xFFF);
+            if top8 == 0x30 {
+                self.set_reg(rd, imm16);
+            } else {
+                let old = self.get_reg(rd);
+                self.set_reg(rd, (old & 0xFFFF) | (imm16 << 16));
+            }
+            return true;
+        }
+        let op_class = (instr >> 25) & 0x7;
+        // Multiply / swap / extra-load-store space: bits27-25 = 000
+        // with bits7 and 4 set.
+        if op_class == 0 && instr & 0x80 != 0 && instr & 0x10 != 0 {
+            if (instr >> 4) & 0xF == 0x9 {
+                // Multiply family (check SWP first: bits21-20 = 00
+                // and bits11-8 = 0000 within the 00010 space).
+                if (instr >> 23) & 0x1F == 0x02
+                    && (instr >> 20) & 0x3 == 0
+                    && (instr >> 8) & 0xF == 0
+                {
+                    // SWP/SWPB
+                    let byte = instr & 0x0040_0000 != 0;
+                    let rn = (instr >> 16) & 0xF;
+                    let rd = (instr >> 12) & 0xF;
+                    let rm = instr & 0xF;
+                    let addr = self.get_reg(rn);
+                    let old = if byte {
+                        self.read_byte(addr) as u32
+                    } else {
+                        self.read_word(addr)
+                    };
+                    let new_val = self.get_reg(rm);
+                    if byte {
+                        self.write_byte(addr, new_val as u8);
+                    } else {
+                        self.write_word(addr, new_val);
+                    }
+                    self.set_reg(rd, old);
+                    return true;
+                }
+                self.exec_multiply(instr);
+                return !self.halted;
+            }
+            // Media unary (CLZ/REV/UDIV/SDIV) before extra load/store:
+            if self.exec_media_unary(instr) {
+                return true;
+            }
+            self.exec_extra_load_store(instr);
+            return !self.halted;
+        }
+        // Media forms with bits27-25 = 011 and bit4 set (REV etc. live
+        // here too when not caught above; also CLZ).
+        if op_class == 3 && instr & 0x10 != 0 && self.exec_media_unary(instr) {
+            return true;
+        }
+        // CLZ (bits27-20 = 00010110, bits11-8 = 1111, bits7-4 = 0001);
+        // its bit7 is clear, so it misses the multiply-space gate above.
+        if (instr >> 20) & 0xFF == 0x16 && (instr >> 8) & 0xF == 0xF && (instr >> 4) & 0xF == 0x1 {
+            self.exec_media_unary(instr);
+            return true;
+        }
+        // MRS (Rd in bits15-12, source field 1111 in bits19-16).
+        if ((instr >> 20) & 0xF8) == 0x10
+            && (instr >> 21) & 1 == 0
+            && (instr >> 16) & 0xF == 0xF
+            && instr & 0xFFF == 0
+        {
+            self.exec_psr_transfer(instr);
+            return !self.halted;
+        }
+        // MSR register form (1111 in bits15-12).
+        if (instr >> 23) & 0x1F == 0x02 && (instr >> 12) & 0xF == 0xF {
+            self.exec_psr_transfer(instr);
+            return !self.halted;
+        }
+        if ((instr >> 20) & 0xFF) & 0xFB == 0x32 && (instr >> 12) & 0xF == 0xF {
+            self.exec_psr_transfer(instr);
+            return !self.halted;
+        }
+        match op_class {
+            0b000 | 0b001 => {
+                // Data processing (immediate or register operand2).
+                // Register-shift-by-register with bit4 set was handled
+                // above only in the multiply space; plain DP with
+                // bit7=0 also lands here.
+                self.exec_dp(instr);
+                true
+            }
+            0b010 | 0b011 => {
+                // Load/store word/byte (register offset has bit4 = 0;
+                // bit4 = 1 forms were handled as media above).
+                if op_class == 0b011 && instr & 0x10 != 0 {
+                    self.halted = true;
+                    return false;
+                }
+                self.exec_load_store(instr, instr_pc);
+                true
+            }
+            0b100 => {
+                self.exec_block_transfer(instr, instr_pc);
+                !self.halted
+            }
+            0b101 => {
+                // Branch / branch-with-link.
+                let imm24 = (instr & 0xFF_FFFF) as i32;
+                let offset = (imm24 << 8) >> 8;
+                let target = instr_pc.wrapping_add(8).wrapping_add((offset << 2) as u32);
+                if instr & 0x0100_0000 != 0 {
+                    self.r[14] = self.r[15];
+                }
+                self.r[15] = target;
+                true
+            }
+            _ => {
+                self.halted = true;
+                false
+            }
+        }
+    }
+}
+
+// ---- ARM assembler (classic subset) ----
+
+const ARM_BASES: &[&str] = &[
+    "AND", "EOR", "SUB", "RSB", "ADD", "ADC", "SBC", "RSC", "TST", "TEQ", "CMP", "CMN", "ORR",
+    "MOV", "BIC", "MVN", "LSL", "LSR", "ASR", "ROR", "RRX", "MUL", "MLA", "MLS", "UMULL", "UMLAL",
+    "SMULL", "SMLAL", "UMAAL", "LDR", "STR", "LDRB", "STRB", "LDRH", "STRH", "LDRSB", "LDRSH",
+    "LDM", "LDMIA", "LDMIB", "LDMDA", "LDMDB", "LDMFD", "LDMED", "LDMFA", "LDMEA", "STM", "STMIA",
+    "STMIB", "STMDA", "STMDB", "STMFD", "STMED", "STMFA", "STMEA", "SWP", "SWPB", "MRS", "MSR",
+    "CLZ", "REV", "REV16", "REVSH", "RBIT", "UDIV", "SDIV", "MOVW", "MOVT", "B", "BL", "BX", "BLX",
+    "ADR", "SWI", "SVC", "NOP", "RET", "PUSH", "POP",
+];
+
+const ARM_CONDS: &[(&str, u32)] = &[
+    ("EQ", 0x0),
+    ("NE", 0x1),
+    ("CS", 0x2),
+    ("HS", 0x2),
+    ("CC", 0x3),
+    ("LO", 0x3),
+    ("MI", 0x4),
+    ("PL", 0x5),
+    ("VS", 0x6),
+    ("VC", 0x7),
+    ("HI", 0x8),
+    ("LS", 0x9),
+    ("GE", 0xA),
+    ("LT", 0xB),
+    ("GT", 0xC),
+    ("LE", 0xD),
+    ("AL", 0xE),
+];
+
+fn arm_cond_code(text: &str) -> Option<u32> {
+    ARM_CONDS.iter().find(|(n, _)| *n == text).map(|(_, c)| *c)
+}
+
+/// Splits a mnemonic token into (base, cond, s_flag), mirroring the
+/// cabinet assembler's rules using only the classic bases above.
+fn arm_split_mnemonic(token: &str) -> Option<(alloc::string::String, u32, bool)> {
+    if ARM_BASES.contains(&token) {
+        return Some((token.to_string(), 0xE, false));
+    }
+    if let Some(rest) = token.strip_suffix('S') {
+        if ARM_BASES.contains(&rest) {
+            return Some((rest.to_string(), 0xE, true));
+        }
+        if rest.len() > 2 {
+            let (head, tail) = rest.split_at(rest.len() - 2);
+            if let Some(cond) = arm_cond_code(tail) {
+                if ARM_BASES.contains(&head) {
+                    return Some((head.to_string(), cond, true));
+                }
+            }
+        }
+    }
+    if token.len() > 2 {
+        let (head, tail) = token.split_at(token.len() - 2);
+        if let Some(cond) = arm_cond_code(tail) {
+            if ARM_BASES.contains(&head) {
+                return Some((head.to_string(), cond, false));
+            }
+        }
+    }
+    None
+}
+
+fn arm_reg(token: &str) -> Option<u32> {
+    match token {
+        "SP" => Some(13),
+        "LR" => Some(14),
+        "PC" => Some(15),
+        "FP" => Some(11),
+        _ => {
+            let digits = token.strip_prefix('R')?;
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            match digits.parse::<u32>() {
+                Ok(n) if n <= 15 => Some(n),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn parse_arm_number(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+    let (sign, digits) = if let Some(rest) = text.strip_prefix('-') {
+        (-1i64, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (1i64, rest)
+    } else {
+        (1i64, text)
+    };
+    let (radix, digits) = if let Some(hex) = digits.strip_prefix('$') {
+        (16, hex)
+    } else if let Some(bin) = digits.strip_prefix('%') {
+        (2, bin)
+    } else if let Some(hex) = digits.strip_prefix("0X") {
+        (16, hex)
+    } else {
+        (10, digits)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(digits, radix)
+        .ok()
+        .map(|v| sign * v as i64)
+}
+
+fn arm_value(
+    token: &str,
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+) -> Result<i64, alloc::string::String> {
+    if let Some(n) = parse_arm_number(token) {
+        return Ok(n);
+    }
+    labels
+        .get(token)
+        .map(|v| *v as i64)
+        .ok_or_else(|| alloc::format!("unknown label {token}"))
+}
+
+fn arm_rotated_imm(value: u32) -> Option<u32> {
+    for rot in 0..16u32 {
+        let rotated = value.rotate_left(rot * 2);
+        if rotated <= 0xFF {
+            return Some((rot << 8) | rotated);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum AShift {
+    Imm(u32),
+    Reg(u32),
+    Rrx,
+}
+
+fn arm_parse_shift(
+    text: &str,
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+) -> Result<(u32, AShift), alloc::string::String> {
+    if text == "RRX" {
+        return Ok((3, AShift::Rrx));
+    }
+    for (name, typ) in [("LSL", 0u32), ("LSR", 1), ("ASR", 2), ("ROR", 3)] {
+        if let Some(rest) = text.strip_prefix(name) {
+            return if let Some(digits) = rest.strip_prefix('#') {
+                Ok((typ, AShift::Imm((arm_value(digits, labels)? & 0xFF) as u32)))
+            } else if let Some(reg) = arm_reg(rest) {
+                Ok((typ, AShift::Reg(reg)))
+            } else {
+                Err(alloc::format!("bad ARM shift {text}"))
+            };
+        }
+    }
+    Err(alloc::format!("bad ARM shift {text}"))
+}
+
+fn arm_encode_op2(
+    ops: &[alloc::string::String],
+    idx: usize,
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+    mnemonic: &str,
+) -> Result<u32, alloc::string::String> {
+    let text = &ops[idx];
+    if let Some(digits) = text.strip_prefix('#') {
+        let value = arm_value(digits, labels)? as u32;
+        return arm_rotated_imm(value).ok_or_else(|| arm_bad(mnemonic));
+    }
+    let rm = arm_reg(text).ok_or_else(|| arm_bad(mnemonic))?;
+    if ops.len() > idx + 1 {
+        let (typ, amount) = arm_parse_shift(&ops[idx + 1], labels)?;
+        return Ok(match amount {
+            AShift::Rrx => (3 << 5) | rm,
+            AShift::Imm(n) => ((n & 31) << 7) | (typ << 5) | rm,
+            AShift::Reg(rs) => (rs << 8) | (typ << 5) | (1 << 4) | rm,
+        });
+    }
+    Ok(rm)
+}
+
+struct AMem {
+    rn: u32,
+    rm: Option<u32>,
+    offset: i64,
+    shift: Option<(u32, AShift)>,
+    pre: bool,
+    up: bool,
+    wb: bool,
+}
+
+/// Parses a memory operand starting at ops[idx] (mirrors the cabinet
+/// `_parse_mem32`): `[Rn]`, `[Rn, #off]`, `[Rn, Rm, shift]`, with `!`
+/// writeback, plus post-indexed forms split into following operands.
+/// Returns (mem, operands consumed from idx).
+fn arm_parse_mem(
+    ops: &[alloc::string::String],
+    idx: usize,
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+    mnemonic: &str,
+) -> Result<(AMem, usize), alloc::string::String> {
+    let err = || arm_bad(mnemonic);
+    let mut text = ops.get(idx).ok_or_else(err)?.clone();
+    let mut wb = false;
+    if let Some(stripped) = text.strip_suffix('!') {
+        wb = true;
+        text = stripped.to_string();
+    }
+    let inner = text
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .ok_or_else(err)?;
+    let parts = a_split_top(inner);
+    let rn = arm_reg(&parts[0]).ok_or_else(err)?;
+    let post = ops.len() > idx + 1;
+    let mut mem = AMem {
+        rn,
+        rm: None,
+        offset: 0,
+        shift: None,
+        pre: !post,
+        up: true,
+        wb,
+    };
+    let mut consumed = 1usize;
+    if post {
+        let off_text = ops[idx + 1].clone();
+        consumed = 2;
+        if let Some(digits) = off_text.strip_prefix('#') {
+            mem.offset = arm_value(digits, labels)?;
+            if mem.offset < 0 {
+                mem.up = false;
+                mem.offset = -mem.offset;
+            }
+        } else {
+            let (sign, reg_text) = if let Some(r) = off_text.strip_prefix('-') {
+                (false, r)
+            } else if let Some(r) = off_text.strip_prefix('+') {
+                (true, r)
+            } else {
+                (true, off_text.as_str())
+            };
+            mem.up = sign;
+            mem.rm = Some(arm_reg(reg_text).ok_or_else(err)?);
+            if ops.len() > idx + 2 {
+                mem.shift = Some(arm_parse_shift(&ops[idx + 2], labels)?);
+                consumed = 3;
+            }
+        }
+    } else if parts.len() > 1 {
+        let off_text = &parts[1];
+        if let Some(digits) = off_text.strip_prefix('#') {
+            mem.offset = arm_value(digits, labels)?;
+            if mem.offset < 0 {
+                mem.up = false;
+                mem.offset = -mem.offset;
+            }
+        } else {
+            let (sign, reg_text) = if let Some(r) = off_text.strip_prefix('-') {
+                (false, r)
+            } else if let Some(r) = off_text.strip_prefix('+') {
+                (true, r)
+            } else {
+                (true, off_text.as_str())
+            };
+            mem.up = sign;
+            mem.rm = Some(arm_reg(reg_text).ok_or_else(err)?);
+            if parts.len() > 2 {
+                mem.shift = Some(arm_parse_shift(&parts[2], labels)?);
+            }
+        }
+    }
+    Ok((mem, consumed))
+}
+
+fn arm_reg_offset_bits(mem: &AMem, mnemonic: &str) -> Result<u32, alloc::string::String> {
+    let rm = mem.rm.unwrap_or(0);
+    match &mem.shift {
+        None => Ok(rm),
+        Some((typ, AShift::Imm(n))) => Ok(((n & 31) << 7) | (typ << 5) | rm),
+        Some(_) => Err(arm_bad(mnemonic)),
+    }
+}
+
+fn arm_parse_reglist(text: &str, mnemonic: &str) -> Result<(u32, bool), alloc::string::String> {
+    let err = || arm_bad(mnemonic);
+    let (text, s_bit) = match text.strip_suffix('^') {
+        Some(t) => (t, true),
+        None => (text, false),
+    };
+    let inner = text
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .ok_or_else(err)?;
+    let mut mask = 0u32;
+    for item in inner.split(',') {
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = item.split_once('-') {
+            let ra = arm_reg(a).ok_or_else(err)?;
+            let rb = arm_reg(b).ok_or_else(err)?;
+            if rb < ra {
+                return Err(err());
+            }
+            for r in ra..=rb {
+                mask |= 1 << r;
+            }
+        } else {
+            mask |= 1 << arm_reg(item).ok_or_else(err)?;
+        }
+    }
+    Ok((mask, s_bit))
+}
+
+/// Splits on top-level commas (inside [] and {} nesting is kept).
+fn a_split_top(text: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let mut parts = alloc::vec::Vec::new();
+    let mut depth = 0i32;
+    let mut current = alloc::string::String::new();
+    for ch in text.chars() {
+        match ch {
+            '[' | '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ']' | '}' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => parts.push(core::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() || !parts.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn arm_bad(mnemonic: &str) -> alloc::string::String {
+    alloc::format!("bad operands for {mnemonic}")
+}
+
+fn arm_encode(
+    base: &str,
+    cond: u32,
+    s_flag: bool,
+    ops: &[alloc::string::String],
+    labels: &alloc::collections::BTreeMap<alloc::string::String, u32>,
+    pc: u32,
+) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    let err = || arm_bad(base);
+    let reg = |i: usize| -> Result<u32, alloc::string::String> {
+        ops.get(i).and_then(|t| arm_reg(t)).ok_or_else(&err)
+    };
+    let val = |i: usize| -> Result<i64, alloc::string::String> {
+        let text = ops.get(i).ok_or_else(&err)?;
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        arm_value(digits, labels)
+    };
+    let word: u32 = match base {
+        "NOP" => {
+            if !ops.is_empty() {
+                return Err(err());
+            }
+            0xE1A0_0000
+        }
+        "RET" => {
+            if !ops.is_empty() {
+                return Err(err());
+            }
+            0xE1A0_F00E
+        }
+        "BX" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            0x012F_FF10 | reg(0)?
+        }
+        "BLX" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            match arm_reg(&ops[0]) {
+                Some(rm) => 0x012F_FF30 | rm,
+                None => {
+                    let delta = val(0)? - (pc as i64 + 8);
+                    if delta & 1 != 0 || !(-(1i64 << 25)..(1i64 << 25)).contains(&delta) {
+                        return Err(err());
+                    }
+                    let h = ((delta >> 1) & 1) as u32;
+                    return Ok(
+                        (0xFA00_0000 | (h << 24) | ((delta >> 2) as u32 & 0xFF_FFFF))
+                            .to_le_bytes()
+                            .to_vec(),
+                    );
+                }
+            }
+        }
+        "B" | "BL" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            let delta = val(0)? - (pc as i64 + 8);
+            if !(-(1i64 << 25)..(1i64 << 25)).contains(&delta) {
+                return Err(err());
+            }
+            0x0A00_0000
+                | (if base == "BL" { 0x0100_0000 } else { 0 })
+                | ((delta >> 2) as u32 & 0xFF_FFFF)
+        }
+        "ADR" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let delta = val(1)? - (pc as i64 + 8);
+            let opcode: u32 = if delta >= 0 { 4 } else { 2 };
+            let imm = arm_rotated_imm(delta.unsigned_abs() as u32).ok_or_else(err)?;
+            (opcode << 21) | (15 << 16) | (rd << 12) | (1 << 25) | imm
+        }
+        "LSL" | "LSR" | "ASR" | "ROR" => {
+            if ops.len() != 3 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let rm = reg(1)?;
+            let typ = match base {
+                "LSL" => 0,
+                "LSR" => 1,
+                "ASR" => 2,
+                _ => 3,
+            };
+            let amount = &ops[2];
+            let shift_bits = if let Some(digits) = amount.strip_prefix('#') {
+                ((arm_value(digits, labels)? & 0xFF) as u32 & 31) << 7
+            } else {
+                let rs = arm_reg(amount).ok_or_else(err)?;
+                (rs << 8) | (1 << 4)
+            };
+            0x01A0_0000 | ((s_flag as u32) << 20) | (rd << 12) | shift_bits | (typ << 5) | rm
+        }
+        "RRX" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let rm = reg(1)?;
+            0x01A0_0000 | ((s_flag as u32) << 20) | (rd << 12) | (3 << 5) | rm
+        }
+        "MOVW" | "MOVT" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let imm = (val(1)? & 0xFFFF) as u32;
+            let opb: u32 = if base == "MOVW" {
+                0x0300_0000
+            } else {
+                0x0340_0000
+            };
+            opb | (((imm >> 12) & 0xF) << 16) | (rd << 12) | (imm & 0xFFF)
+        }
+        "MUL" | "MLA" | "MLS" => {
+            let rd = reg(0)?;
+            let rm = reg(1)?;
+            let rs = reg(2)?;
+            if base == "MUL" {
+                if ops.len() != 3 {
+                    return Err(err());
+                }
+                0x0000_0090 | ((s_flag as u32) << 20) | (rd << 16) | (rs << 8) | rm
+            } else {
+                if ops.len() != 4 {
+                    return Err(err());
+                }
+                let rn = reg(3)?;
+                let opb: u32 = if base == "MLA" {
+                    0x0020_0090
+                } else {
+                    0x0060_0090
+                };
+                opb | ((s_flag as u32) << 20) | (rd << 16) | (rn << 12) | (rs << 8) | rm
+            }
+        }
+        "UMULL" | "UMLAL" | "SMULL" | "SMLAL" | "UMAAL" => {
+            if ops.len() != 4 {
+                return Err(err());
+            }
+            let rdlo = reg(0)?;
+            let rdhi = reg(1)?;
+            let rm = reg(2)?;
+            let rs = reg(3)?;
+            let opb: u32 = match base {
+                "UMULL" => 0x0080_0090,
+                "UMLAL" => 0x00A0_0090,
+                "SMULL" => 0x00C0_0090,
+                "SMLAL" => 0x00E0_0090,
+                _ => 0x0040_0090,
+            };
+            let s_bit = s_flag && base != "UMAAL";
+            opb | ((s_bit as u32) << 20) | (rdhi << 16) | (rdlo << 12) | (rs << 8) | rm
+        }
+        "CLZ" | "REV" | "REV16" | "REVSH" | "RBIT" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let opb: u32 = match base {
+                "CLZ" => 0x016F_0F10,
+                "REV" => 0x06BF_0F30,
+                "REV16" => 0x06BF_0FB0,
+                "REVSH" => 0x06FF_0FB0,
+                _ => 0x06FF_0F30,
+            };
+            opb | (reg(0)? << 12) | reg(1)?
+        }
+        "UDIV" | "SDIV" => {
+            if ops.len() != 3 {
+                return Err(err());
+            }
+            let opb: u32 = if base == "UDIV" {
+                0x0730_F010
+            } else {
+                0x0710_F010
+            };
+            opb | (reg(0)? << 16) | (reg(2)? << 8) | reg(1)?
+        }
+        "AND" | "EOR" | "SUB" | "RSB" | "ADD" | "ADC" | "SBC" | "RSC" | "TST" | "TEQ" | "CMP"
+        | "CMN" | "ORR" | "MOV" | "BIC" | "MVN" => {
+            let opcode: u32 = match base {
+                "AND" => 0,
+                "EOR" => 1,
+                "SUB" => 2,
+                "RSB" => 3,
+                "ADD" => 4,
+                "ADC" => 5,
+                "SBC" => 6,
+                "RSC" => 7,
+                "TST" => 8,
+                "TEQ" => 9,
+                "CMP" => 10,
+                "CMN" => 11,
+                "ORR" => 12,
+                "MOV" => 13,
+                "BIC" => 14,
+                _ => 15,
+            };
+            let is_test = matches!(base, "TST" | "TEQ" | "CMP" | "CMN");
+            let (rd, rn, op2_idx) = if matches!(base, "MOV" | "MVN") {
+                (reg(0)?, 0, 1)
+            } else if is_test {
+                (0, reg(0)?, 1)
+            } else {
+                (reg(0)?, reg(1)?, 2)
+            };
+            if ops.len() < op2_idx + 1 || ops.len() > op2_idx + 2 {
+                return Err(err());
+            }
+            let op2_text = &ops[op2_idx];
+            let (imm_flag, op2) = if let Some(digits) = op2_text.strip_prefix('#') {
+                let value = arm_value(digits, labels)? as u32;
+                (1u32, arm_rotated_imm(value).ok_or_else(&err)?)
+            } else {
+                (0u32, arm_encode_op2(ops, op2_idx, labels, base)?)
+            };
+            let s_bit = s_flag || is_test;
+            (opcode << 21)
+                | ((s_bit as u32) << 20)
+                | (rn << 16)
+                | (rd << 12)
+                | (imm_flag << 25)
+                | op2
+        }
+        "LDR" | "STR" | "LDRB" | "STRB" => {
+            if ops.len() < 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let (mem, off_bits, pre, up, wb, rn) = if !ops[1].starts_with('[') {
+                if base != "LDR" && base != "LDRB" {
+                    return Err(err());
+                }
+                let delta = val(1)? - (pc as i64 + 8);
+                if delta & 3 != 0 || !(-0x1000..=0xFFF).contains(&delta) {
+                    return Err(err());
+                }
+                // (tag unused below; fields inlined)
+                (
+                    0u32,
+                    delta.unsigned_abs() as u32,
+                    1u32,
+                    delta >= 0,
+                    false,
+                    15u32,
+                )
+            } else {
+                let (parsed, consumed) = arm_parse_mem(ops, 1, labels, base)?;
+                if consumed != ops.len() - 1 {
+                    return Err(err());
+                }
+                let off_bits = if parsed.rm.is_none() {
+                    if !(0..=0xFFF).contains(&parsed.offset) {
+                        return Err(err());
+                    }
+                    parsed.offset as u32
+                } else {
+                    arm_reg_offset_bits(&parsed, base)?
+                };
+                let i_flag = parsed.rm.is_some() as u32;
+                (
+                    i_flag,
+                    off_bits,
+                    parsed.pre as u32,
+                    parsed.up,
+                    parsed.pre && parsed.wb,
+                    parsed.rn,
+                )
+            };
+            let byte = matches!(base, "LDRB" | "STRB") as u32;
+            let load = matches!(base, "LDR" | "LDRB") as u32;
+            0x0400_0000
+                | (mem << 25)
+                | (pre << 24)
+                | ((up as u32) << 23)
+                | (byte << 22)
+                | ((wb as u32) << 21)
+                | (load << 20)
+                | (rn << 16)
+                | (rd << 12)
+                | off_bits
+        }
+        "LDRH" | "STRH" | "LDRSB" | "LDRSH" => {
+            if ops.len() < 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let (parsed, consumed) = arm_parse_mem(ops, 1, labels, base)?;
+            if consumed != ops.len() - 1 || parsed.shift.is_some() {
+                return Err(err());
+            }
+            let load = base.starts_with("LDR") as u32;
+            let hop: u32 = match base {
+                "STRH" | "LDRH" => 0xB,
+                "LDRSB" => 0xD,
+                _ => 0xF,
+            };
+            let (i_flag, off_bits) = if let Some(rm) = parsed.rm {
+                (0u32, rm)
+            } else {
+                if !(0..=0xFF).contains(&parsed.offset) {
+                    return Err(err());
+                }
+                let off = parsed.offset as u32;
+                (1u32, (((off & 0xF0) << 4) | (off & 0xF)))
+            };
+            ((parsed.pre as u32) << 24)
+                | ((parsed.up as u32) << 23)
+                | (i_flag << 22)
+                | (((parsed.pre && parsed.wb) as u32) << 21)
+                | (load << 20)
+                | (parsed.rn << 16)
+                | (rd << 12)
+                | (hop << 4)
+                | off_bits
+        }
+        "LDM" | "LDMIA" | "LDMIB" | "LDMDA" | "LDMDB" | "LDMFD" | "LDMED" | "LDMFA" | "LDMEA"
+        | "STM" | "STMIA" | "STMIB" | "STMDA" | "STMDB" | "STMFD" | "STMED" | "STMFA" | "STMEA"
+        | "PUSH" | "POP" => {
+            let (load, mode, rn, wb, list_text) = if base == "PUSH" {
+                if ops.len() != 1 {
+                    return Err(err());
+                }
+                (false, "DB", 13u32, true, ops[0].clone())
+            } else if base == "POP" {
+                if ops.len() != 1 {
+                    return Err(err());
+                }
+                (true, "IA", 13u32, true, ops[0].clone())
+            } else {
+                if ops.len() != 2 {
+                    return Err(err());
+                }
+                let load = base.starts_with("LDM");
+                let mut mode = if base.len() > 3 { &base[3..] } else { "IA" };
+                let aliases: &[(&str, &str)] = if load {
+                    &[("FD", "IA"), ("ED", "IB"), ("FA", "DA"), ("EA", "DB")]
+                } else {
+                    &[("FD", "DB"), ("ED", "DA"), ("FA", "IB"), ("EA", "IA")]
+                };
+                for (alias, real) in aliases {
+                    if mode == *alias {
+                        mode = real;
+                    }
+                }
+                let base_text = &ops[0];
+                let (rn_text, wb) = match base_text.strip_suffix('!') {
+                    Some(t) => (t, true),
+                    None => (base_text.as_str(), false),
+                };
+                (
+                    load,
+                    mode,
+                    arm_reg(rn_text).ok_or_else(err)?,
+                    wb,
+                    ops[1].clone(),
+                )
+            };
+            let (p_flag, u_flag) = match mode {
+                "IA" => (0, 1),
+                "IB" => (1, 1),
+                "DA" => (0, 0),
+                "DB" => (1, 0),
+                _ => return Err(err()),
+            };
+            let (mask, s_bit) = arm_parse_reglist(&list_text, base)?;
+            0x0800_0000
+                | (p_flag << 24)
+                | (u_flag << 23)
+                | ((s_bit as u32) << 22)
+                | ((wb as u32) << 21)
+                | ((load as u32) << 20)
+                | (rn << 16)
+                | mask
+        }
+        "MRS" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let base_word: u32 = match ops[1].as_str() {
+                "CPSR" => 0x010F_0000,
+                "SPSR" => 0x014F_0000,
+                _ => return Err(err()),
+            };
+            base_word | (rd << 12)
+        }
+        "MSR" => {
+            if ops.len() != 2 {
+                return Err(err());
+            }
+            let psr = &ops[0];
+            let (r_bit, fields): (u32, &str) = if let Some(f) = psr.strip_prefix("CPSR") {
+                (0, f)
+            } else if let Some(f) = psr.strip_prefix("SPSR") {
+                (1, f)
+            } else {
+                return Err(err());
+            };
+            let fields = fields.strip_prefix('_').unwrap_or(fields);
+            let mask: u32 = if fields.is_empty() {
+                0xF
+            } else {
+                let mut m = 0u32;
+                for ch in fields.chars() {
+                    m |= match ch {
+                        'C' => 1,
+                        'X' => 2,
+                        'S' => 4,
+                        'F' => 8,
+                        _ => return Err(err()),
+                    };
+                }
+                m
+            };
+            if let Some(digits) = ops[1].strip_prefix('#') {
+                let value = arm_value(digits, labels)? as u32;
+                0x0320_F000
+                    | (r_bit << 22)
+                    | (mask << 16)
+                    | arm_rotated_imm(value).ok_or_else(&err)?
+            } else {
+                0x0120_F000 | (r_bit << 22) | (mask << 16) | reg(1)?
+            }
+        }
+        "SWP" | "SWPB" => {
+            if ops.len() != 3 {
+                return Err(err());
+            }
+            let rd = reg(0)?;
+            let rm = reg(1)?;
+            let (parsed, consumed) = arm_parse_mem(ops, 2, labels, base)?;
+            if consumed != 1
+                || !parsed.pre
+                || parsed.wb
+                || parsed.rm.is_some()
+                || parsed.offset != 0
+            {
+                return Err(err());
+            }
+            0x0100_0090 | (((base == "SWPB") as u32) << 22) | (parsed.rn << 16) | (rd << 12) | rm
+        }
+        "SWI" | "SVC" => {
+            if ops.len() != 1 {
+                return Err(err());
+            }
+            0x0F00_0000 | ((val(0)? as u32) & 0xFF_FFFF)
+        }
+        _ => return Err(arm_bad(base)),
+    };
+    Ok(((word & 0x0FFF_FFFF) | (cond << 28)).to_le_bytes().to_vec())
+}
+
+struct AParsed {
+    label: Option<alloc::string::String>,
+    mnemonic: alloc::string::String,
+    base: alloc::string::String,
+    cond: u32,
+    s_flag: bool,
+    ops: alloc::vec::Vec<alloc::string::String>,
+    directive: Option<u32>, // DB=1, DW=2, DD=4 bytes per operand
+}
+
+/// Assembles the classic ARM subset (Intel-free, ARM syntax) at `base`.
+/// Pass 1 sizes instructions with dummy label resolution to the pc.
+pub fn assemble_arm(
+    lines: &[alloc::string::String],
+    base: u16,
+) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    use alloc::collections::BTreeMap;
+    use alloc::format;
+    use alloc::vec::Vec;
+
+    fn normalize(token: &str) -> alloc::string::String {
+        token
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<alloc::string::String>()
+            .to_ascii_uppercase()
+    }
+
+    let mut parsed: Vec<AParsed> = Vec::new();
+    for line in lines {
+        let without_comment = line.split(';').next().unwrap_or("");
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (label, rest) = match trimmed.split_once(':') {
+            Some((candidate, rest))
+                if !candidate.trim().is_empty()
+                    && candidate
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !candidate.contains('[') =>
+            {
+                (Some(normalize(candidate)), rest.trim())
+            }
+            _ => (None, trimmed),
+        };
+        if rest.is_empty() {
+            parsed.push(AParsed {
+                label,
+                mnemonic: String::new(),
+                base: String::new(),
+                cond: 0xE,
+                s_flag: false,
+                ops: Vec::new(),
+                directive: None,
+            });
+            continue;
+        }
+        let first_word = rest.split_whitespace().next().unwrap_or("");
+        let upper_first = first_word.to_ascii_uppercase();
+        if matches!(upper_first.as_str(), "DB" | "DW" | "DD") {
+            let size = match upper_first.as_str() {
+                "DB" => 1,
+                "DW" => 2,
+                _ => 4,
+            };
+            let operand_text = &rest[first_word.len()..];
+            let ops = if operand_text.trim().is_empty() {
+                Vec::new()
+            } else {
+                a_split_top(&normalize(operand_text))
+            };
+            parsed.push(AParsed {
+                label,
+                mnemonic: upper_first,
+                base: String::new(),
+                cond: 0xE,
+                s_flag: false,
+                ops,
+                directive: Some(size),
+            });
+            continue;
+        }
+        let (base_name, cond, s_flag, operand_text) =
+            if let Some(sp) = arm_split_mnemonic(&upper_first) {
+                (sp.0, sp.1, sp.2, normalize(&rest[first_word.len()..]))
+            } else if let Some((b, c, s, len)) = arm_split_compact(&normalize(rest)) {
+                let compact = normalize(rest);
+                (b, c, s, compact[len..].to_string())
+            } else {
+                let end = rest
+                    .find(|ch: char| !ch.is_ascii_alphabetic())
+                    .unwrap_or(rest.len());
+                let shown = if end == 0 { rest } else { &rest[..end] };
+                return Err(format!("bad operands for {}", shown.to_ascii_uppercase()));
+            };
+        let ops = if operand_text.is_empty() {
+            Vec::new()
+        } else {
+            let trimmed = operand_text.strip_prefix(',').unwrap_or(&operand_text);
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                a_split_top(trimmed)
+            }
+        };
+        parsed.push(AParsed {
+            label,
+            mnemonic: upper_first,
+            base: base_name,
+            cond,
+            s_flag,
+            ops,
+            directive: None,
+        });
+    }
+
+    let mut labels: BTreeMap<String, u32> = BTreeMap::new();
+    let mut pc = base as u32;
+    for line in &parsed {
+        if let Some(label) = &line.label {
+            if labels.insert(label.clone(), pc).is_some() {
+                return Err(format!("duplicate label {label}"));
+            }
+        }
+        if let Some(size) = line.directive {
+            pc += size * line.ops.len() as u32;
+        } else if !line.mnemonic.is_empty() {
+            let n = arm_encode_sized(&line.base, line.cond, line.s_flag, &line.ops, pc)?;
+            pc = pc.wrapping_add(n as u32);
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut pc = base as u32;
+    for line in &parsed {
+        if let Some(size) = line.directive {
+            for op in &line.ops {
+                let value = arm_value(op, &labels)? as u64;
+                out.extend_from_slice(&(value as u32).to_le_bytes()[..size as usize]);
+                pc += size;
+            }
+        } else if !line.mnemonic.is_empty() {
+            let encoded = arm_encode(&line.base, line.cond, line.s_flag, &line.ops, &labels, pc)?;
+            pc = pc.wrapping_add(encoded.len() as u32);
+            out.extend_from_slice(&encoded);
+        }
+    }
+    Ok(out)
+}
+
+/// No-whitespace fallback for lines like `MOVR0,#5`: finds the
+/// longest known mnemonic (base + optional cond + optional S) that
+/// prefixes the compacted line and leaves a plausible operand start.
+/// Returns (base, cond, s_flag, prefix length in bytes).
+fn arm_split_compact(compact: &str) -> Option<(alloc::string::String, u32, bool, usize)> {
+    let mut candidates: alloc::vec::Vec<(alloc::string::String, u32, bool, alloc::string::String)> =
+        alloc::vec::Vec::new();
+    for b in ARM_BASES {
+        candidates.push(((*b).to_string(), 0xE, false, (*b).to_string()));
+        candidates.push(((*b).to_string(), 0xE, true, alloc::format!("{b}S")));
+        for (cname, code) in ARM_CONDS {
+            candidates.push(((*b).to_string(), *code, false, alloc::format!("{b}{cname}")));
+            candidates.push(((*b).to_string(), *code, true, alloc::format!("{b}{cname}S")));
+        }
+    }
+    candidates.sort_by_key(|c| core::cmp::Reverse(c.3.len()));
+    for (base, cond, s_flag, text) in candidates {
+        if let Some(rest) = compact.strip_prefix(&text) {
+            if rest.is_empty() {
+                return Some((base, cond, s_flag, text.len()));
+            }
+            let first = rest.chars().next().unwrap();
+            let operand_start = first.is_ascii_digit()
+                || matches!(first, '#' | '[' | '{' | '$' | '-' | '+' | '_')
+                || rest.starts_with("R0")
+                || ["SP", "LR", "PC", "FP"].iter().any(|r| rest.starts_with(r))
+                || (matches!(base.as_str(), "B" | "BL" | "BX" | "BLX")
+                    && first.is_ascii_alphabetic());
+            if operand_start {
+                return Some((base, cond, s_flag, text.len()));
+            }
+        }
+    }
+    None
+}
+
+/// Sizes one instruction in pass 1 by encoding with every label
+/// resolving to the current pc (range checks that depend on real
+/// distances are re-validated in pass 2).
+fn arm_encode_sized(
+    base: &str,
+    cond: u32,
+    s_flag: bool,
+    ops: &[alloc::string::String],
+    pc: u32,
+) -> Result<usize, alloc::string::String> {
+    let mut labels: alloc::collections::BTreeMap<alloc::string::String, u32> =
+        alloc::collections::BTreeMap::new();
+    // Pre-seed every label-looking operand so resolution succeeds.
+    for op in ops {
+        for token in op.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if !token.is_empty() && !token.starts_with('#') {
+                labels.insert(token.to_string(), pc);
+            }
+        }
+    }
+    let encoded = arm_encode(base, cond, s_flag, ops, &labels, pc)?;
+    Ok(encoded.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4619,6 +6500,130 @@ mod tests {
         assert_eq!(bytes, vec![0xB8, 0x34, 0x12, 0x89, 0x06, 0x00, 0x10]);
         let bad = assemble_8086(&["FOO".to_string()], 0x8000).unwrap_err();
         assert!(bad.contains("bad operands for FOO"), "{bad}");
+    }
+
+    #[test]
+    fn arm_assembled_loop_executes() {
+        // MOV R0,#0; MOV R1,#5; loop: ADD R0,R0,#1; SUBS R1,R1,#1;
+        // BNE loop; MOV PC,LR
+        let lines: Vec<String> = [
+            "MOV R0,#0",
+            "MOV R1,#5",
+            "loop: ADD R0,R0,#1",
+            "SUBS R1,R1,#1",
+            "BNE loop",
+            "MOV PC,LR",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let bytes = assemble_arm(&lines, 0x8000).unwrap();
+        let mut cpu = Arm::new();
+        cpu.load_bytes(0x8000, &bytes);
+        cpu.set_pc(0x8000);
+        cpu.run(1000);
+        assert_eq!(cpu.r[0], 5);
+        assert_eq!(cpu.r[1], 0);
+        assert!(cpu.is_halted());
+    }
+
+    #[test]
+    fn arm_conditional_and_flags() {
+        // Mirrors the cabinet execution case: result R0 = 7.
+        let lines: Vec<String> = [
+            "MOV R0,#1",
+            "CMP R0,#1",
+            "ADDEQ R0,R0,#5",
+            "CMP R0,#7",
+            "ADDNE R0,R0,#1",
+            "MOV PC,LR",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let bytes = assemble_arm(&lines, 0x8000).unwrap();
+        let mut cpu = Arm::new();
+        cpu.load_bytes(0x8000, &bytes);
+        cpu.set_pc(0x8000);
+        cpu.run(1000);
+        assert_eq!(cpu.r[0], 7);
+    }
+
+    #[test]
+    fn arm_shift_and_block_transfer() {
+        // MOV R1,#5; LSL R0,R1,#2; STMIA R4,{R0,R1}; LDMIA R4,{R2,R3};
+        // MOV PC,LR  (R4 = 0 at reset, memory at 0)
+        let lines: Vec<String> = [
+            "MOV R1,#5",
+            "LSL R0,R1,#2",
+            "STMIA R4,{R0,R1}",
+            "LDMIA R4,{R2,R3}",
+            "MOV PC,LR",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let bytes = assemble_arm(&lines, 0x8000).unwrap();
+        let mut cpu = Arm::new();
+        cpu.load_bytes(0x8000, &bytes);
+        cpu.set_pc(0x8000);
+        cpu.run(1000);
+        assert_eq!(cpu.r[0], 20);
+        assert_eq!(cpu.r[2], 20);
+        assert_eq!(cpu.r[3], 5);
+        assert_eq!(cpu.read(0), 20);
+        assert_eq!(cpu.read(4), 5);
+    }
+
+    #[test]
+    fn arm_assembler_encodings() {
+        let word = |text: &str| -> u32 {
+            let bytes = assemble_arm(&[text.to_string()], 0x8000).unwrap();
+            u32::from_le_bytes(bytes[..4].try_into().unwrap())
+        };
+        assert_eq!(word("MOV R0,#5"), 0xE3A0_0005);
+        assert_eq!(word("MOV PC,LR"), 0xE1A0_F00E);
+        assert_eq!(word("CMP R0,#1"), 0xE350_0001);
+        assert_eq!(word("ADD R0,R1,R2"), 0xE081_0002);
+        assert_eq!(word("MOV R0,#0x1000"), 0xE3A0_0A01);
+        assert_eq!(word("BX LR"), 0xE12F_FF1E);
+        let bad = assemble_arm(&["FOO R0".to_string()], 0x8000).unwrap_err();
+        assert!(bad.contains("bad operands for FOO"), "{bad}");
+    }
+
+    #[test]
+    fn arm_flags_carry_chain_and_signed_load() {
+        let run_lines = |lines: &[&str]| -> Arm {
+            let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+            let bytes = assemble_arm(&owned, 0x8000).unwrap();
+            let mut cpu = Arm::new();
+            cpu.load_bytes(0x8000, &bytes);
+            cpu.set_pc(0x8000);
+            cpu.run(1000);
+            cpu
+        };
+        // MVN R1,#0; MOV R2,#0; ADDS R3,R1,#1; ADC R0,R2,#0 -> carry makes R0=1.
+        let cpu = run_lines(&[
+            "MVN R1,#0",
+            "MOV R2,#0",
+            "ADDS R3,R1,#1",
+            "ADC R0,R2,#0",
+            "MOV PC,LR",
+        ]);
+        assert_eq!(cpu.r[0], 1);
+        // MOV R1,#0; MOV R0,#0xF0; STRB R0,[R1]; LDRSB R2,[R1]; MOV R0,R2 -> sign-extended.
+        let cpu = run_lines(&[
+            "MOV R1,#0",
+            "MOV R0,#0xF0",
+            "STRB R0,[R1]",
+            "LDRSB R2,[R1]",
+            "MOV R0,R2",
+            "MOV PC,LR",
+        ]);
+        assert_eq!(cpu.r[0], 0xFFFF_FFF0);
+        // MOV R0,#1; CMP R0,#1; MRS R0,CPSR -> Z+C set over mode 0x10.
+        let cpu = run_lines(&["MOV R0,#1", "CMP R0,#1", "MRS R0,CPSR", "MOV PC,LR"]);
+        assert_eq!(cpu.r[0], 0x6000_0010);
     }
 
     #[test]
