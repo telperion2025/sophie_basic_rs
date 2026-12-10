@@ -1181,3 +1181,15 @@ fn arm64_baremetal_rejects_concat() {
     let source = "10 PRINT \"A\"+\"B\"\n20 END\n";
     assert!(sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).is_err());
 }
+
+#[test]
+fn arm64_baremetal_compiles_input() {
+    let source = "10 INPUT A\n20 INPUT B$\n30 PRINT A;B$\n40 END\n";
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm64).unwrap();
+}
+
+#[test]
+fn arm32_baremetal_compiles_input() {
+    let source = "10 INPUT A\n20 INPUT B$\n30 PRINT A;B$\n40 END\n";
+    sophie_basic::arm::compile_program_baremetal_elf(source, ArmMode::Arm32).unwrap();
+}

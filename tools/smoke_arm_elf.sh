@@ -409,6 +409,24 @@ run_baremetal() {
     printf 'got: [%s]\n' "$out"
     exit 1
   fi
+  cat > "$TMP/barein.bas" <<'BAS'
+10 INPUT A
+20 INPUT B$
+30 INPUT C,D$
+40 PRINT "[";A;",";B$;",";C;",";D$;"]"
+50 END
+BAS
+  printf '7\nhello\n-12\nworld\n' > "$TMP/bstdin.txt"
+  "$BIN" "$flag" "$TMP/barein.bas" "$TMP/barein.$arch"
+  out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/barein.$arch" -display none -serial stdio -monitor none -semihosting < "$TMP/bstdin.txt" 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="${out%__SOPHIE_CAPTURE_END__}"
+  expected=$'[7,hello,-12,world]\n'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL $arch baremetal-input"
+    printf 'expected: [%s]\n' "$expected"
+    printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
   echo "ok $arch baremetal"
 }
 

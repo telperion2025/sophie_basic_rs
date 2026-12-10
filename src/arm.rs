@@ -4556,18 +4556,14 @@ impl Compiler {
     }
 
     fn emit_input(&mut self, names: &[String]) -> Result<()> {
-        if self.baremetal {
-            return Err(BasicError::new(
-                "ARM compiler: INPUT not available baremetal",
-            ));
-        }
-
-        // Read one line per name from stdin (Linux read syscall, one byte at a
-        // time so piped input is consumed exactly line by line). Bytes are
-        // stored up to 255 in a per-target .data buffer; the rest of the line
-        // is consumed and discarded. A trailing carriage return is stripped.
-        // EOF/error yields an empty line (string "") or VAL("") == 0 (numeric),
-        // matching native READ-past-end behaviour rather than hosted errors.
+        // Read one line per name from stdin (Linux read syscall, or PL011
+        // UART RX polling on baremetal), one byte at a time so piped input is
+        // consumed exactly line by line. Bytes are stored up to 255 in a
+        // per-target .data buffer; the rest of the line is consumed and
+        // discarded. A trailing carriage return is stripped. EOF/error (Linux
+        // only; baremetal RX polls until a byte arrives) yields an empty line
+        // (string "") or VAL("") == 0 (numeric), matching native
+        // READ-past-end behaviour rather than hosted errors.
         const BUFFER_LEN: usize = 256;
         const MAX_STORED: i64 = 255;
         for name in names {
@@ -4584,25 +4580,56 @@ impl Compiler {
             self.emit_adr(3, buffer_offset); // buffer base
             self.emit_adr(9, scratch_offset); // 1-byte read scratch
             self.emit_imm(4, 0)?; // stored length
-            self.place_label(loop_label);
-            self.emit_imm(0, 0)?; // fd 0
-            self.emit_move(1, 9)?; // buf = scratch
-            self.emit_imm(2, 1)?; // len 1
-            match self.mode {
-                ArmMode::Arm64 => {
-                    self.emit_imm(8, 63)?; // SYS_read
-                    self.emit_word(0xD400_0001, "svc #0");
-                }
-                ArmMode::Arm32 => {
-                    self.emit_imm(7, 3)?; // SYS_read
-                    self.emit_word(0xEF00_0000, "svc #0");
-                }
+            if self.baremetal {
+                self.emit_imm(10, 0x0900_0018)?; // UARTFR
+                self.emit_imm(11, 0x0900_0000)?; // UARTDR
+                self.emit_imm(12, 16)?; // RXFE mask (survives the store path)
             }
-            self.emit_cmp_imm(0, 0);
-            self.emit_bcond_label(0xD, done_label); // le => EOF/error
-            match self.mode {
-                ArmMode::Arm64 => self.emit_word(0x3940_0126, "ldrb w6, [x9]"),
-                ArmMode::Arm32 => self.emit_word(0xE5D9_6000, "ldrb r6, [r9]"),
+            self.place_label(loop_label);
+            if self.baremetal {
+                let poll_label = self.new_label();
+                self.place_label(poll_label);
+                self.emit_load_base(6, 10)?;
+                match self.mode {
+                    ArmMode::Arm64 => {
+                        self.emit_word(0x8A00_0000 | (12 << 16) | (6 << 5) | 6, "and x6, x6, x12")
+                    }
+                    ArmMode::Arm32 => {
+                        self.emit_word(0xE000_0000 | (6 << 16) | (6 << 12) | 12, "and r6, r6, r12")
+                    }
+                }
+                self.emit_cmp_imm(6, 0);
+                self.emit_bcond_label(1, poll_label); // ne => RX FIFO empty, wait
+                self.emit_load_base(6, 11)?; // UARTDR (byte + error flags)
+                self.emit_imm(9, 255)?;
+                match self.mode {
+                    ArmMode::Arm64 => {
+                        self.emit_word(0x8A00_0000 | (9 << 16) | (6 << 5) | 6, "and x6, x6, x9")
+                    }
+                    ArmMode::Arm32 => {
+                        self.emit_word(0xE000_0000 | (6 << 16) | (6 << 12) | 9, "and r6, r6, r9")
+                    }
+                }
+            } else {
+                self.emit_imm(0, 0)?; // fd 0
+                self.emit_move(1, 9)?; // buf = scratch
+                self.emit_imm(2, 1)?; // len 1
+                match self.mode {
+                    ArmMode::Arm64 => {
+                        self.emit_imm(8, 63)?; // SYS_read
+                        self.emit_word(0xD400_0001, "svc #0");
+                    }
+                    ArmMode::Arm32 => {
+                        self.emit_imm(7, 3)?; // SYS_read
+                        self.emit_word(0xEF00_0000, "svc #0");
+                    }
+                }
+                self.emit_cmp_imm(0, 0);
+                self.emit_bcond_label(0xD, done_label); // le => EOF/error
+                match self.mode {
+                    ArmMode::Arm64 => self.emit_word(0x3940_0126, "ldrb w6, [x9]"),
+                    ArmMode::Arm32 => self.emit_word(0xE5D9_6000, "ldrb r6, [r9]"),
+                }
             }
             self.emit_cmp_imm(6, 10); // '\n'
             self.emit_bcond_label(0, done_label); // eq
