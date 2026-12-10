@@ -27,7 +27,7 @@ use crate::cpu::{
 use crate::error::{BasicError, Result};
 use crate::parser::{parse_expression, Line, Program};
 use crate::platform::{ConsoleIO, FileError, FileIO};
-use crate::value::{compare, format_number, Value};
+use crate::value::{compare, format_number, format_number_at, Value};
 
 #[derive(Debug, Clone)]
 struct Array {
@@ -603,6 +603,7 @@ pub struct Runtime<'a, C = QueueConsole> {
     private_store: HashMap<(bool, String), HashMap<String, Value>>,
     call_stack: Vec<(bool, String)>,
     private_calls: Vec<Vec<String>>,
+    at_pct: u32,
     on_error: Option<Vec<Stmt>>,
     on_error_local: bool,
     on_error_prev: Option<Vec<Stmt>>,
@@ -639,6 +640,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             private_store: HashMap::new(),
             call_stack: Vec::new(),
             private_calls: Vec::new(),
+            at_pct: crate::value::DEFAULT_AT_PCT,
             on_error: None,
             on_error_local: false,
             on_error_prev: None,
@@ -2142,12 +2144,20 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     s.chars().next().map(|c| c as u32).unwrap_or(0) as f64
                 ))
             }
-            "STR$" => Ok(Value::Str(
-                values
+            "STR$" => {
+                let n = values
                     .first()
                     .ok_or_else(|| BasicError::new("Mistake"))?
-                    .as_str(),
-            )),
+                    .as_num()?;
+                // BBC: byte 3 of @% enables @% formatting for STR$;
+                // otherwise STR$ uses the default G9 form.
+                let text = if (self.at_pct >> 24) & 0xFF != 0 {
+                    format_number_at(n, self.at_pct as i64)
+                } else {
+                    format_number(n)
+                };
+                Ok(Value::Str(text))
+            }
             "VAL" => {
                 let s = one_str(&values)?;
                 Ok(Value::Num(
@@ -2234,6 +2244,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if name.eq_ignore_ascii_case("P%") {
             return Ok(Value::Num(self.p_percent as f64));
         }
+        if name == "@%" {
+            return Ok(Value::Num(self.at_pct as f64));
+        }
         self.vars
             .get(&name.to_ascii_uppercase())
             .cloned()
@@ -2244,6 +2257,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let value = coerce_for_name(name, value)?;
         if name.eq_ignore_ascii_case("P%") {
             self.p_percent = value.as_int()?;
+            return Ok(());
+        }
+        if name == "@%" {
+            self.at_pct = value.as_int()? as u32;
             return Ok(());
         }
         self.vars.insert(name.to_ascii_uppercase(), value);
@@ -2262,9 +2279,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let mut text = String::new();
         for (index, item) in items.iter().enumerate() {
             let value = self.eval(&item.expr)?;
-            let raw = value.as_str();
+            let raw = match &value {
+                Value::Num(n) => {
+                    if !n.is_finite() {
+                        return Err(BasicError::new("Number too big"));
+                    }
+                    format_number_at(*n, self.at_pct as i64)
+                }
+                Value::Str(s) => s.clone(),
+            };
             if index == 0 && matches!(value, Value::Num(_)) {
-                text.push_str(&format!("{:>10}", raw));
+                let width = (self.at_pct & 0xFF) as usize;
+                text.push_str(&format!("{raw:>width$}"));
             } else {
                 text.push_str(&raw);
             }

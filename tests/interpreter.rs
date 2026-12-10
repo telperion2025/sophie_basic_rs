@@ -662,6 +662,47 @@ fn restore_error_restores_previous_handler() {
 }
 
 #[test]
+fn float_print_uses_g9_formatting() {
+    // Differential-verified against the original Python interpreter:
+    // default @% is G9 (9 significant digits, BBC exponent style).
+    assert_eq!(
+        run("10 PRINT 1/3\n20 PRINT 0.1\n30 PRINT 123456.789\n40 PRINT 1E12\n50 PRINT 0.00001\n"),
+        "0.333333333\n       0.1\n123456.789\n      1E12\n      1E-5\n"
+    );
+}
+
+#[test]
+fn at_pct_controls_print_and_str_dollar() {
+    let source = r#"
+10 PRINT @%
+20 @%=67850
+30 PRINT 1/3
+40 PRINT STR$(1/3)
+50 @%=16845066
+60 PRINT STR$(1/3)
+70 @%=131594
+80 PRINT 1/3
+90 END
+"#;
+    // E-format via @%, STR$ plain until byte 3 of @% is set, then F2.
+    assert_eq!(
+        run(source),
+        "      2314\n3.33333333E-1\n0.333333333\n3.33333333E-1\n      0.33\n"
+    );
+}
+
+#[test]
+fn non_finite_numbers_are_number_too_big() {
+    let error = run_source("10 PRINT 1e308*10\n", Vec::new()).unwrap_err();
+    assert_eq!(error.line, Some(10));
+    assert!(
+        error.message.contains("Number too big"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn unhandled_error_has_line() {
     let error = run_source("10 ERROR 7,\"bad\"\n", Vec::new()).unwrap_err();
     assert_eq!(error.line, Some(10));

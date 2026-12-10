@@ -60,7 +60,6 @@ Not yet implemented:
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound
 - full native ARM ABI: string params/ops, more output-parameter forms
-- float formatting
 - CPU cabinet / emulation backends beyond the retained 6502/Z80/8086/ARMv1-3 subset cores
 - inline assembler beyond the 6502/Z80/8086/ARM subsets (`ASM`/`CPU`/`?&`/`!&` hosted support exists for those CPUs; native-ARM `CALL`/`USR` take a runtime address and branch to it with genuine machine code)
 - SOPHIE libraries
