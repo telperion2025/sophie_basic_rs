@@ -12,6 +12,15 @@ pub trait ConsoleIO {
     fn write(&mut self, bytes: &[u8]);
     /// Returns the next input line without its terminator, or `None` at EOF.
     fn read_line(&mut self) -> Option<String>;
+    /// Consumes the console and returns any output it buffered.
+    /// Rendering consoles (framebuffer, UART) return an empty string:
+    /// their output has already gone to the device.
+    fn into_output(self) -> String
+    where
+        Self: Sized,
+    {
+        String::new()
+    }
 }
 
 /// Why a file operation failed: unknown/wrong-mode handle vs. I/O error.

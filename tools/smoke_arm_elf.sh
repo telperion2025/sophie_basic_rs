@@ -499,7 +499,7 @@ run_framebuffer_rust() {
   rustup target add aarch64-unknown-none >/dev/null 2>&1 || true
   RUSTFLAGS="-C link-arg=-Texamples/baremetal-aarch64.ld" \
     cargo build --quiet --example framebuffer --no-default-features --target aarch64-unknown-none
-  out="$(timeout 6s qemu-system-aarch64 -M virt -cpu cortex-a57 -device virtio-gpu-device -kernel target/aarch64-unknown-none/debug/examples/framebuffer -display none -serial stdio -monitor none 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="$(printf '21\n' | timeout 6s qemu-system-aarch64 -M virt -cpu cortex-a57 -device virtio-gpu-device -kernel target/aarch64-unknown-none/debug/examples/framebuffer -display none -serial stdio -monitor none 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   out="${out%__SOPHIE_CAPTURE_END__}"
   expected=$'FB-OK\n'
   if [ "$out" != "$expected" ]; then

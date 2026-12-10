@@ -1,4 +1,39 @@
-use sophie_basic::run_source;
+use sophie_basic::platform::ConsoleIO;
+use sophie_basic::runtime::Runtime;
+use sophie_basic::{parse_program, run_source};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+#[derive(Clone)]
+struct CaptureConsole {
+    input: VecDeque<String>,
+    captured: Rc<RefCell<Vec<u8>>>,
+}
+
+impl ConsoleIO for CaptureConsole {
+    fn write(&mut self, bytes: &[u8]) {
+        self.captured.borrow_mut().extend_from_slice(bytes);
+    }
+
+    fn read_line(&mut self) -> Option<String> {
+        self.input.pop_front()
+    }
+}
+
+#[test]
+fn runtime_runs_on_custom_console() {
+    let program = parse_program("10 INPUT A\n20 PRINT A*2\n").unwrap();
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let console = CaptureConsole {
+        input: VecDeque::from(["21".to_string()]),
+        captured: Rc::clone(&captured),
+    };
+    let output = Runtime::with_console_io(&program, console).run().unwrap();
+    // Rendering consoles buffer no output of their own.
+    assert_eq!(output, "");
+    assert_eq!(String::from_utf8_lossy(&captured.borrow()), "        42\n");
+}
 
 fn run(source: &str) -> String {
     run_source(source, Vec::new()).unwrap()

@@ -556,13 +556,13 @@ impl QueueConsole {
             output: Vec::new(),
         }
     }
-
-    pub fn into_output(self) -> String {
-        String::from_utf8_lossy(&self.output).into_owned()
-    }
 }
 
 impl ConsoleIO for QueueConsole {
+    fn into_output(self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
     fn write(&mut self, bytes: &[u8]) {
         self.output.extend_from_slice(bytes);
     }
@@ -579,11 +579,11 @@ enum AsmCpu {
     X86,
 }
 
-pub struct Runtime<'a> {
+pub struct Runtime<'a, C = QueueConsole> {
     program: &'a Program,
     vars: HashMap<String, Value>,
     arrays: HashMap<String, Array>,
-    console: QueueConsole,
+    console: C,
     rng: u64,
     steps: usize,
     functions: HashMap<String, FunctionDef>,
@@ -605,12 +605,10 @@ pub struct Runtime<'a> {
     p_percent: i64,
 }
 
-impl<'a> Runtime<'a> {
-    pub fn new(program: &'a Program, input: Vec<String>) -> Self {
-        Self::with_console(program, QueueConsole::new(input))
-    }
-
-    pub fn with_console(program: &'a Program, console: QueueConsole) -> Self {
+impl<'a, C: ConsoleIO> Runtime<'a, C> {
+    /// Runs `program` against any console backend (hosted queue,
+    /// baremetal framebuffer, ...).
+    pub fn with_console_io(program: &'a Program, console: C) -> Self {
         let mut runtime = Self {
             program,
             vars: HashMap::new(),
@@ -2133,6 +2131,16 @@ impl<'a> Runtime<'a> {
             text.push('\n');
         }
         Ok(text)
+    }
+}
+
+impl<'a> Runtime<'a, QueueConsole> {
+    pub fn new(program: &'a Program, input: Vec<String>) -> Self {
+        Self::with_console_io(program, QueueConsole::new(input))
+    }
+
+    pub fn with_console(program: &'a Program, console: QueueConsole) -> Self {
+        Self::with_console_io(program, console)
     }
 }
 
