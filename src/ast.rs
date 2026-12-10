@@ -135,8 +135,12 @@ pub enum Stmt {
     },
     Local(Vec<String>),
     Private(Vec<String>),
-    OnError(Vec<Stmt>),
+    OnError {
+        handler: Vec<Stmt>,
+        local: bool,
+    },
     OnErrorOff,
+    RestoreError,
     Error {
         code: Option<Expr>,
         message: Expr,

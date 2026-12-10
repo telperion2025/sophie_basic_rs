@@ -583,6 +583,11 @@ enum AsmCpu {
     Arm(u8),
 }
 
+/// Saved ON ERROR state triple for one PROC/FN frame.
+type ErrorTriple = (Option<Vec<Stmt>>, bool, Option<Vec<Stmt>>);
+/// Saved DATA-table state for LOCAL DATA.
+type DataSave = (usize, Vec<(u32, Value)>);
+
 pub struct Runtime<'a, C = QueueConsole> {
     program: &'a Program,
     vars: HashMap<String, Value>,
@@ -599,6 +604,12 @@ pub struct Runtime<'a, C = QueueConsole> {
     call_stack: Vec<(bool, String)>,
     private_calls: Vec<Vec<String>>,
     on_error: Option<Vec<Stmt>>,
+    on_error_local: bool,
+    on_error_prev: Option<Vec<Stmt>>,
+    // Per-frame saved (handler, local, prev) triples, parallel to frames.
+    error_saves: Vec<Option<ErrorTriple>>,
+    // Per-frame saved (data_pos, data) pairs for LOCAL DATA.
+    data_saves: Vec<Option<DataSave>>,
     error_active: bool,
     err: i64,
     erl: u32,
@@ -629,6 +640,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             call_stack: Vec::new(),
             private_calls: Vec::new(),
             on_error: None,
+            on_error_local: false,
+            on_error_prev: None,
+            error_saves: Vec::new(),
+            data_saves: Vec::new(),
             error_active: false,
             err: 0,
             erl: 0,
@@ -733,6 +748,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 if self.steps > 10_000_000 {
                     return Err(BasicError::at("Program step limit", number));
                 }
+                let mut handler_goto = false;
                 let flow = match self.exec_stmt(stmt, index) {
                     Ok(flow) => flow,
                     Err(error) => {
@@ -740,19 +756,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         if self.error_active {
                             return Err(error);
                         }
-                        let Some(handler) = self.on_error.take() else {
+                        let Some(handler) = self.on_error.clone() else {
                             return Err(error);
                         };
+                        let was_local = self.on_error_local;
+                        self.on_error = None;
                         self.err = error.code.unwrap_or(0);
                         self.erl = error.line.unwrap_or(number);
                         self.report = error.message.clone();
                         self.error_active = true;
                         let mut flow = Flow::End;
-                        for handler_stmt in handler {
-                            match self.exec_stmt(&handler_stmt, index) {
+                        let mut completed = true;
+                        for handler_stmt in &handler {
+                            match self.exec_stmt(handler_stmt, index) {
                                 Ok(Flow::Next) => {}
                                 Ok(other) => {
                                     flow = other;
+                                    completed = false;
                                     break;
                                 }
                                 Err(handler_error) => {
@@ -762,6 +782,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             }
                         }
                         self.error_active = false;
+                        if was_local {
+                            // A LOCAL handler runs in the owning PROC/FN:
+                            // restore the handler saved for this frame and
+                            // leave the PROC (fall-through counts as
+                            // RETURN, as in the original executor).
+                            self.restore_error_from_frame_save();
+                            if completed {
+                                flow = Flow::Return;
+                            } else if matches!(flow, Flow::Goto(_)) {
+                                handler_goto = true;
+                            }
+                        }
                         flow
                     }
                 };
@@ -771,6 +803,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         let target_index = self.program.index_of(target).ok_or_else(|| {
                             BasicError::at(format!("No such line {}", target), number)
                         })?;
+                        // A GOTO from a LOCAL error handler escapes the
+                        // PROC/FN body to the caller, abandoning this
+                        // activation like the original. (Other gotos keep
+                        // the existing range behaviour, e.g. the internal
+                        // DEF-skip jump.)
+                        if handler_goto && stop_on_return && !(start..end).contains(&target_index) {
+                            return Ok(Flow::Goto(target));
+                        }
                         index = target_index;
                         continue 'lines;
                     }
@@ -901,12 +941,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 self.localize_private(names)?;
                 Ok(Flow::Next)
             }
-            Stmt::OnError(handler) => {
+            Stmt::OnError { handler, local } => {
+                if *local {
+                    self.save_error_for_frame();
+                }
+                self.on_error_prev = self.on_error.clone();
+                self.on_error_local = *local;
                 self.on_error = Some(handler.clone());
                 Ok(Flow::Next)
             }
             Stmt::OnErrorOff => {
                 self.on_error = None;
+                self.on_error_local = false;
+                Ok(Flow::Next)
+            }
+            Stmt::RestoreError => {
+                self.on_error = self.on_error_prev.clone();
+                self.on_error_local = false;
                 Ok(Flow::Next)
             }
             Stmt::Error { code, message } => {
@@ -1259,17 +1310,61 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
+    /// Saves the current ON ERROR triple into the top frame (once),
+    /// mirroring `LOCAL ERROR` / `ON ERROR LOCAL` in the original.
+    fn save_error_for_frame(&mut self) {
+        if let Some(slot) = self.error_saves.last_mut() {
+            if slot.is_none() {
+                *slot = Some((
+                    self.on_error.clone(),
+                    self.on_error_local,
+                    self.on_error_prev.clone(),
+                ));
+            }
+        }
+    }
+
+    /// Takes the top frame's saved ON ERROR triple (if any) and
+    /// installs it as the current handler state.
+    fn restore_error_from_frame_save(&mut self) {
+        if let Some(Some((handler, local, prev))) = self.error_saves.last_mut().map(|s| s.take()) {
+            self.on_error = handler;
+            self.on_error_local = local;
+            self.on_error_prev = prev;
+        }
+    }
+
     fn localize_names(&mut self, names: &[String]) -> Result<()> {
-        let Some(frame) = self.frames.last_mut() else {
+        if self.frames.is_empty() {
             return Err(BasicError::new("Mistake"));
-        };
+        }
+        // LOCAL ERROR / LOCAL DATA save runtime state into the frame
+        // instead of creating local variables of those names.
+        for name in names {
+            match name.to_ascii_uppercase().as_str() {
+                "ERROR" => self.save_error_for_frame(),
+                "DATA" => {
+                    if let Some(slot) = self.data_saves.last_mut() {
+                        if slot.is_none() {
+                            *slot = Some((self.data_pos, self.data.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut saved = Vec::with_capacity(names.len());
         for name in names {
             let key = name.to_ascii_uppercase();
+            if key == "ERROR" || key == "DATA" {
+                continue;
+            }
             saved.push((key.clone(), self.vars.get(&key).cloned()));
             self.vars.insert(key, Value::default_for_name(name));
         }
-        frame.extend(saved);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.extend(saved);
+        }
         Ok(())
     }
 
@@ -1349,6 +1444,15 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
         }
         self.private_calls.pop();
+        if let Some(Some((handler, local, prev))) = self.error_saves.pop() {
+            self.on_error = handler;
+            self.on_error_local = local;
+            self.on_error_prev = prev;
+        }
+        if let Some(Some((pos, data))) = self.data_saves.pop() {
+            self.data_pos = pos;
+            self.data = data;
+        }
         if let Some(frame) = self.frames.pop() {
             for (name, old) in frame.into_iter().rev() {
                 // A recursive PRIVATE activation shares the per-definition
@@ -1461,6 +1565,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         let saved = self.bind_params(&def.params, values)?;
         self.frames.push(Vec::new());
+        self.error_saves.push(None);
+        self.data_saves.push(None);
         self.call_stack.push((false, lookup.clone()));
         self.private_calls.push(Vec::new());
         let result = self.exec_lines(def.start + 1, def.end, true);
@@ -1500,6 +1606,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         let values = self.eval_args(args)?;
         let saved = self.bind_params(&def.params, values)?;
         self.frames.push(Vec::new());
+        self.error_saves.push(None);
+        self.data_saves.push(None);
         self.call_stack.push((true, lookup.clone()));
         self.private_calls.push(Vec::new());
         let result = if let Some(inline) = &def.inline {

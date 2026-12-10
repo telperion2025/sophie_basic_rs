@@ -579,6 +579,89 @@ fn on_error_print_runs_once_and_stops() {
 }
 
 #[test]
+fn on_error_local_goto_leaves_proc() {
+    let source = r#"
+10 PROCP
+20 PRINT "AFTER"
+30 END
+100 DEF PROCP
+110 ON ERROR LOCAL GOTO 200
+120 ERROR 5,"X"
+130 ENDPROC
+200 PRINT "MAIN"
+210 END
+"#;
+    assert_eq!(run(source), "MAIN\n");
+}
+
+#[test]
+fn on_error_local_restores_global_handler() {
+    let source = r#"
+10 ON ERROR GOTO 200
+20 PROCP
+30 PRINT "AFTER"
+40 ERROR 9,"Y"
+50 END
+100 DEF PROCP
+110 ON ERROR LOCAL PRINT "LOCAL ";ERR
+120 ERROR 5,"X"
+130 ENDPROC
+200 PRINT "GLOBAL ";ERR
+210 END
+"#;
+    assert_eq!(run(source), "LOCAL 5\nAFTER\nGLOBAL 9\n");
+}
+
+#[test]
+fn on_error_local_print_returns_from_proc() {
+    let source = r#"
+10 PROCP
+20 PRINT "AFTER"
+30 END
+100 DEF PROCP
+110 ON ERROR LOCAL PRINT "L";ERR
+120 ERROR 5,"X"
+130 PRINT "NO"
+140 ENDPROC
+"#;
+    assert_eq!(run(source), "L5\nAFTER\n");
+}
+
+#[test]
+fn local_error_statement_preserves_global_handler() {
+    let source = r#"
+10 ON ERROR GOTO 200
+20 PROCP
+30 ERROR 9,"Y"
+40 END
+100 DEF PROCP
+110 LOCAL ERROR
+120 ON ERROR LOCAL PRINT "L";ERR
+130 ERROR 5,"X"
+140 ENDPROC
+200 PRINT "G";ERR
+210 END
+"#;
+    assert_eq!(run(source), "L5\nG9\n");
+}
+
+#[test]
+fn restore_error_restores_previous_handler() {
+    let source = r#"
+10 ON ERROR GOTO 200
+20 ON ERROR GOTO 300
+30 RESTORE ERROR
+40 ERROR 5,"X"
+50 END
+200 PRINT "FIRST"
+210 END
+300 PRINT "SECOND"
+310 END
+"#;
+    assert_eq!(run(source), "FIRST\n");
+}
+
+#[test]
 fn unhandled_error_has_line() {
     let error = run_source("10 ERROR 7,\"bad\"\n", Vec::new()).unwrap_err();
     assert_eq!(error.line, Some(10));

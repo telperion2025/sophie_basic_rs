@@ -55,7 +55,7 @@ Implemented:
 
 Not yet implemented:
 
-- `ON ERROR LOCAL` scoping details
+- native `ON ERROR LOCAL` scoping (hosted LOCAL handlers, `LOCAL ERROR`, and `RESTORE ERROR` are implemented; the native compiler treats LOCAL handlers as global)
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
 - events, graphics, sound

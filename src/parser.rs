@@ -462,7 +462,9 @@ fn parse_library(tokens: &[Token]) -> Result<Stmt> {
 }
 
 fn parse_restore(tokens: &[Token]) -> Result<Stmt> {
-    if tokens.is_empty() {
+    if tokens.len() == 1 && tokens[0].is_ident("ERROR") {
+        Ok(Stmt::RestoreError)
+    } else if tokens.is_empty() {
         Ok(Stmt::Restore(None))
     } else {
         Ok(Stmt::Restore(Some(parse_all_expr(tokens)?)))
@@ -477,13 +479,17 @@ fn parse_on(tokens: &[Token]) -> Result<Stmt> {
     if tokens.get(pos).is_some_and(|t| t.is_ident("OFF")) {
         return Ok(Stmt::OnErrorOff);
     }
-    if tokens.get(pos).is_some_and(|t| t.is_ident("LOCAL")) {
+    let local = tokens.get(pos).is_some_and(|t| t.is_ident("LOCAL"));
+    if local {
         pos += 1;
     }
     if pos >= tokens.len() {
         return Err(BasicError::new("Mistake"));
     }
-    Ok(Stmt::OnError(parse_inline(&tokens[pos..])?))
+    Ok(Stmt::OnError {
+        handler: parse_inline(&tokens[pos..])?,
+        local,
+    })
 }
 
 fn parse_error(tokens: &[Token]) -> Result<Stmt> {

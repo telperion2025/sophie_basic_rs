@@ -1105,6 +1105,15 @@ fn arm32_compiles_on_error_print_handler() {
 }
 
 #[test]
+fn arm_compiles_on_error_local_and_restore_error() {
+    // Native treats LOCAL handlers like global ones (documented
+    // limitation); RESTORE ERROR restores the previous handler.
+    let source = "10 ON ERROR GOTO 100\n20 ON ERROR LOCAL PRINT \"L\";ERR\n30 RESTORE ERROR\n40 ERROR 1,\"x\"\n50 END\n100 PRINT \"G\"\n110 END\n";
+    sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
+}
+
+#[test]
 fn arm64_compiles_pow_and_int() {
     let source =
         "10 PRINT 2^10;2^0;0^5;(-3)^3;INT(42);INT(-7)\n20 X=3\n30 PRINT X^4;2^(1+2)\n40 END\n";

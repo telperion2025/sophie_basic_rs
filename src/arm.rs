@@ -62,6 +62,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         channel_next_offset: 0,
         error_state_offset: None,
         error_handler: None,
+        error_handler_prev: None,
         current_line: 0,
         rng_state_offset: None,
         baremetal: false,
@@ -141,6 +142,7 @@ struct Compiler {
     channel_next_offset: usize,        // .data offset of next BASIC channel id cell
     error_state_offset: Option<usize>, // .data: ERR, ERL, REPORT$ ptr/len, active flag
     error_handler: Option<Vec<Stmt>>,  // compile-time ON ERROR handler statements
+    error_handler_prev: Option<Vec<Stmt>>, // previous handler for RESTORE ERROR
     current_line: u32,                 // line being compiled (for ERL)
     rng_state_offset: Option<usize>,   // .data offset of the 64-bit RND state
     baremetal: bool,                   // emit UART/semihosting instead of Linux syscalls
@@ -5124,6 +5126,7 @@ fn compile_native_program_inner(
         channel_next_offset: 0,
         error_state_offset: None,
         error_handler: None,
+        error_handler_prev: None,
         current_line: 0,
         rng_state_offset: None,
         baremetal,
@@ -5655,10 +5658,13 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
         } => c.emit_print_hash(channel, items, *newline),
         Stmt::InputHash { channel, names } => c.emit_input_hash(channel, names),
         Stmt::CloseHash(channel) => c.emit_close_hash(channel),
-        Stmt::OnError(handler) => {
+        Stmt::OnError { handler, local: _ } => {
+            // Native handlers are compile-time: LOCAL is accepted and
+            // treated like a global ON ERROR (documented limitation).
             let active_off = c.error_cell(4);
             c.emit_imm(0, 0)?;
             c.emit_store_private_num(0, active_off)?;
+            c.error_handler_prev = c.error_handler.clone();
             c.error_handler = Some(handler.clone());
             Ok(())
         }
@@ -5667,6 +5673,13 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             c.emit_imm(0, 0)?;
             c.emit_store_private_num(0, active_off)?;
             c.error_handler = None;
+            Ok(())
+        }
+        Stmt::RestoreError => {
+            let active_off = c.error_cell(4);
+            c.emit_imm(0, 0)?;
+            c.emit_store_private_num(0, active_off)?;
+            c.error_handler = c.error_handler_prev.clone();
             Ok(())
         }
         Stmt::Error { code, message } => c.emit_error_stmt(code, message),

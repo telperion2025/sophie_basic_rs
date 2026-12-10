@@ -207,7 +207,7 @@ fn rename_stmt(stmt: &mut Stmt, names: &[String], prefix: &str) -> Result<()> {
                 }
             }
         }
-        Stmt::OnError(handler) => {
+        Stmt::OnError { handler, .. } => {
             for nested in handler {
                 rename_stmt(nested, names, prefix)?;
             }
