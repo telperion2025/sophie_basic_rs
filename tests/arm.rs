@@ -1307,6 +1307,51 @@ fn native_asm_rejects_other_mode_mnemonics() {
 }
 
 #[test]
+fn arm64_compiles_on_goto_gosub_and_else_if() {
+    let goto_src = "10 X=2\n20 ON X GOTO 100,200\n30 PRINT \"bad\"\n40 END\n100 PRINT \"one\"\n110 END\n200 PRINT \"two\"\n210 END\n";
+    let code = sophie_basic::arm::compile_program(goto_src, ArmMode::Arm64).unwrap();
+    assert!(
+        code.asm.join("\n").contains("cmp x0, #1"),
+        "{}",
+        code.asm.join("\n")
+    );
+    sophie_basic::arm::compile_program(goto_src, ArmMode::Arm32).unwrap();
+    let gosub_src = "10 X=1\n20 ON X GOSUB 100,200\n30 PRINT \"done\"\n40 END\n100 PRINT \"one\"\n110 RETURN\n200 PRINT \"two\"\n210 RETURN\n";
+    sophie_basic::arm::compile_program(gosub_src, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program(gosub_src, ArmMode::Arm32).unwrap();
+    let elseif_src = "10 X=2\n20 IF X=1 THEN\n30 PRINT \"one\"\n40 ELSE IF X=2 THEN\n50 PRINT \"two\"\n60 ELSE\n70 PRINT \"other\"\n80 ENDIF\n90 END\n";
+    sophie_basic::arm::compile_program(elseif_src, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program(elseif_src, ArmMode::Arm32).unwrap();
+    sophie_basic::arm::compile_program_baremetal_elf(gosub_src, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program_baremetal_elf(elseif_src, ArmMode::Arm32).unwrap();
+}
+
+#[test]
+fn arm_compiles_line_input_forms() {
+    let console_src = "10 LINE INPUT A$\n20 PRINT A$\n30 END\n";
+    sophie_basic::arm::compile_program(console_src, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program(console_src, ArmMode::Arm32).unwrap();
+    sophie_basic::arm::compile_program_baremetal_elf(console_src, ArmMode::Arm64).unwrap();
+    let file_src = "10 F=OPENIN(\"x.txt\")\n20 LINE INPUT#F,A$\n30 PRINT A$\n40 END\n";
+    sophie_basic::arm::compile_program(file_src, ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program(file_src, ArmMode::Arm32).unwrap();
+    // Baremetal has no file channels; numeric LINE INPUT targets
+    // have no native slot form.
+    assert!(sophie_basic::arm::compile_program_baremetal_elf(file_src, ArmMode::Arm64).is_err());
+    assert!(sophie_basic::arm::compile_program(
+        "10 LINE INPUT A\n20 PRINT A\n30 END\n",
+        ArmMode::Arm64
+    )
+    .is_err());
+    // ON targets must be literal line numbers.
+    assert!(sophie_basic::arm::compile_program(
+        "10 X=MEOW\n20 ON 1 GOTO X\n30 END\n",
+        ArmMode::Arm64
+    )
+    .is_err());
+}
+
+#[test]
 fn native_dim_bytes_requires_positive_constant_size() {
     assert!(
         sophie_basic::arm::compile_program("10 N=64\n20 DIM code N\n30 END\n", ArmMode::Arm64)

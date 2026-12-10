@@ -3734,6 +3734,165 @@ impl Compiler {
         Ok(())
     }
 
+    /// `ON index GOTO|GOSUB line,...` (1-based; out of range falls
+    /// through). Targets must be literal line numbers.
+    fn emit_on_dispatch(&mut self, index: &Expr, gosub: bool, targets: &[Expr]) -> Result<()> {
+        if self.mode == ArmMode::Arm32 && targets.len() > 255 {
+            return Err(BasicError::new(
+                "ARM compiler: ON dispatch too many targets",
+            ));
+        }
+        let mut lines: Vec<u32> = Vec::new();
+        for target in targets {
+            let value = native_dim_const(target)?;
+            if value < 0 || value > u32::MAX as i64 {
+                return Err(BasicError::new(
+                    "ARM compiler: ON target must be a line number",
+                ));
+            }
+            lines.push(value as u32);
+        }
+        self.emit_expr(index, 0)?;
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let end_label = self.new_label();
+        let mut dispatch_labels: Vec<usize> = Vec::new();
+        for i in 0..lines.len() {
+            let label = self.new_label();
+            dispatch_labels.push(label);
+            self.emit_cmp_imm(0, (i + 1) as u32);
+            self.emit_bcond_label(0, label); // eq
+        }
+        self.emit_branch(end_label);
+        for (label, line) in dispatch_labels.into_iter().zip(lines.iter()) {
+            self.place_label(label);
+            if gosub {
+                self.emit_gosub(*line)?;
+            } else {
+                let target_label = self.line_label(*line);
+                self.emit_branch(target_label);
+            }
+            self.emit_branch(end_label);
+        }
+        self.place_label(end_label);
+        Ok(())
+    }
+
+    /// `LINE INPUT` console form: one raw line per target (string
+    /// targets only; numeric targets keep their string form in the
+    /// hosted model and have no native slot representation).
+    fn emit_line_input(
+        &mut self,
+        channel: &Option<Box<Expr>>,
+        targets: &[(String, Vec<Expr>)],
+    ) -> Result<()> {
+        if targets.iter().any(|(_, indices)| !indices.is_empty()) {
+            return Err(BasicError::new(
+                "ARM compiler: LINE INPUT array element not native yet",
+            ));
+        }
+        let names: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
+        match channel {
+            None => {
+                if names.iter().any(|name| !name.ends_with('$')) {
+                    return Err(BasicError::new(
+                        "ARM compiler: LINE INPUT numeric target not native yet",
+                    ));
+                }
+                self.emit_input(&names)
+            }
+            Some(channel_expr) => {
+                if names.iter().any(|name| !name.ends_with('$')) {
+                    return Err(BasicError::new("ARM compiler: Type mismatch"));
+                }
+                self.emit_line_input_hash(channel_expr, &names)
+            }
+        }
+    }
+
+    /// `LINE INPUT#channel, A$...`: one whole raw line per target
+    /// from the channel file (no comma splitting, unlike INPUT#).
+    fn emit_line_input_hash(&mut self, channel: &Expr, names: &[String]) -> Result<()> {
+        if self.baremetal {
+            return Err(BasicError::new(
+                "ARM compiler: file channels not available baremetal",
+            ));
+        }
+        const BUFFER_LEN: usize = 256;
+        const MAX_STORED: i64 = 255;
+        self.ensure_channel_table();
+        for name in names {
+            let buffer_offset = self.data.len();
+            self.data.extend_from_slice(&[0; BUFFER_LEN]);
+            let scratch_offset = buffer_offset + BUFFER_LEN - 1;
+            let loop_label = self.new_label();
+            let read_done = self.new_label();
+            let skip_store = self.new_label();
+            let strip_done = self.new_label();
+
+            self.emit_expr(channel, 0)?;
+            self.emit_channel_fd()?;
+            self.emit_move(9, 0)?; // OS fd
+            self.emit_adr(3, buffer_offset);
+            self.emit_adr(10, scratch_offset);
+            self.emit_imm(11, 0)?; // stored length
+            self.place_label(loop_label);
+            self.emit_move(0, 9)?;
+            self.emit_move(1, 10)?;
+            self.emit_imm(2, 1)?;
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_imm(8, 63)?; // SYS_read
+                    self.emit_word(0xD400_0001, "svc #0");
+                }
+                ArmMode::Arm32 => {
+                    self.emit_imm(7, 3)?; // SYS_read
+                    self.emit_word(0xEF00_0000, "svc #0");
+                }
+            }
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(0xD, read_done); // le => EOF/error
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3940_0146, "ldrb w6, [x10]"),
+                ArmMode::Arm32 => self.emit_word(0xE5DA_6000, "ldrb r6, [r10]"),
+            }
+            self.emit_cmp_imm(6, 10); // newline
+            self.emit_bcond_label(0, read_done);
+            self.emit_cmp_imm(11, MAX_STORED as u32);
+            self.emit_bcond_label(0xA, skip_store); // ge => consume only
+            self.emit_move(7, 3)?;
+            self.emit_add_regs(7, 7, 11);
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3900_00E6, "strb w6, [x7]"),
+                ArmMode::Arm32 => self.emit_word(0xE5C7_6000, "strb r6, [r7]"),
+            }
+            self.emit_add_imm(11, 11, 1)?;
+            self.place_label(skip_store);
+            self.emit_branch(loop_label);
+
+            self.place_label(read_done);
+            self.emit_cmp_imm(11, 0);
+            self.emit_bcond_label(0, strip_done);
+            self.emit_move(7, 3)?;
+            self.emit_add_regs(7, 7, 11);
+            self.emit_sub_imm(7, 7, 1)?;
+            match self.mode {
+                ArmMode::Arm64 => self.emit_word(0x3940_00E6, "ldrb w6, [x7]"),
+                ArmMode::Arm32 => self.emit_word(0xE5D7_6000, "ldrb r6, [r7]"),
+            }
+            self.emit_cmp_imm(6, 13); // carriage return
+            self.emit_bcond_label(1, strip_done); // ne
+            self.emit_sub_imm(11, 11, 1)?;
+            self.place_label(strip_done);
+
+            self.emit_move(1, 3)?; // ptr
+            self.emit_move(2, 11)?; // len
+            self.emit_store_string_var(name, 1, 2)?;
+        }
+        Ok(())
+    }
+
     fn emit_branch_default_return(&mut self, label: usize) -> Result<()> {
         // Default return (numeric 0 / empty string ptr+len) for early END in FN/PROC.
         self.emit_imm(0, 0)?;
@@ -3887,11 +4046,52 @@ impl Compiler {
         if is_allocated {
             self.temp_cursor += 2;
         }
-        self.emit_string_value_to(arg, 1, 2)?; // path ptr in r1
+        self.emit_string_value_to(arg, 1, 2)?; // path ptr in r1, len in r2
         if is_allocated {
             self.emit_store(1, ptr_slot)?;
             self.emit_store(2, len_slot)?;
         }
+        // openat needs a NUL-terminated path, but native strings are
+        // ptr+len with no terminator (literals run into following
+        // data). Copy up to 255 bytes into a scratch buffer and
+        // NUL-terminate it; the path pointer for the syscall is the
+        // scratch base in r1 afterwards.
+        let scratch_offset = self.data.len();
+        self.data.extend_from_slice(&[0; 256]);
+        let copy_loop = self.new_label();
+        let copy_done = self.new_label();
+        self.emit_move(5, 1)?; // src cursor
+        self.emit_adr(7, scratch_offset);
+        self.emit_move(6, 7)?; // dst cursor
+        self.emit_imm(8, 0)?; // count
+        self.emit_imm(10, 255)?;
+        self.place_label(copy_loop);
+        self.emit_cmp_reg(8, 10);
+        self.emit_bcond_label(0xA, copy_done); // ge => scratch full
+        self.emit_cmp_imm(2, 0);
+        self.emit_bcond_label(0, copy_done); // eq => src exhausted
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3940_00A9, "ldrb w9, [x5]"),
+            ArmMode::Arm32 => self.emit_word(0xE5D5_9000, "ldrb r9, [r5]"),
+        }
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3900_00C9, "strb w9, [x6]"),
+            ArmMode::Arm32 => self.emit_word(0xE5C6_9000, "strb r9, [r6]"),
+        }
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(6, 6, 1)?;
+        self.emit_sub_imm(2, 2, 1)?;
+        self.emit_add_imm(8, 8, 1)?;
+        self.emit_branch(copy_loop);
+        self.place_label(copy_done);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0x3900_00DF, "strb wzr, [x6]"),
+            ArmMode::Arm32 => {
+                self.emit_imm(8, 0)?;
+                self.emit_word(0xE5C6_8000, "strb r8, [r6]");
+            }
+        }
+        self.emit_move(1, 7)?; // NUL-terminated path in r1
         match self.mode {
             ArmMode::Arm64 => {
                 self.emit_imm(0, -100)?; // AT_FDCWD
@@ -5831,6 +6031,20 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             c.error_handler = c.error_handler_prev.clone();
             Ok(())
         }
+        Stmt::OnDispatch {
+            index,
+            gosub,
+            targets,
+        } => c.emit_on_dispatch(index, *gosub, targets),
+        Stmt::LineInput { channel, targets } => c.emit_line_input(channel, targets),
+        Stmt::ElseWithIf(inner) => match &**inner {
+            // Block-form ELSE IF is compiled by the range compiler's
+            // IF-chain handling; inline forms delegate here.
+            Stmt::IfBlock { .. } => Err(BasicError::new(
+                "ARM compiler: ELSE IF block in single statement",
+            )),
+            other => compile_native_stmt(c, &other.clone()),
+        },
         Stmt::Error { code, message } => c.emit_error_stmt(code, message),
         Stmt::Restore(target) => c.emit_restore(target),
         Stmt::If {
@@ -5956,6 +6170,24 @@ fn collect_native_slots(
         Stmt::When { body, .. } | Stmt::Otherwise { body } => {
             for nested in body {
                 collect_native_slots(nested, slots, arrays, next_slot, last_numeric, str_slots)?;
+            }
+        }
+        Stmt::ElseWithIf(inner) => {
+            collect_native_slots(inner, slots, arrays, next_slot, last_numeric, str_slots)?;
+        }
+        Stmt::LineInput { targets, .. } => {
+            for (name, _) in targets {
+                let key = name.to_ascii_uppercase();
+                if key.ends_with('$') {
+                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                        let base = *next_slot;
+                        e.insert(base);
+                        *next_slot += 2;
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    e.insert(*next_slot);
+                    *next_slot += 1;
+                }
             }
         }
         Stmt::For { var, .. } => {
@@ -6282,12 +6514,8 @@ fn compile_native_range_with_exits(
                     }
                     c.place_label(else_label);
                     if let Some(else_index) = else_index {
-                        compile_native_range_with_exits(
-                            c,
-                            program,
-                            else_index + 1,
-                            end_index,
-                            exits,
+                        compile_native_else_part(
+                            c, program, else_index, end_index, exits, end_label,
                         )?;
                     }
                     c.place_label(end_label);
@@ -6424,6 +6652,7 @@ fn compile_native_range_with_exits(
                 | Stmt::EndWhile
                 | Stmt::Until(_)
                 | Stmt::Else
+                | Stmt::ElseWithIf(_)
                 | Stmt::EndIf => {}
                 other => compile_native_stmt(c, other)?,
             }
@@ -6514,6 +6743,9 @@ fn find_native_end(program: &Program, start: usize, block: NativeBlock) -> Resul
     Err(BasicError::new("ARM compiler: unmatched block"))
 }
 
+/// Finds the first ELSE/ELSE IF of the IF chain whose opener is at
+/// `start` (an IF block line, or an ELSE IF line opening a chain
+/// link at depth 1 sharing the outer ENDIF), plus the ENDIF line.
 fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usize)> {
     let mut depth = 0i32;
     let mut else_index = None;
@@ -6521,7 +6753,17 @@ fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usi
         for stmt in &line.statements {
             match stmt {
                 Stmt::IfBlock { .. } => depth += 1,
-                Stmt::Else if depth == 1 => else_index = Some(index),
+                Stmt::ElseWithIf(_) if index == start => depth = 1,
+                Stmt::Else if depth == 1 && index != start => {
+                    if else_index.is_none() {
+                        else_index = Some(index);
+                    }
+                }
+                Stmt::ElseWithIf(_) if depth == 1 && index != start => {
+                    if else_index.is_none() {
+                        else_index = Some(index);
+                    }
+                }
                 Stmt::EndIf => {
                     depth -= 1;
                     if depth == 0 {
@@ -6533,6 +6775,58 @@ fn find_native_if(program: &Program, start: usize) -> Result<(Option<usize>, usi
         }
     }
     Err(BasicError::new("ARM compiler: unmatched IF"))
+}
+
+/// Compiles the else part of an IF chain starting at `else_index`
+/// (an ELSE or ELSE IF line), branching to `end_label` when the
+/// chosen branch completes. Chain links recurse.
+fn compile_native_else_part(
+    c: &mut Compiler,
+    program: &Program,
+    else_index: usize,
+    end_index: usize,
+    exits: NativeExits,
+    end_label: usize,
+) -> Result<()> {
+    let else_stmt = program.lines[else_index]
+        .statements
+        .iter()
+        .find(|stmt| matches!(stmt, Stmt::Else | Stmt::ElseWithIf(_)))
+        .cloned();
+    match else_stmt {
+        Some(Stmt::ElseWithIf(inner)) => match &*inner {
+            Stmt::IfBlock { cond } => {
+                let (next_else, shared_end) = find_native_if(program, else_index)?;
+                // False condition goes to the NEXT chain link (or
+                // falls through past the then-body to the end).
+                let false_label = c.new_label();
+                c.branch_if(cond, false_label, false)?;
+                compile_native_range_with_exits(
+                    c,
+                    program,
+                    else_index + 1,
+                    next_else.unwrap_or(shared_end),
+                    exits,
+                )?;
+                if let Some(next_else) = next_else {
+                    c.emit_branch(end_label);
+                    c.place_label(false_label);
+                    compile_native_else_part(c, program, next_else, shared_end, exits, end_label)?;
+                } else {
+                    c.place_label(false_label);
+                }
+                Ok(())
+            }
+            _ => {
+                // Inline ELSE IF: its statements are self-contained;
+                // anything after it up to ENDIF is unreachable.
+                compile_native_stmt(c, &inner)?;
+                c.emit_branch(end_label);
+                Ok(())
+            }
+        },
+        _ => compile_native_range_with_exits(c, program, else_index + 1, end_index, exits),
+    }
 }
 
 fn find_native_case(program: &Program, start: usize) -> Result<(Vec<usize>, usize)> {

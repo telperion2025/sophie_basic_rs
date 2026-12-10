@@ -405,6 +405,30 @@ BAS
     printf 'got: [%s]\n' "$out17"
     exit 1
   fi
+  cat > "$TMP/fileio.bas" <<'BAS'
+10 F=OPENOUT("data.txt")
+20 PRINT#F,"first,line"
+30 PRINT#F,"second"
+40 CLOSE#F
+50 G=OPENIN("data.txt")
+60 LINE INPUT#G,A$
+70 LINE INPUT#G,B$
+80 INPUT#G,C$
+90 CLOSE#G
+100 PRINT A$
+110 PRINT B$
+120 PRINT C$
+130 END
+BAS
+  "$BIN" "$flag" "$TMP/fileio.bas" "$TMP/fileio.$arch"
+  chmod +x "$TMP/fileio.$arch"
+  out18="$(capture "$qemu" "$TMP/fileio.$arch")"
+  out18="${out18%__SOPHIE_CAPTURE_END__}"
+  if [ "$out18" != $'first,line\nsecond\n\n' ]; then
+    echo "FAIL $arch fileio"
+    printf 'got: [%s]\n' "$out18"
+    exit 1
+  fi
   echo "ok $arch"
 }
 
@@ -596,6 +620,78 @@ BAS
     echo "FAIL $arch baremetal-native-asm"
     printf 'expected: [42\n7\n9\n]\n'
     printf 'got: [%s]\n' "$asm_out"
+    exit 1
+  fi
+  # ON GOTO/GOSUB dispatch, ELSE IF chains, LINE INPUT (console).
+  cat > "$TMP/on.bas" <<'BAS'
+10 X=2
+20 ON X GOTO 100,200
+30 PRINT "bad"
+40 END
+100 PRINT "one"
+110 END
+200 PRINT "two"
+210 END
+BAS
+  "$BIN" "$flag" "$TMP/on.bas" "$TMP/on.$arch"
+  on_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/on.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  on_out="${on_out%__SOPHIE_CAPTURE_END__}"
+  if [ "$on_out" != $'two\n' ]; then
+    echo "FAIL $arch baremetal-on-goto"
+    printf 'got: [%s]\n' "$on_out"
+    exit 1
+  fi
+  cat > "$TMP/ongosub.bas" <<'BAS'
+10 X=1
+20 ON X GOSUB 100,200
+30 PRINT "done"
+40 END
+100 PRINT "one"
+110 RETURN
+200 PRINT "two"
+210 RETURN
+BAS
+  "$BIN" "$flag" "$TMP/ongosub.bas" "$TMP/ongosub.$arch"
+  on_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/ongosub.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  on_out="${on_out%__SOPHIE_CAPTURE_END__}"
+  if [ "$on_out" != $'one\ndone\n' ]; then
+    echo "FAIL $arch baremetal-on-gosub"
+    printf 'got: [%s]\n' "$on_out"
+    exit 1
+  fi
+  cat > "$TMP/elseif.bas" <<'BAS'
+10 FOR X=1 TO 3
+20 IF X=1 THEN
+30 PRINT "one"
+40 ELSE IF X=2 THEN
+50 PRINT "two"
+60 ELSE
+70 PRINT "other"
+80 ENDIF
+90 NEXT
+100 PRINT "done"
+110 END
+BAS
+  "$BIN" "$flag" "$TMP/elseif.bas" "$TMP/elseif.$arch"
+  on_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/elseif.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  on_out="${on_out%__SOPHIE_CAPTURE_END__}"
+  if [ "$on_out" != $'one\ntwo\nother\ndone\n' ]; then
+    echo "FAIL $arch baremetal-else-if"
+    printf 'got: [%s]\n' "$on_out"
+    exit 1
+  fi
+  cat > "$TMP/linein.bas" <<'BAS'
+10 LINE INPUT A$
+20 PRINT A$
+30 END
+BAS
+  printf 'hello, world\n' > "$TMP/linein.txt"
+  "$BIN" "$flag" "$TMP/linein.bas" "$TMP/linein.$arch"
+  on_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/linein.$arch" -display none -serial stdio -monitor none -semihosting < "$TMP/linein.txt" 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  on_out="${on_out%__SOPHIE_CAPTURE_END__}"
+  if [ "$on_out" != $'hello, world\n' ]; then
+    echo "FAIL $arch baremetal-line-input"
+    printf 'got: [%s]\n' "$on_out"
     exit 1
   fi
   echo "ok $arch baremetal"
