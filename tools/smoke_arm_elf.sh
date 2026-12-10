@@ -430,7 +430,36 @@ BAS
   echo "ok $arch baremetal"
 }
 
+run_baremetal_rust() {
+  if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    if [ "${REQUIRE_QEMU:-0}" = "1" ]; then
+      echo "FAIL arm64 baremetal-rust: no qemu-system-aarch64" >&2
+      exit 1
+    fi
+    echo "skip arm64 baremetal-rust: no qemu-system-aarch64"
+    return 0
+  fi
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "skip arm64 baremetal-rust: no rustup"
+    return 0
+  fi
+  rustup target add aarch64-unknown-none >/dev/null 2>&1 || true
+  RUSTFLAGS="-C link-arg=-Texamples/baremetal-aarch64.ld" \
+    cargo build --quiet --example baremetal --no-default-features --target aarch64-unknown-none
+  out="$(timeout 6s qemu-system-aarch64 -M virt -cpu cortex-a57 -kernel target/aarch64-unknown-none/debug/examples/baremetal -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
+  out="${out%__SOPHIE_CAPTURE_END__}"
+  expected=$'BARE-OK 2 first=10\n'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL arm64 baremetal-rust"
+    printf 'expected: [%s]\n' "$expected"
+    printf 'got: [%s]\n' "$out"
+    exit 1
+  fi
+  echo "ok arm64 baremetal-rust"
+}
+
 try arm64 --elf-arm64 qemu-aarch64-static qemu-aarch64
 try arm32 --elf-arm32 qemu-arm-static qemu-arm
 run_baremetal arm64 --elf-arm64-bare qemu-system-aarch64 cortex-a57
 run_baremetal arm32 --elf-arm32-bare qemu-system-arm cortex-a15
+run_baremetal_rust

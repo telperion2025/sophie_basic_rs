@@ -127,7 +127,9 @@ The core is deliberately free of third-party crates. The language core
 `cargo check --no-default-features` (the `std` feature, on by default, adds
 the hosted runtime, file library loader, CLI, and native ARM compiler). The
 core cross-compiles for `thumbv7em-none-eabihf` and `aarch64-unknown-none`
-(`tools/check_baremetal.sh`, CI-gated);
+(`tools/check_baremetal.sh`, CI-gated), and the `baremetal` example links it
+into a runnable QEMU `virt` image (panic handler, bump allocator, PL011
+output, FP/SIMD enabled at entry);
 `src/platform.rs` defines the console/file traits forming the platform
 boundary; the hosted runtime implements file I/O behind `FileIO`
 (`StdFiles`), while console input/output already go through an injected
