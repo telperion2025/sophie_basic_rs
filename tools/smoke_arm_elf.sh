@@ -473,7 +473,7 @@ run_baremetal_rust() {
     cargo build --quiet --example baremetal --no-default-features --target aarch64-unknown-none
   out="$(timeout 6s qemu-system-aarch64 -M virt -cpu cortex-a57 -kernel target/aarch64-unknown-none/debug/examples/baremetal -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   out="${out%__SOPHIE_CAPTURE_END__}"
-  expected=$'BARE-OK 2 first=10\n'
+  expected=$'        42\nOK\n'
   if [ "$out" != "$expected" ]; then
     echo "FAIL arm64 baremetal-rust"
     printf 'expected: [%s]\n' "$expected"

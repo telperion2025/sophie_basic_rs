@@ -4,24 +4,28 @@
 #[cfg(target_os = "none")]
 extern crate alloc;
 
+#[cfg(target_os = "none")]
+use alloc::string::{String, ToString};
+#[cfg(target_os = "none")]
+use alloc::vec;
+
 use sophie_basic::parse_program;
+use sophie_basic::runtime::{QueueConsole, Runtime};
 
-const SOURCE: &str = "10 PRINT \"HELLO\"\n20 PRINT 42\n";
+const SOURCE: &str = "10 INPUT A\n20 PRINT A*2\n30 PRINT \"OK\"\n";
 
-fn run() -> (usize, u32) {
-    match parse_program(SOURCE) {
-        Ok(program) => (
-            program.lines.len(),
-            program.lines.first().map_or(0, |line| line.number),
-        ),
-        Err(_) => (0, 0),
-    }
+fn run_output() -> String {
+    let Ok(program) = parse_program(SOURCE) else {
+        return String::new();
+    };
+    let input = vec!["21".to_string()];
+    let runtime = Runtime::with_console(&program, QueueConsole::new(input));
+    runtime.run().unwrap_or_default()
 }
 
 #[cfg(not(target_os = "none"))]
 fn main() {
-    let (lines, first) = run();
-    println!("BARE-OK {lines} first={first}");
+    print!("{}", run_output());
 }
 
 #[cfg(target_os = "none")]
@@ -118,42 +122,8 @@ mod baremetal {
 
     #[no_mangle]
     extern "C" fn rust_start() -> ! {
-        let (lines, first) = super::run();
-        let mut out = [0u8; 32];
-        let mut len = 0usize;
-        for byte in b"BARE-OK " {
-            out[len] = *byte;
-            len += 1;
-        }
-        let digits = b"0123456789";
-        let mut divisor = 1usize;
-        while divisor * 10 <= lines.max(1) {
-            divisor *= 10;
-        }
-        let mut rest = lines;
-        while divisor > 0 {
-            out[len] = digits[rest / divisor];
-            len += 1;
-            rest %= divisor;
-            divisor /= 10;
-        }
-        for byte in b" first=" {
-            out[len] = *byte;
-            len += 1;
-        }
-        let mut divisor = 1u32;
-        while divisor * 10 <= first.max(1) {
-            divisor *= 10;
-        }
-        let mut rest = first;
-        while divisor > 0 {
-            out[len] = digits[(rest / divisor) as usize];
-            len += 1;
-            rest %= divisor;
-            divisor /= 10;
-        }
-        out[len] = b'\n';
-        uart_write(&out[..len + 1]);
+        let out = super::run_output();
+        uart_write(out.as_bytes());
         exit_semihosting()
     }
 

@@ -1,6 +1,24 @@
-use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "std")]
+use std::collections::VecDeque;
+#[cfg(feature = "std")]
 use std::fs::{File, OpenOptions};
+#[cfg(feature = "std")]
 use std::io::{BufRead, BufReader, Write};
+
+use alloc::collections::BTreeMap;
+#[cfg(not(feature = "std"))]
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+/// Ordered map used for all runtime tables (std HashMap is unavailable in
+/// no_std builds; lookup-only access patterns make ordering unobservable).
+type HashMap<K, V> = BTreeMap<K, V>;
 
 use crate::ast::{BinOp, CaseTest, Expr, PrintItem, PrintSep, Stmt, UnOp};
 use crate::error::{BasicError, Result};
@@ -73,17 +91,20 @@ enum Flow {
     End,
 }
 
+#[cfg(feature = "std")]
 enum FileChannel {
     Read(BufReader<File>),
     Write(File),
 }
 
 /// Hosted `std` implementation of the platform file boundary.
+#[cfg(feature = "std")]
 struct StdFiles {
     files: HashMap<u32, FileChannel>,
     next: u32,
 }
 
+#[cfg(feature = "std")]
 impl StdFiles {
     fn new() -> Self {
         Self {
@@ -99,6 +120,7 @@ impl StdFiles {
     }
 }
 
+#[cfg(feature = "std")]
 impl FileIO for StdFiles {
     fn open_read(&mut self, path: &str) -> Option<u32> {
         let id = self.take_id();
@@ -156,6 +178,195 @@ impl FileIO for StdFiles {
     fn close_all(&mut self) {
         self.files.clear();
     }
+}
+
+#[cfg(not(feature = "std"))]
+struct NullFiles;
+
+#[cfg(not(feature = "std"))]
+impl FileIO for NullFiles {
+    fn open_read(&mut self, _path: &str) -> Option<u32> {
+        None
+    }
+    fn open_write(&mut self, _path: &str) -> Option<u32> {
+        None
+    }
+    fn open_update(&mut self, _path: &str) -> Option<u32> {
+        None
+    }
+    fn write(&mut self, _handle: u32, _bytes: &[u8]) -> core::result::Result<(), FileError> {
+        Err(FileError::BadHandle)
+    }
+    fn read_line(&mut self, _handle: u32) -> core::result::Result<Option<String>, FileError> {
+        Err(FileError::BadHandle)
+    }
+    fn close(&mut self, _handle: u32) -> bool {
+        false
+    }
+    fn close_all(&mut self) {}
+}
+
+#[cfg(feature = "std")]
+fn default_files() -> Box<dyn FileIO> {
+    Box::new(StdFiles::new())
+}
+
+#[cfg(not(feature = "std"))]
+fn default_files() -> Box<dyn FileIO> {
+    Box::new(NullFiles)
+}
+
+#[cfg(feature = "std")]
+fn trunc_f64(x: f64) -> f64 {
+    x.trunc()
+}
+
+#[cfg(not(feature = "std"))]
+fn trunc_f64(x: f64) -> f64 {
+    x as i64 as f64
+}
+
+#[cfg(feature = "std")]
+fn round_f64(x: f64) -> f64 {
+    x.round()
+}
+
+#[cfg(not(feature = "std"))]
+fn round_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        trunc_f64(x + 0.5)
+    } else {
+        -trunc_f64(0.5 - x)
+    }
+}
+
+#[cfg(feature = "std")]
+fn pow_f64(base: f64, exponent: f64) -> f64 {
+    base.powf(exponent)
+}
+
+#[cfg(not(feature = "std"))]
+fn pow_f64(base: f64, exponent: f64) -> f64 {
+    // Integer exponents by repeated multiplication; fractional exponents
+    // have no core implementation and yield NaN without std.
+    let e = exponent as i64;
+    if e as f64 != exponent || e.abs() > 10000 {
+        return f64::NAN;
+    }
+    let mut result = 1.0f64;
+    let mut factor = base;
+    let mut count = e.unsigned_abs();
+    while count > 0 {
+        if count & 1 == 1 {
+            result *= factor;
+        }
+        factor *= factor;
+        count >>= 1;
+    }
+    if e < 0 {
+        1.0 / result
+    } else {
+        result
+    }
+}
+
+#[cfg(feature = "std")]
+fn sqrt_f64(x: f64) -> f64 {
+    x.sqrt()
+}
+
+#[cfg(not(feature = "std"))]
+fn sqrt_f64(x: f64) -> f64 {
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    let exponent = ((x.to_bits() >> 52) & 0x7FF) as i64 - 1023;
+    let mut guess = f64::from_bits((((exponent / 2 + 1023) as u64) & 0x7FF) << 52);
+    for _ in 0..16 {
+        guess = (guess + x / guess) * 0.5;
+    }
+    guess
+}
+
+#[cfg(feature = "std")]
+fn pow10_f64(places: i32) -> f64 {
+    10f64.powi(places)
+}
+
+#[cfg(not(feature = "std"))]
+fn pow10_f64(places: i32) -> f64 {
+    let mut result = 1.0f64;
+    let mut count = places.unsigned_abs();
+    while count > 0 {
+        result *= 10.0;
+        count -= 1;
+    }
+    if places < 0 {
+        1.0 / result
+    } else {
+        result
+    }
+}
+
+#[cfg(feature = "std")]
+fn float_sin(x: f64) -> f64 {
+    x.sin()
+}
+#[cfg(feature = "std")]
+fn float_cos(x: f64) -> f64 {
+    x.cos()
+}
+#[cfg(feature = "std")]
+fn float_tan(x: f64) -> f64 {
+    x.tan()
+}
+#[cfg(feature = "std")]
+fn float_atan(x: f64) -> f64 {
+    x.atan()
+}
+#[cfg(feature = "std")]
+fn float_exp(x: f64) -> f64 {
+    x.exp()
+}
+#[cfg(feature = "std")]
+fn float_ln(x: f64) -> f64 {
+    x.ln()
+}
+#[cfg(feature = "std")]
+fn float_log10(x: f64) -> f64 {
+    x.log10()
+}
+
+#[cfg(not(feature = "std"))]
+fn float_sin(_x: f64) -> f64 {
+    0.0
+}
+#[cfg(not(feature = "std"))]
+fn float_cos(_x: f64) -> f64 {
+    0.0
+}
+#[cfg(not(feature = "std"))]
+fn float_tan(_x: f64) -> f64 {
+    0.0
+}
+#[cfg(not(feature = "std"))]
+fn float_atan(_x: f64) -> f64 {
+    0.0
+}
+#[cfg(not(feature = "std"))]
+fn float_exp(_x: f64) -> f64 {
+    0.0
+}
+#[cfg(not(feature = "std"))]
+fn float_ln(_x: f64) -> f64 {
+    0.0
+}
+#[cfg(not(feature = "std"))]
+fn float_log10(_x: f64) -> f64 {
+    0.0
 }
 
 /// Hosted console backed by an injected input queue and an output buffer.
@@ -236,7 +447,7 @@ impl<'a> Runtime<'a> {
             err: 0,
             erl: 0,
             report: String::new(),
-            files: Box::new(StdFiles::new()),
+            files: default_files(),
         };
         runtime.collect_defs_and_data();
         runtime
@@ -740,24 +951,24 @@ impl<'a> Runtime<'a> {
         match test {
             CaseTest::Value(expr) => {
                 let value = self.eval(expr)?;
-                Ok(compare(&value, selector)? == std::cmp::Ordering::Equal)
+                Ok(compare(&value, selector)? == core::cmp::Ordering::Equal)
             }
             CaseTest::Range(start, end) => {
                 let start = self.eval(start)?;
                 let end = self.eval(end)?;
-                Ok(compare(&start, selector)? != std::cmp::Ordering::Greater
-                    && compare(selector, &end)? != std::cmp::Ordering::Greater)
+                Ok(compare(&start, selector)? != core::cmp::Ordering::Greater
+                    && compare(selector, &end)? != core::cmp::Ordering::Greater)
             }
             CaseTest::Compare(op, expr) => {
                 let value = self.eval(expr)?;
                 let ordering = compare(selector, &value)?;
                 Ok(match op {
-                    BinOp::Eq => ordering == std::cmp::Ordering::Equal,
-                    BinOp::Ne => ordering != std::cmp::Ordering::Equal,
-                    BinOp::Lt => ordering == std::cmp::Ordering::Less,
-                    BinOp::Le => ordering != std::cmp::Ordering::Greater,
-                    BinOp::Gt => ordering == std::cmp::Ordering::Greater,
-                    BinOp::Ge => ordering != std::cmp::Ordering::Less,
+                    BinOp::Eq => ordering == core::cmp::Ordering::Equal,
+                    BinOp::Ne => ordering != core::cmp::Ordering::Equal,
+                    BinOp::Lt => ordering == core::cmp::Ordering::Less,
+                    BinOp::Le => ordering != core::cmp::Ordering::Greater,
+                    BinOp::Gt => ordering == core::cmp::Ordering::Greater,
+                    BinOp::Ge => ordering != core::cmp::Ordering::Less,
                     _ => false,
                 })
             }
@@ -1270,26 +1481,26 @@ impl<'a> Runtime<'a> {
                 if divisor == 0.0 {
                     return Err(BasicError::new("Division by zero"));
                 }
-                Ok(Value::Num((left.as_num()? / divisor).trunc()))
+                Ok(Value::Num(trunc_f64(left.as_num()? / divisor)))
             }
-            BinOp::Pow => Ok(Value::Num(left.as_num()?.powf(right.as_num()?))),
+            BinOp::Pow => Ok(Value::Num(pow_f64(left.as_num()?, right.as_num()?))),
             BinOp::Eq => Ok(bool_value(
-                compare(&left, &right)? == std::cmp::Ordering::Equal,
+                compare(&left, &right)? == core::cmp::Ordering::Equal,
             )),
             BinOp::Ne => Ok(bool_value(
-                compare(&left, &right)? != std::cmp::Ordering::Equal,
+                compare(&left, &right)? != core::cmp::Ordering::Equal,
             )),
             BinOp::Lt => Ok(bool_value(
-                compare(&left, &right)? == std::cmp::Ordering::Less,
+                compare(&left, &right)? == core::cmp::Ordering::Less,
             )),
             BinOp::Le => Ok(bool_value(
-                compare(&left, &right)? != std::cmp::Ordering::Greater,
+                compare(&left, &right)? != core::cmp::Ordering::Greater,
             )),
             BinOp::Gt => Ok(bool_value(
-                compare(&left, &right)? == std::cmp::Ordering::Greater,
+                compare(&left, &right)? == core::cmp::Ordering::Greater,
             )),
             BinOp::Ge => Ok(bool_value(
-                compare(&left, &right)? != std::cmp::Ordering::Less,
+                compare(&left, &right)? != core::cmp::Ordering::Less,
             )),
             BinOp::And | BinOp::Or => unreachable!(),
         }
@@ -1320,7 +1531,7 @@ impl<'a> Runtime<'a> {
             return self.call_fn(&fn_name, args);
         }
         if upper == "PI" && args.is_empty() {
-            return Ok(Value::Num(std::f64::consts::PI));
+            return Ok(Value::Num(core::f64::consts::PI));
         }
         if upper == "TRUE" && args.is_empty() {
             return Ok(Value::Num(-1.0));
@@ -1332,9 +1543,16 @@ impl<'a> Runtime<'a> {
         for arg in args {
             values.push(self.eval(arg)?);
         }
+        #[cfg(not(feature = "std"))]
+        if matches!(
+            upper.as_str(),
+            "SIN" | "COS" | "TAN" | "ATN" | "EXP" | "LN" | "LOG"
+        ) {
+            return Err(BasicError::new("float functions unavailable without std"));
+        }
         match upper.as_str() {
             "ABS" => one_num(&values, f64::abs),
-            "INT" => one_num(&values, f64::trunc),
+            "INT" => one_num(&values, trunc_f64),
             "SGN" => {
                 let n = values
                     .first()
@@ -1356,14 +1574,14 @@ impl<'a> Runtime<'a> {
                 if n < 0.0 {
                     Err(BasicError::new("Negative root"))
                 } else {
-                    Ok(Value::Num(n.sqrt()))
+                    Ok(Value::Num(sqrt_f64(n)))
                 }
             }
-            "SIN" => one_num(&values, f64::sin),
-            "COS" => one_num(&values, f64::cos),
-            "TAN" => one_num(&values, f64::tan),
-            "ATN" => one_num(&values, f64::atan),
-            "EXP" => one_num(&values, f64::exp),
+            "SIN" => one_num(&values, float_sin),
+            "COS" => one_num(&values, float_cos),
+            "TAN" => one_num(&values, float_tan),
+            "ATN" => one_num(&values, float_atan),
+            "EXP" => one_num(&values, float_exp),
             "LN" => {
                 let n = values
                     .first()
@@ -1372,7 +1590,7 @@ impl<'a> Runtime<'a> {
                 if n <= 0.0 {
                     Err(BasicError::new("Log range"))
                 } else {
-                    Ok(Value::Num(n.ln()))
+                    Ok(Value::Num(float_ln(n)))
                 }
             }
             "LOG" => {
@@ -1383,16 +1601,16 @@ impl<'a> Runtime<'a> {
                 if n <= 0.0 {
                     Err(BasicError::new("Log range"))
                 } else {
-                    Ok(Value::Num(n.log10()))
+                    Ok(Value::Num(float_log10(n)))
                 }
             }
             "ROUND" => {
                 if values.len() == 2 {
                     let places = values[1].as_int()? as i32;
-                    let factor = 10f64.powi(places);
-                    Ok(Value::Num((values[0].as_num()? * factor).round() / factor))
+                    let factor = pow10_f64(places);
+                    Ok(Value::Num(round_f64(values[0].as_num()? * factor) / factor))
                 } else {
-                    one_num(&values, f64::round)
+                    one_num(&values, round_f64)
                 }
             }
             "RND" => {
@@ -1403,7 +1621,7 @@ impl<'a> Runtime<'a> {
                     if max == 0 {
                         Ok(Value::Num(self.next_random()))
                     } else {
-                        Ok(Value::Num((self.next_random() * max as f64).floor()))
+                        Ok(Value::Num(trunc_f64(self.next_random() * max as f64)))
                     }
                 }
             }
@@ -1515,7 +1733,7 @@ impl<'a> Runtime<'a> {
                     None => return Err(BasicError::new("Mistake")),
                 };
                 Ok(Value::Str(
-                    std::iter::repeat_n(ch, n.max(0) as usize).collect(),
+                    core::iter::repeat_n(ch, n.max(0) as usize).collect(),
                 ))
             }
             _ => Err(BasicError::new(format!("No such FN/PROC {}", name))),
@@ -1532,7 +1750,7 @@ impl<'a> Runtime<'a> {
 
     fn get_var(&self, name: &str) -> Result<Value> {
         if name.eq_ignore_ascii_case("PI") {
-            return Ok(Value::Num(std::f64::consts::PI));
+            return Ok(Value::Num(core::f64::consts::PI));
         }
         if name.eq_ignore_ascii_case("TRUE") {
             return Ok(Value::Num(-1.0));
@@ -1660,10 +1878,12 @@ pub fn _first_line(program: &Program) -> Option<&Line> {
     program.lines.first()
 }
 
+#[cfg(feature = "std")]
 pub fn run_file(path: &str) -> Result<String> {
     run_file_with_input(path, Vec::new())
 }
 
+#[cfg(feature = "std")]
 pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
     let path = std::path::Path::new(path);
     let source = std::fs::read_to_string(path)
