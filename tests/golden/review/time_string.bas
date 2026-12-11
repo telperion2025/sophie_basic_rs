@@ -1,0 +1,2 @@
+10 A$=TIME$
+20 PRINT LEN(A$)>0

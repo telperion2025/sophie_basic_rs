@@ -146,6 +146,7 @@ struct GfxState {
     gcol_mode: i64,
     pixels: HashMap<(i64, i64), i64>,
     visited: Vec<(i64, i64)>,
+    palette: HashMap<i64, i64>,
 }
 
 /// (width, height, ncolours) per MODE, as in the original modes table.
@@ -203,6 +204,7 @@ impl GfxState {
             gcol_mode: 0,
             pixels: HashMap::new(),
             visited: Vec::new(),
+            palette: HashMap::new(),
         };
         gfx.reset_pen();
         gfx
@@ -1080,6 +1082,10 @@ pub struct Runtime<'a, C = QueueConsole> {
     arrays: HashMap<String, Array>,
     console: C,
     rng: u64,
+    last_rnd: f64,
+    hw_handles: HashMap<i64, String>,
+    hw_gpio: HashMap<i64, i64>,
+    hw_next: i64,
     steps: usize,
     /// Optional statement cap (None = unlimited, the default). Only
     /// embedders/test harnesses that want a guardrail should set
@@ -1199,6 +1205,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             arrays: HashMap::new(),
             console,
             rng: 0x5EED_1234_ABCD_0001,
+            last_rnd: 0.0,
+            hw_handles: HashMap::new(),
+            hw_gpio: HashMap::new(),
+            hw_next: 0,
             steps: 0,
             step_limit: None,
             call_depth: 0,
@@ -1435,20 +1445,22 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         self.erl = error.line.unwrap_or(number);
                         self.report = error.message.clone();
                         self.error_active = true;
-                        let mut flow = Flow::End;
+                        let mut flow;
                         let mut completed = true;
-                        for (handler_idx, handler_stmt) in handler.iter().enumerate() {
-                            match self.exec_stmt(handler_stmt, index, handler_idx) {
-                                Ok(Flow::Next) => {}
-                                Ok(other) => {
-                                    flow = other;
-                                    completed = false;
-                                    break;
-                                }
-                                Err(handler_error) => {
-                                    self.error_active = false;
-                                    return Err(handler_error);
-                                }
+                        match self.exec_inline_block(&handler, index, 0) {
+                            Ok(Flow::Next) => {
+                                // A handler that runs to completion
+                                // ends the program (the pre-existing
+                                // behavior: completed handler -> End).
+                                flow = Flow::End;
+                            }
+                            Ok(other) => {
+                                flow = other;
+                                completed = false;
+                            }
+                            Err(handler_error) => {
+                                self.error_active = false;
+                                return Err(handler_error);
                             }
                         }
                         self.error_active = false;
@@ -1552,39 +1564,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 } else {
                     self.get_var(base)?
                 };
-                let class_name = obj
-                    .obj_class()
-                    .filter(|class| !class.is_empty())
-                    .ok_or_else(|| BasicError::new("Type mismatch"))?;
-                self.ensure_classes()?;
-                let member_upper = member.to_ascii_uppercase();
-                let is_prop = self
-                    .classes
-                    .get(&class_name)
-                    .is_some_and(|cls| cls.props.contains(&member_upper));
-                if is_prop {
-                    self.call_method(obj, &format!("{member_upper}#SET"), vec![value])?;
-                } else {
-                    let has_field = match &obj {
-                        Value::Obj(data) => {
-                            data.borrow().fields.borrow().contains_key(&member_upper)
-                        }
-                        _ => false,
-                    };
-                    if !has_field {
-                        return Err(BasicError::new("No such field"));
-                    }
-                    if !self.may_access_private(&obj, &member_upper) {
-                        return Err(BasicError::new("No such field"));
-                    }
-                    let value = coerce_field_value(member, value)?;
-                    if let Value::Obj(data) = &obj {
-                        data.borrow()
-                            .fields
-                            .borrow_mut()
-                            .insert(member_upper, value);
-                    }
-                }
+                self.assign_member_value(obj, member, value)?;
+                Ok(Flow::Next)
+            }
+            Stmt::ArrayMemberAssign {
+                name,
+                indices,
+                member,
+                value,
+            } => {
+                let value = self.eval(value)?;
+                let idx = self.eval_indices(indices)?;
+                let obj = self
+                    .arrays
+                    .get(&name.to_ascii_uppercase())
+                    .ok_or_else(|| BasicError::new("No such variable"))?
+                    .get(&idx)?;
+                self.assign_member_value(obj, member, value)?;
                 Ok(Flow::Next)
             }
             Stmt::With(expr) => {
@@ -1858,6 +1854,51 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     })?;
                 Ok(Flow::Next)
             }
+            Stmt::MidAssign {
+                target,
+                start,
+                len,
+                value,
+            } => {
+                let start = self.eval(start)?.as_int()?;
+                let length = match len {
+                    Some(expr) => Some(self.eval(expr)?.as_int()?),
+                    None => None,
+                };
+                let replacement = self.eval(value)?.as_str();
+                let old = self.eval(target)?.as_str();
+                let mut chars: Vec<char> = old.chars().collect();
+                let pos = (start - 1).max(0) as usize;
+                // BBC rule: substring assignment never changes the
+                // target length. The Python reference defaults the
+                // length to len(replacement) (growing the string);
+                // the correct default is the remaining length.
+                let seg_len = length
+                    .map(|n| n.max(0) as usize)
+                    .unwrap_or_else(|| chars.len().saturating_sub(pos));
+                if pos > chars.len() {
+                    chars.resize(pos, ' ');
+                }
+                let repl: Vec<char> = replacement.chars().collect();
+                for k in 0..seg_len.min(repl.len()) {
+                    if pos + k < chars.len() {
+                        chars[pos + k] = repl[k];
+                    } else {
+                        chars.push(repl[k]);
+                    }
+                }
+                let new_value: String = chars.iter().collect();
+                match &**target {
+                    Expr::Var(name) => {
+                        self.set_var(name, Value::Str(new_value))?;
+                    }
+                    Expr::Call(name, indices) => {
+                        self.assign_input_value(name, indices, Value::Str(new_value))?;
+                    }
+                    _ => return Err(BasicError::new("Mistake")),
+                }
+                Ok(Flow::Next)
+            }
             Stmt::Assign {
                 name,
                 indices,
@@ -1915,13 +1956,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 // A NEXT in an inline branch exits the current loop
                 // iteration (BBC semantics; the Python reference
                 // rejects this form with Mistake - divergence noted).
-                for (pos, nested) in branch.iter().enumerate() {
-                    match self.exec_stmt(nested, line_index, offset + pos)? {
-                        Flow::Next => {}
-                        other => return Ok(other),
-                    }
-                }
-                Ok(Flow::Next)
+                // Loops opening and closing inside the branch run
+                // list-locally (see exec_inline_block).
+                self.exec_inline_block(branch, line_index, offset)
             }
             Stmt::For {
                 var,
@@ -2262,12 +2299,98 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
                 Ok(Flow::Next)
             }
-            Stmt::HwCall(args) => {
-                // No hardware backend in the Rust port yet: evaluate
-                // arguments for errors/side effects, discard result.
-                for arg in args {
-                    self.eval(arg)?;
+            Stmt::Randomize(seed) => {
+                match seed {
+                    Some(expr) => {
+                        let n = self.eval(expr)?.as_int()? as u64;
+                        self.rng = splitmix64(n ^ 0x9E37_79B9_7F4A_7C15);
+                        if self.rng == 0 {
+                            self.rng = 0x5EED_1234_ABCD_0001;
+                        }
+                    }
+                    None => {
+                        #[cfg(feature = "std")]
+                        {
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
+                            self.rng = splitmix64(nanos ^ 0xA076_1D64_78BD_642F);
+                            if self.rng == 0 {
+                                self.rng = 0x5EED_1234_ABCD_0001;
+                            }
+                        }
+                        #[cfg(not(feature = "std"))]
+                        {
+                            self.rng = 0x5EED_1234_ABCD_0001;
+                        }
+                    }
                 }
+                Ok(Flow::Next)
+            }
+            Stmt::HwClose(handle_expr) => {
+                let handle = self.eval(handle_expr)?.as_int()?;
+                self.hw_handles.remove(&handle);
+                Ok(Flow::Next)
+            }
+            Stmt::Vdu(codes) => {
+                let mut values: Vec<i64> = Vec::with_capacity(codes.len());
+                for expr in codes {
+                    values.push(self.eval(expr)?.as_int()?);
+                }
+                let mut i = 0usize;
+                while i < values.len() {
+                    let c = values[i] & 0xFF;
+                    match c {
+                        19 if i + 2 < values.len() => {
+                            let logical = values[i + 1];
+                            let physical = values[i + 2];
+                            self.gfx.palette.insert(logical, physical);
+                            i += 2;
+                            for _ in 0..3 {
+                                if i + 1 < values.len() {
+                                    i += 1;
+                                }
+                            }
+                        }
+                        17 if i + 1 < values.len() => {
+                            i += 1;
+                        }
+                        18 if i + 2 < values.len() => {
+                            self.gfx.gcol_mode = values[i + 1];
+                            self.gfx.gcol_v = values[i + 2];
+                            i += 2;
+                        }
+                        22 if i + 1 < values.len() => {
+                            i += 1;
+                        }
+                        25 if i + 3 < values.len() => {
+                            i += 3;
+                        }
+                        29 if i + 2 < values.len() => {
+                            self.gfx.origin_x = values[i + 1];
+                            self.gfx.origin_y = values[i + 2];
+                            i += 2;
+                        }
+                        31 if i + 2 < values.len() => {
+                            i += 2;
+                        }
+                        13 | 10 => {
+                            self.console.write(b"\n");
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::HwCall(args) => {
+                // Hosted fake hardware bridge (see hw_command).
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval(arg)?);
+                }
+                self.hw_command(&values)?;
                 Ok(Flow::Next)
             }
             Stmt::BputHash { channel, bytes } => {
@@ -2422,6 +2545,16 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             Stmt::Poke { width, addr, value } => {
                 let base = self.eval(addr)?.as_int()? as u16;
+                if *width == 0 {
+                    let text = self.eval(value)?.as_str();
+                    let mut offset = 0u16;
+                    for b in text.bytes() {
+                        self.mem[base.wrapping_add(offset) as usize] = b;
+                        offset = offset.wrapping_add(1);
+                    }
+                    self.mem[base.wrapping_add(offset) as usize] = 0;
+                    return Ok(Flow::Next);
+                }
                 let stored = self.eval(value)?.as_int()? as u64;
                 self.mem[base as usize] = (stored & 0xFF) as u8;
                 if *width == 4 {
@@ -2845,6 +2978,24 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
         }
         let lookup = name.to_ascii_uppercase().replace('.', "_");
+        if !self.functions.contains_key(&lookup) && !self.shadowed(&lookup) {
+            // Unqualified call to a method of the current object
+            // (including inherited methods, copied down at class
+            // registration).
+            self.ensure_classes()?;
+            if let Some(obj) = self.member_object() {
+                let callable = obj.obj_class().is_some_and(|class| {
+                    self.classes.get(&class).is_some_and(|cls| {
+                        cls.props.contains(&lookup) || cls.methods.contains_key(&lookup)
+                    })
+                });
+                if callable {
+                    let values = self.eval_args(args)?;
+                    self.call_method(obj, &lookup, values)?;
+                    return Ok(Flow::Next);
+                }
+            }
+        }
         let def = self
             .functions
             .get(&lookup)
@@ -3497,6 +3648,41 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
     }
 
+    fn assign_member_value(&mut self, obj: Value, member: &str, value: Value) -> Result<()> {
+        let class_name = obj
+            .obj_class()
+            .filter(|class| !class.is_empty())
+            .ok_or_else(|| BasicError::new("Type mismatch"))?;
+        self.ensure_classes()?;
+        let member_upper = member.to_ascii_uppercase();
+        let is_prop = self
+            .classes
+            .get(&class_name)
+            .is_some_and(|cls| cls.props.contains(&member_upper));
+        if is_prop {
+            self.call_method(obj, &format!("{member_upper}#SET"), vec![value])?;
+        } else {
+            let has_field = match &obj {
+                Value::Obj(data) => data.borrow().fields.borrow().contains_key(&member_upper),
+                _ => false,
+            };
+            if !has_field {
+                return Err(BasicError::new("No such field"));
+            }
+            if !self.may_access_private(&obj, &member_upper) {
+                return Err(BasicError::new("No such field"));
+            }
+            let value = coerce_field_value(member, value)?;
+            if let Value::Obj(data) = &obj {
+                data.borrow()
+                    .fields
+                    .borrow_mut()
+                    .insert(member_upper, value);
+            }
+        }
+        Ok(())
+    }
+
     fn member_object(&self) -> Option<Value> {
         self.with_stack
             .last()
@@ -3661,6 +3847,177 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         event
     }
 
+    /// Executes a nested statement list (an inline IF branch or an
+    /// ON ERROR handler) whose statements are not part of any
+    /// program line's statement vec. Loops whose terminator is in
+    /// the same list (FOR...NEXT / WHILE...ENDWHILE / REPEAT...UNTIL
+    /// written inside a one-line THEN or ON ERROR clause) execute
+    /// list-locally; anything else delegates to exec_stmt, so
+    /// multi-line spans keep the existing span-based behavior.
+    fn exec_inline_block(
+        &mut self,
+        stmts: &[Stmt],
+        line_index: usize,
+        base: usize,
+    ) -> Result<Flow> {
+        let mut pos = 0usize;
+        while pos < stmts.len() {
+            self.steps += 1;
+            if let Some(limit) = self.step_limit {
+                if self.steps > limit {
+                    return Err(BasicError::at(
+                        "Program step limit",
+                        self.program().lines[line_index].number,
+                    ));
+                }
+            }
+            match &stmts[pos] {
+                Stmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                } => {
+                    if let Some(next_pos) = Self::find_local_match(stmts, pos, "NEXT") {
+                        let start_value = self.eval(start)?.as_num()?;
+                        let end_value = self.eval(end)?.as_num()?;
+                        let step_value = match step {
+                            Some(expr) => self.eval(expr)?.as_num()?,
+                            None => 1.0,
+                        };
+                        if step_value == 0.0 {
+                            return Err(BasicError::new("Mistake"));
+                        }
+                        let var = var.clone();
+                        let mut value = start_value;
+                        let mut exited = false;
+                        loop {
+                            let keep_going = if step_value > 0.0 {
+                                value <= end_value
+                            } else {
+                                value >= end_value
+                            };
+                            if !keep_going {
+                                break;
+                            }
+                            self.set_var(&var, Value::Num(value))?;
+                            match self.exec_inline_block(
+                                &stmts[pos + 1..next_pos],
+                                line_index,
+                                base + pos + 1,
+                            )? {
+                                Flow::Next | Flow::Exit(ExitKind::Next) => {}
+                                Flow::Exit(ExitKind::For) => {
+                                    exited = true;
+                                    break;
+                                }
+                                other => return Ok(other),
+                            }
+                            value += step_value;
+                        }
+                        if !exited {
+                            self.set_var(&var, Value::Num(value))?;
+                        }
+                        pos = next_pos + 1;
+                        continue;
+                    }
+                }
+                Stmt::While(cond) => {
+                    if let Some(end_pos) = Self::find_local_match(stmts, pos, "ENDWHILE") {
+                        let cond = cond.clone();
+                        while self.eval(&cond)?.truthy() {
+                            match self.exec_inline_block(
+                                &stmts[pos + 1..end_pos],
+                                line_index,
+                                base + pos + 1,
+                            )? {
+                                Flow::Next => {}
+                                Flow::Exit(ExitKind::While) => break,
+                                other => return Ok(other),
+                            }
+                        }
+                        pos = end_pos + 1;
+                        continue;
+                    }
+                }
+                Stmt::Repeat => {
+                    if let Some(until_pos) = Self::find_local_match(stmts, pos, "UNTIL") {
+                        let until_cond = match &stmts[until_pos] {
+                            Stmt::Until(expr) => expr.clone(),
+                            _ => return Err(BasicError::new("Mistake")),
+                        };
+                        loop {
+                            match self.exec_inline_block(
+                                &stmts[pos + 1..until_pos],
+                                line_index,
+                                base + pos + 1,
+                            )? {
+                                Flow::Next => {}
+                                Flow::Exit(ExitKind::Repeat) => break,
+                                other => return Ok(other),
+                            }
+                            if self.eval(&until_cond)?.truthy() {
+                                break;
+                            }
+                        }
+                        pos = until_pos + 1;
+                        continue;
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let branch = if self.eval(cond)?.truthy() {
+                        then_body
+                    } else {
+                        else_body
+                    };
+                    match self.exec_inline_block(branch, line_index, base + pos)? {
+                        Flow::Next => {}
+                        other => return Ok(other),
+                    }
+                    pos += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            match self.exec_stmt(&stmts[pos], line_index, base + pos)? {
+                Flow::Next => {}
+                other => return Ok(other),
+            }
+            pos += 1;
+        }
+        Ok(Flow::Next)
+    }
+
+    fn find_local_match(stmts: &[Stmt], start: usize, closing: &str) -> Option<usize> {
+        let mut depth = 0i32;
+        for (idx, stmt) in stmts.iter().enumerate().skip(start + 1) {
+            let (open, close) = match closing {
+                "NEXT" => (is_for(stmt), is_next(stmt)),
+                "ENDWHILE" => (is_while(stmt), is_endwhile(stmt)),
+                "UNTIL" => (is_repeat(stmt), is_until(stmt)),
+                _ => (false, false),
+            };
+            if open {
+                depth += 1;
+            }
+            if close {
+                let closed = match stmt {
+                    Stmt::Next(vars) => vars.len().max(1) as i32,
+                    _ => 1,
+                };
+                depth -= closed;
+                if depth < 0 {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
     fn exec_for(
         &mut self,
         var: &str,
@@ -3803,6 +4160,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Expr::Var(name) => {
                 let upper = name.to_ascii_uppercase();
                 match upper.as_str() {
+                    "TIME$" => return Ok(Value::Str(time_dollar_string())),
+                    "PAGE" => return Ok(self.vars.get("PAGE").cloned().unwrap_or(Value::Num(0.0))),
                     "NOTHING" => return Ok(self.nothing.clone()),
                     "EVENTCOUNT" => {
                         return Ok(Value::Num(self.events.len() as f64));
@@ -3858,9 +4217,33 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let values = self.eval_args(args)?;
                 self.new_object(class, values)
             }
+            Expr::MemberAccess { base, member } => {
+                let obj = self.eval(base)?;
+                self.read_member(obj, member)
+            }
+            Expr::MemberCall { base, member, args } => {
+                let obj = self.eval(base)?;
+                let values = self.eval_args(args)?;
+                self.call_method(obj, member, values)
+            }
             Expr::Peek { width, addr } => {
                 let base = self.eval(addr)?.as_int()? as u16;
-                if *width == 1 {
+                if *width == 0 {
+                    let mut text = String::new();
+                    let mut a = base;
+                    loop {
+                        let b = self.mem[a as usize];
+                        if b == 0 {
+                            break;
+                        }
+                        text.push(b as char);
+                        a = a.wrapping_add(1);
+                        if a == base {
+                            break;
+                        }
+                    }
+                    Ok(Value::Str(text))
+                } else if *width == 1 {
                     Ok(Value::Num(self.mem[base as usize] as f64))
                 } else {
                     let mut value = 0u64;
@@ -4067,6 +4450,38 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(result)
     }
 
+    fn hw_command(&mut self, values: &[Value]) -> Result<Value> {
+        if values.len() >= 3 {
+            let op = values[1].as_str();
+            let pin = values[2].as_int()?;
+            match op.as_str() {
+                "gpio.read" => {
+                    return Ok(Value::Num(*self.hw_gpio.get(&pin).unwrap_or(&0) as f64));
+                }
+                "gpio.write" => {
+                    let v = if values
+                        .get(3)
+                        .map(|v| v.as_int().unwrap_or(0) != 0)
+                        .unwrap_or(false)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    self.hw_gpio.insert(pin, v);
+                }
+                "gpio.toggle" => {
+                    let cur = *self.hw_gpio.get(&pin).unwrap_or(&0);
+                    let next = if cur == 0 { 1 } else { 0 };
+                    self.hw_gpio.insert(pin, next);
+                    return Ok(Value::Num(next as f64));
+                }
+                _ => {}
+            }
+        }
+        Ok(Value::Num(0.0))
+    }
+
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
         let upper = name.to_ascii_uppercase();
         if upper == "OPENOUT" || upper == "OPENIN" || upper == "OPENUP" {
@@ -4227,8 +4642,34 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             "ABS" => one_num(&values, f64::abs),
             "DEG" => one_num(&values, f64::to_degrees),
             "RAD" => one_num(&values, f64::to_radians),
-            // Host hardware bridge: no backend in the Rust port yet.
-            "HW" => Ok(Value::Num(0.0)),
+            // PRINT ~expr hex output marker (see parse_print_items).
+            "HEXPRINT" => {
+                let n = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                Ok(Value::Str(format!("{:X}", n as u32)))
+            }
+            "HWCAPS" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| BasicError::new("Mistake"))?
+                    .as_int()?;
+                match self.hw_handles.get(&handle).map(|s| s.as_str()) {
+                    Some("fake") => Ok(Value::Str("gpio,i2c,spi,uart,adc,pwm".to_string())),
+                    Some("ft232h") => Ok(Value::Str("gpio,i2c,spi".to_string())),
+                    Some(_) => Ok(Value::Str(String::new())),
+                    None => Err(BasicError::new("Bad handle")),
+                }
+            }
+            "HWOPEN" => {
+                let device = values.first().map(|v| v.as_str()).unwrap_or_default();
+                self.hw_next += 1;
+                let handle = self.hw_next;
+                self.hw_handles.insert(handle, device);
+                Ok(Value::Num(handle as f64))
+            }
+            "HW" => self.hw_command(&values),
             "INT" => one_num(&values, floor_f64),
             "SGN" => {
                 let n = values
@@ -4313,13 +4754,25 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             "RND" => {
                 if values.is_empty() {
-                    Ok(Value::Num(self.next_random()))
+                    let v = self.next_random();
+                    self.last_rnd = v;
+                    Ok(Value::Num(v))
                 } else {
-                    let max = values[0].as_num()?.abs() as u64;
-                    if max == 0 {
-                        Ok(Value::Num(self.next_random()))
+                    let n = values[0].as_int()?;
+                    if n < 0 {
+                        // RND(-n) reseeds and returns -n (BBC/Python).
+                        self.rng = splitmix64((-n) as u64 ^ 0x9E37_79B9_7F4A_7C15);
+                        if self.rng == 0 {
+                            self.rng = 0x5EED_1234_ABCD_0001;
+                        }
+                        self.last_rnd = n as f64;
+                        Ok(Value::Num(n as f64))
+                    } else if n == 0 {
+                        Ok(Value::Num(self.last_rnd))
                     } else {
-                        Ok(Value::Num(trunc_f64(self.next_random() * max as f64)))
+                        let v = 1.0 + trunc_f64(self.next_random() * n as f64);
+                        self.last_rnd = v;
+                        Ok(Value::Num(v))
                     }
                 }
             }
@@ -4585,9 +5038,40 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         coerce_for_name(name, value).unwrap_or_else(|_| Value::default_for_name(name))
     }
 
+    fn render_tab(&mut self, text: &mut String, args: &[Expr]) -> Result<()> {
+        let target_col = self.eval(&args[0])?.as_int()?.max(0) as usize;
+        if args.len() == 2 {
+            let target_row = self.eval(&args[1])?.as_int()?.max(0) as usize;
+            let cur_row = text.matches('\n').count();
+            if target_row > cur_row {
+                text.push_str(&"\n".repeat(target_row - cur_row));
+            }
+        }
+        let line_start = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let cur_col = text[line_start..].chars().count();
+        if target_col > cur_col {
+            text.push_str(&" ".repeat(target_col - cur_col));
+        } else if target_col < cur_col {
+            let keep_chars = text.chars().count() - (cur_col - target_col);
+            let byte_idx = text
+                .char_indices()
+                .nth(keep_chars)
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| text.len());
+            text.truncate(byte_idx);
+        }
+        Ok(())
+    }
+
     fn render_print(&mut self, items: &[PrintItem], newline: bool) -> Result<String> {
         let mut text = String::new();
         for (index, item) in items.iter().enumerate() {
+            if let Expr::Call(name, args) = &item.expr {
+                if name.eq_ignore_ascii_case("TAB") && (args.len() == 1 || args.len() == 2) {
+                    self.render_tab(&mut text, args)?;
+                    continue;
+                }
+            }
             let value = self.eval(&item.expr)?;
             let raw = match &value {
                 Value::Num(n) => {
@@ -4633,6 +5117,60 @@ impl<'a> Runtime<'a, QueueConsole> {
     pub fn with_console(program: &'a Program, console: QueueConsole) -> Self {
         Self::with_console_io(program, console)
     }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// BBC TIME$ string: "%a,%d %b %y.%H:%M:%S" (Python reference format).
+/// The hosted std build computes UTC (std has no local-time zone API
+/// without a crate); bare-metal builds return an empty string.
+#[cfg(feature = "std")]
+fn time_dollar_string() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let secs_of_day = secs.rem_euclid(86400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{},{:02} {} {:02}.{:02}:{:02}:{:02}",
+        DAYS[weekday],
+        d,
+        MONTHS[(m - 1) as usize],
+        year.rem_euclid(100),
+        hour,
+        minute,
+        second
+    )
+}
+
+#[cfg(not(feature = "std"))]
+fn time_dollar_string() -> String {
+    String::new()
 }
 
 /// Variable lookup without allocating: exact (already-uppercase

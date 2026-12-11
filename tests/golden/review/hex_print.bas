@@ -1,0 +1,2 @@
+10 PRINT ~255
+20 PRINT ~16;" ";~&ABCD

@@ -1,0 +1,9 @@
+5 C=0
+10 PRINT FNseven
+20 X=FNseven+1:PRINT X
+30 PRINT FNcount;FNcount;FNcount
+40 END
+100 DEF FNseven=7
+200 DEF FNcount
+210 C=C+1
+220 =C

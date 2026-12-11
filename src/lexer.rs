@@ -164,6 +164,8 @@ pub fn lex_line(source: &str) -> Result<Vec<Token>> {
                 | '#'
                 | '?'
                 | '!'
+                | '~'
+                | '$'
         ) {
             out.push(Token::Sym(ch));
             i += 1;

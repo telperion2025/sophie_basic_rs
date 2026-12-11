@@ -1,0 +1,8 @@
+10 S$="SOPHIE"
+20 FOR I=1 TO LEN(S$)
+30 IF MID$(S$,I,1)="O" THEN MID$(S$,I,1)="0"
+40 NEXT
+50 PRINT S$
+60 T$="ABCDE"
+70 MID$(T$,2,2)="xy"
+80 PRINT T$

@@ -356,6 +356,15 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         "DIM" => parse_dim(&tokens[1..]),
         "INPUT" => parse_input(&tokens[1..]),
         "HW" => parse_hw_call(tokens),
+        "HWCLOSE" => Ok(Stmt::HwClose(parse_all_expr(&tokens[1..])?)),
+        "RANDOMIZE" => {
+            if tokens.len() == 1 {
+                Ok(Stmt::Randomize(None))
+            } else {
+                Ok(Stmt::Randomize(Some(parse_all_expr(&tokens[1..])?)))
+            }
+        }
+        "VDU" => parse_vdu(tokens),
         "PTR" => {
             if tokens.get(1).is_some_and(|t| t.is_sym('#')) {
                 parse_ptr_hash_assign(tokens)
@@ -1120,7 +1129,12 @@ fn parse_print_items(tokens: &[Token]) -> Result<(Vec<PrintItem>, bool)> {
     let mut items = Vec::new();
     let mut newline = true;
     while !parser.eof() {
-        let expr = parser.parse_expr()?;
+        let expr = if parser.peek().is_some_and(|t| t.is_sym('~')) {
+            parser.pos += 1;
+            Expr::Call("HEXPRINT".to_string(), vec![parser.parse_expr()?])
+        } else {
+            parser.parse_expr()?
+        };
         let sep = if parser.accept_sym(';') {
             PrintSep::Semicolon
         } else if parser.accept_sym(',') {
@@ -1378,6 +1392,14 @@ fn parse_hw_call(tokens: &[Token]) -> Result<Stmt> {
     Ok(Stmt::HwCall(args))
 }
 
+fn parse_vdu(tokens: &[Token]) -> Result<Stmt> {
+    let stmt = parse_hw_call(tokens)?;
+    match stmt {
+        Stmt::HwCall(args) => Ok(Stmt::Vdu(args)),
+        _ => unreachable!(),
+    }
+}
+
 fn parse_ptr_hash_assign(tokens: &[Token]) -> Result<Stmt> {
     // tokens: PTR # channel = value
     let mut parser = Parser::new(&tokens[2..]);
@@ -1517,17 +1539,68 @@ fn parse_input(tokens: &[Token]) -> Result<Stmt> {
     }
 }
 
+fn parse_mid_assign(tokens: &[Token]) -> Result<Stmt> {
+    let mut parser = Parser::new(&tokens[1..]);
+    parser.expect_sym('(')?;
+    let target_name = parser
+        .next_ident()
+        .ok_or_else(|| BasicError::new("Mistake"))?
+        .to_ascii_uppercase();
+    let target = if parser.accept_sym('(') {
+        let mut indices = Vec::new();
+        if !parser.accept_sym(')') {
+            loop {
+                indices.push(parser.parse_expr()?);
+                if parser.accept_sym(',') {
+                    continue;
+                }
+                parser.expect_sym(')')?;
+                break;
+            }
+        }
+        Expr::Call(target_name, indices)
+    } else {
+        Expr::Var(target_name)
+    };
+    parser.expect_sym(',')?;
+    let start = parser.parse_expr()?;
+    let len = if parser.accept_sym(',') {
+        Some(Box::new(parser.parse_expr()?))
+    } else {
+        None
+    };
+    parser.expect_sym(')')?;
+    parser.expect_sym('=')?;
+    let value = parser.parse_expr()?;
+    Ok(Stmt::MidAssign {
+        target: Box::new(target),
+        start: Box::new(start),
+        len,
+        value: Box::new(value),
+    })
+}
+
 fn parse_assignment(tokens: &[Token]) -> Result<Stmt> {
     if tokens
         .first()
-        .is_some_and(|t| t.is_sym('?') || t.is_sym('!'))
+        .and_then(|t| t.ident())
+        .is_some_and(|n| n.eq_ignore_ascii_case("MID$"))
+        && tokens.get(1).is_some_and(|t| t.is_sym('('))
+    {
+        return parse_mid_assign(tokens);
+    }
+    if tokens
+        .first()
+        .is_some_and(|t| t.is_sym('?') || t.is_sym('!') || t.is_sym('$'))
     {
         let mut parser = Parser::new(tokens);
         let width = if parser.accept_sym('?') {
             1
-        } else {
-            parser.accept_sym('!');
+        } else if parser.accept_sym('!') {
             4
+        } else {
+            parser.accept_sym('$');
+            0
         };
         let addr = parser.parse_atom()?;
         parser.expect_sym('=')?;
@@ -1564,13 +1637,40 @@ fn parse_assignment(tokens: &[Token]) -> Result<Stmt> {
             break;
         }
     }
-    parser.expect_sym('=')?;
-    let value = parser.parse_expr()?;
-    Ok(Stmt::Assign {
-        name,
-        indices,
-        value,
-    })
+    if parser.accept_sym('.') && !indices.is_empty() {
+        let member = parser
+            .next_ident()
+            .ok_or_else(|| BasicError::new("Mistake"))?
+            .to_ascii_uppercase();
+        parser.expect_sym('=')?;
+        let value = parser.parse_expr()?;
+        return Ok(Stmt::ArrayMemberAssign {
+            name,
+            indices,
+            member,
+            value: Box::new(value),
+        });
+    }
+    if parser.accept_sym('=') {
+        let value = parser.parse_expr()?;
+        return Ok(Stmt::Assign {
+            name,
+            indices,
+            value,
+        });
+    }
+    if parser.eof() {
+        // Bare call statement: NAME(args) or NAME with nothing after
+        // it is a PROC call (or an unqualified method call inside a
+        // class body, resolved at run time).
+        let ret_args = vec![None; indices.len()];
+        return Ok(Stmt::ProcCall {
+            name,
+            args: indices,
+            ret_args,
+        });
+    }
+    Err(BasicError::new("Mistake"))
 }
 
 fn parse_line_number_expr(tokens: &[Token]) -> Result<u32> {
@@ -1778,8 +1878,14 @@ impl<'a> Parser<'a> {
         let Some(token) = self.tokens.get(self.pos) else {
             return Err(BasicError::new("Mistake"));
         };
-        if token.is_sym('?') || token.is_sym('!') {
-            let width = if token.is_sym('?') { 1 } else { 4 };
+        if token.is_sym('?') || token.is_sym('!') || token.is_sym('$') {
+            let width = if token.is_sym('?') {
+                1
+            } else if token.is_sym('!') {
+                4
+            } else {
+                0
+            };
             self.pos += 1;
             let addr = self.parse_atom()?;
             return Ok(Expr::Peek {
@@ -1856,6 +1962,11 @@ impl<'a> Parser<'a> {
                         }
                     }
                     Expr::Call(upper, args)
+                } else if upper.starts_with("FN") && upper.len() > 2 && !upper.contains('.') {
+                    // FNname with no parameter list is a zero-argument
+                    // call (BBC idiom: PRINT FNpop, X=FNa+1), matching
+                    // the Python reference's FN-prefix rule.
+                    Expr::Call(upper, Vec::new())
                 } else {
                     Expr::Var(upper)
                 }
@@ -1868,6 +1979,42 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(BasicError::new("Mistake")),
         };
+        // Postfix member access/call on call results, e.g.
+        // `P(0).name$` and `P(0).method(args)`.
+        let mut expr = expr;
+        while matches!(
+            expr,
+            Expr::Call(..) | Expr::MemberAccess { .. } | Expr::MemberCall { .. }
+        ) && self.accept_sym('.')
+        {
+            let member = self
+                .next_ident()
+                .ok_or_else(|| BasicError::new("Mistake"))?
+                .to_ascii_uppercase();
+            if self.accept_sym('(') {
+                let mut args = Vec::new();
+                if !self.accept_sym(')') {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        if self.accept_sym(',') {
+                            continue;
+                        }
+                        self.expect_sym(')')?;
+                        break;
+                    }
+                }
+                expr = Expr::MemberCall {
+                    base: Box::new(expr),
+                    member,
+                    args,
+                };
+            } else {
+                expr = Expr::MemberAccess {
+                    base: Box::new(expr),
+                    member,
+                };
+            }
+        }
         Ok(expr)
     }
 }

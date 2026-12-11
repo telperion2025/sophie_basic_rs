@@ -20,6 +20,17 @@ pub enum Expr {
         class: String,
         args: Vec<Expr>,
     },
+    /// Postfix member read on a computed base (`P(0).name$`).
+    MemberAccess {
+        base: Box<Expr>,
+        member: String,
+    },
+    /// Postfix method call on a computed base (`P(0).method(args)`).
+    MemberCall {
+        base: Box<Expr>,
+        member: String,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +91,14 @@ pub enum Stmt {
         indices: Vec<Expr>,
         value: Expr,
     },
+    /// `MID$(target,start[,len]) = value` substring assignment.
+    /// The target never changes length (BBC rule; see runtime).
+    MidAssign {
+        target: Box<Expr>,
+        start: Box<Expr>,
+        len: Option<Box<Expr>>,
+        value: Box<Expr>,
+    },
     If {
         cond: Expr,
         then_body: Vec<Stmt>,
@@ -128,6 +147,12 @@ pub enum Stmt {
     /// effects/errors and the result discarded (expression form
     /// returns 0).
     HwCall(Vec<Expr>),
+    /// `RANDOMIZE [seed]` - reseed the RND generator.
+    Randomize(Option<Expr>),
+    /// `HWCLOSE handle` - close a hardware bridge handle.
+    HwClose(Expr),
+    /// `VDU codes...` - VDU code sequence (hosted subset).
+    Vdu(Vec<Expr>),
     /// `BPUT#channel,byte[,byte...]`
     BputHash {
         channel: Box<Expr>,
@@ -259,6 +284,14 @@ pub enum Stmt {
     /// `obj.member = expr` (also `ME.`/`SUPER.` prefixes).
     MemberAssign {
         base: String,
+        member: String,
+        value: Box<Expr>,
+    },
+    /// `arr(idx).member = value`: member assignment on an object
+    /// stored in an array element.
+    ArrayMemberAssign {
+        name: String,
+        indices: Vec<Expr>,
         member: String,
         value: Box<Expr>,
     },
