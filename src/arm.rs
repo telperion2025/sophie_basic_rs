@@ -58,6 +58,7 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         global_num_slots: HashMap::new(),
         global_str_slots: HashMap::new(),
         output_fd_offset: None,
+        output_tracking: None,
         channel_table_offset: None,
         channel_next_offset: 0,
         error_state_offset: None,
@@ -147,6 +148,7 @@ struct Compiler {
     global_num_slots: HashMap<String, usize>, // shared top-level numeric scalars in .data
     global_str_slots: HashMap<String, usize>, // shared top-level string ptr+len in .data
     output_fd_offset: Option<usize>,   // .data cell: PRINT# target fd (0 = stdout)
+    output_tracking: Option<(usize, usize)>, // .data cells: absolute output column, row
     channel_table_offset: Option<usize>, // .data channel table (fd,kind) x16
     channel_next_offset: usize,        // .data offset of next BASIC channel id cell
     error_state_offset: Option<usize>, // .data: ERR, ERL, REPORT$ ptr/len, active flag
@@ -3664,6 +3666,11 @@ impl Compiler {
             match &item.expr {
                 Expr::Str(text) => self.write_string(text)?,
                 Expr::Var(name) if name.ends_with('$') => self.write_string_var(name)?,
+                Expr::Call(name, args)
+                    if name.eq_ignore_ascii_case("TAB") && (args.len() == 1 || args.len() == 2) =>
+                {
+                    self.emit_tab(args)?;
+                }
                 Expr::Call(name, args) if name.eq_ignore_ascii_case("CHR$") && args.len() == 1 => {
                     self.emit_expr(&args[0], 0)?;
                     self.emit_print_chr()?;
@@ -3835,6 +3842,7 @@ impl Compiler {
         let fd_ready = self.new_label();
         let output_column_offset = 0usize;
         let output_fd_offset = self.ensure_output_fd();
+        let (abs_col_offset, abs_row_offset) = self.ensure_output_tracking();
 
         self.emit_move(10, 1)?;
         self.emit_move(11, 2)?; // preserve output ptr/len
@@ -3900,6 +3908,8 @@ impl Compiler {
         self.emit_move(1, 10)?;
         self.emit_move(2, 11)?;
         self.emit_adr(4, output_column_offset); // reserved output-column byte
+        self.emit_adr(6, abs_col_offset);
+        self.emit_adr(7, abs_row_offset);
         self.place_label(scan);
         self.emit_cmp_imm(2, 0);
         self.emit_bcond_label(0, scan_done);
@@ -3917,6 +3927,12 @@ impl Compiler {
                 self.emit_word(0xE5C4_5000, "strb r5, [r4]");
             }
         }
+        // Absolute tracking: row++, column = 0.
+        self.emit_load_base(5, 7)?;
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_store_base(5, 7)?;
+        self.emit_imm(5, 0)?;
+        self.emit_store_base(5, 6)?;
         self.emit_branch(advance);
         self.place_label(check_newline);
         self.emit_branch(increment);
@@ -3934,11 +3950,89 @@ impl Compiler {
             ArmMode::Arm64 => self.emit_word(0x3900_0085, "strb w5, [x4]"),
             ArmMode::Arm32 => self.emit_word(0xE5C4_5000, "strb r5, [r4]"),
         }
+        self.emit_load_base(5, 6)?;
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_store_base(5, 6)?;
         self.place_label(advance);
         self.emit_add_imm(1, 1, 1)?;
         self.emit_sub_imm(2, 2, 1)?;
         self.emit_branch(scan);
         self.place_label(scan_done);
+        Ok(())
+    }
+
+    /// BBC TAB(x[,y]) in PRINT: pad with spaces to column x; if
+    /// already past x, emit a newline first. With two args, first
+    /// move down to row y (forward only in this text stream).
+    /// Loop counters live in r12, which emit_write preserves.
+    fn emit_tab(&mut self, args: &[Expr]) -> Result<()> {
+        let space_offset = self.data.len();
+        self.data.push(b' ');
+        let nl_offset = self.data.len();
+        self.data.push(b'\n');
+        let (abs_col_offset, abs_row_offset) = self.ensure_output_tracking();
+        let col_slot = self.temp_base + self.temp_cursor;
+        self.temp_cursor += 1;
+        // Target column (clamped >= 0) into the temp slot.
+        self.emit_expr(&args[0], 0)?;
+        let clamp_done = self.new_label();
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(0xA, clamp_done); // ge
+        self.emit_imm(0, 0)?;
+        self.place_label(clamp_done);
+        self.emit_store(0, col_slot)?;
+        if args.len() == 2 {
+            // Row: eval target row -> r0; if > current row, emit
+            // the difference in newlines.
+            self.emit_expr(&args[1], 0)?;
+            let clamp2_done = self.new_label();
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(0xA, clamp2_done); // ge
+            self.emit_imm(0, 0)?;
+            self.place_label(clamp2_done);
+            self.emit_adr(7, abs_row_offset);
+            self.emit_load_base(7, 7)?; // current row in r7
+            self.emit_sub_regs(12, 0, 7); // diff in r12
+            let row_loop = self.new_label();
+            let row_done = self.new_label();
+            self.place_label(row_loop);
+            self.emit_cmp_imm(12, 0);
+            self.emit_bcond_label(0xD, row_done); // le
+            self.emit_adr(1, nl_offset);
+            self.emit_imm(2, 1)?;
+            self.emit_write()?;
+            self.emit_sub_imm(12, 12, 1)?;
+            self.emit_branch(row_loop);
+            self.place_label(row_done);
+        }
+        // Column: current absolute column in r6, target in r7.
+        self.emit_adr(6, abs_col_offset);
+        self.emit_load_base(6, 6)?;
+        self.emit_load(7, col_slot)?;
+        let tab_done = self.new_label();
+        let pad_forward = self.new_label();
+        let pad_loop = self.new_label();
+        self.emit_cmp_reg(7, 6);
+        self.emit_bcond_label(0, tab_done); // eq => already there
+        self.emit_bcond_label(0xC, pad_forward); // gt => pad forward
+                                                 // Past the target: newline, then pad to the target column.
+        self.emit_adr(1, nl_offset);
+        self.emit_imm(2, 1)?;
+        self.emit_write()?;
+        self.emit_load(12, col_slot)?; // count = target (col now 0)
+        self.emit_branch(pad_loop);
+        self.place_label(pad_forward);
+        self.emit_sub_regs(12, 7, 6); // count = target - current
+        self.place_label(pad_loop);
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0xD, tab_done); // le
+        self.emit_adr(1, space_offset);
+        self.emit_imm(2, 1)?;
+        self.emit_write()?;
+        self.emit_sub_imm(12, 12, 1)?;
+        self.emit_branch(pad_loop);
+        self.place_label(tab_done);
+        self.temp_cursor -= 1;
         Ok(())
     }
 
@@ -7188,6 +7282,22 @@ impl Compiler {
         }
     }
 
+    /// Absolute output column/row cells for TAB, updated by
+    /// emit_write's scan loop (the modulo-8 column byte at data
+    /// offset 0 is kept separately for comma zones).
+    fn ensure_output_tracking(&mut self) -> (usize, usize) {
+        if let Some(pair) = self.output_tracking {
+            return pair;
+        }
+        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
+        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        self.data.extend_from_slice(&vec![0; pad]);
+        let col_offset = self.data.len();
+        self.data.extend_from_slice(&vec![0; slot_size * 2]);
+        self.output_tracking = Some((col_offset, col_offset + slot_size));
+        (col_offset, col_offset + slot_size)
+    }
+
     fn ensure_output_fd(&mut self) -> usize {
         if let Some(offset) = self.output_fd_offset {
             return offset;
@@ -8673,6 +8783,7 @@ fn compile_native_program_inner(
         global_num_slots: HashMap::new(),
         global_str_slots: HashMap::new(),
         output_fd_offset: None,
+        output_tracking: None,
         channel_table_offset: None,
         channel_next_offset: 0,
         error_state_offset: None,

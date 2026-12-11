@@ -221,7 +221,7 @@ fn arm64_compiles_native_string_print() {
     let asm = code.asm.join("\n");
     assert!(asm.contains("adr x1"));
     assert!(asm.contains("svc #0"));
-    assert!(code.bytes.ends_with(b"HELLO\n"));
+    assert!(contains_bytes(&code.bytes, b"HELLO"));
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn arm32_compiles_native_string_print() {
     assert!(asm.contains("movw r1"));
     assert!(asm.contains("movt r1"));
     assert!(asm.contains("svc #0"));
-    assert!(code.bytes.ends_with(b"HELLO\n"));
+    assert!(contains_bytes(&code.bytes, b"HELLO"));
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn arm64_elf_has_header_and_data() {
     assert_eq!(&bytes[0..4], b"\x7fELF");
     assert_eq!(bytes[4], 2); // 64-bit
     assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 183); // AArch64
-    assert!(bytes.ends_with(b"HELLO\n"));
+    assert!(contains_bytes(&bytes, b"HELLO"));
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn arm32_elf_has_header_and_data() {
     assert_eq!(&bytes[0..4], b"\x7fELF");
     assert_eq!(bytes[4], 1); // 32-bit
     assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 40); // ARM
-    assert!(bytes.ends_with(b"HELLO\n"));
+    assert!(contains_bytes(&bytes, b"HELLO"));
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn arm64_compiles_native_string_variable_print() {
     assert!(asm.contains("str x1, [x12]"));
     assert!(asm.contains("ldr x1, [x12]"));
     assert!(asm.contains("svc #0"));
-    assert!(code.bytes.ends_with(b"HELLO\n"));
+    assert!(contains_bytes(&code.bytes, b"HELLO"));
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn arm32_compiles_native_string_variable_print() {
     assert!(asm.contains("str r1, [r12]"));
     assert!(asm.contains("ldr r1, [r12]"));
     assert!(asm.contains("svc #0"));
-    assert!(code.bytes.ends_with(b"HELLO\n"));
+    assert!(contains_bytes(&code.bytes, b"HELLO"));
 }
 
 #[test]
