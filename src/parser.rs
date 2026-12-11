@@ -130,6 +130,21 @@ pub fn parse_program(source: &str) -> Result<Program> {
                     out.push(parse_statement(&merged).map_err(|e| at_line(e, number))?);
                     break;
                 }
+                // DEF mid-line also consumes the rest of the line
+                // into its same-line body (except the FN `=expr`
+                // form, whose trailing statements stay siblings).
+                let is_def_merge = group[0].is_ident("DEF")
+                    && !group.iter().any(|t| t.is_sym('='))
+                    && index + 1 < groups.len();
+                if is_def_merge {
+                    let mut merged = group.clone();
+                    for rest in &groups[index + 1..] {
+                        merged.push(Token::Sym(':'));
+                        merged.extend(rest.iter().cloned());
+                    }
+                    out.push(parse_statement(&merged).map_err(|e| at_line(e, number))?);
+                    break;
+                }
                 if is_inline_if {
                     let mut merged = group.clone();
                     for rest in &groups[index + 1..] {
@@ -1258,6 +1273,19 @@ fn parse_inline(tokens: &[Token]) -> Result<Vec<Stmt>> {
         if group.is_empty() {
             index += 1;
             continue;
+        }
+        // ON ERROR handlers extend to the end of the token list
+        // (including a following END/ENDPROC), as in line assembly.
+        let is_on_error =
+            group[0].is_ident("ON") && group.get(1).is_some_and(|t| t.is_ident("ERROR"));
+        if is_on_error && index + 1 < groups.len() {
+            let mut merged = group.clone();
+            for rest in &groups[index + 1..] {
+                merged.push(Token::Sym(':'));
+                merged.extend(rest.iter().cloned());
+            }
+            out.push(parse_statement(&merged)?);
+            break;
         }
         // Inline IF consumes the rest of the token list (its
         // THEN/ELSE branches may contain further ':'-separated

@@ -83,6 +83,7 @@ impl Array {
 #[derive(Debug, Clone)]
 struct FunctionDef {
     start: usize,
+    start_stmt: usize,
     end: usize,
     params: Rc<Vec<Rc<str>>>,
     ret_params: Vec<String>,
@@ -1347,7 +1348,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn collect_defs_and_data(&mut self) {
         let lines = self.program().lines.clone();
         for (line_index, line) in lines.iter().enumerate() {
-            for stmt in line.statements.iter() {
+            for (stmt_idx, stmt) in line.statements.iter().enumerate() {
                 match stmt {
                     Stmt::Def {
                         name,
@@ -1357,7 +1358,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         inline,
                         body,
                     } => {
-                        let end = if inline.is_some() {
+                        let end = if inline.is_some() || stmts_contain_enddef(body) {
                             line_index
                         } else {
                             self.find_def_end(line_index)
@@ -1366,6 +1367,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             name.clone(),
                             Rc::new(FunctionDef {
                                 start: line_index,
+                                start_stmt: stmt_idx,
                                 end,
                                 params: shared_params(params),
                                 ret_params: ret_params.clone(),
@@ -1455,6 +1457,79 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// prefix of the last line. Whole-line execution is the special
     /// case used by exec_lines. This is what makes same-line loop
     /// bodies (`FOR I=1 TO 3:PRINT I:NEXT`) run.
+    /// ON ERROR dispatch shared by exec_span and exec_def_body:
+    /// runs the registered handler (completed LOCAL handlers
+    /// return from the owning PROC/FN; completed global handlers
+    /// end the program), mirroring exec_span's longstanding logic.
+    fn dispatch_error(&mut self, error: BasicError, index: usize, number: u32) -> Result<Flow> {
+        let error = error.with_line(number);
+        if self.error_active {
+            return Err(error);
+        }
+        let Some(handler) = self.on_error.clone() else {
+            return Err(error);
+        };
+        let was_local = self.on_error_local;
+        self.on_error = None;
+        self.err = error
+            .code
+            .unwrap_or_else(|| crate::error::error_code_for(&error.message));
+        self.erl = error.line.unwrap_or(number);
+        self.report = error.message.clone();
+        self.error_active = true;
+        let mut flow;
+        let mut completed = true;
+        match self.exec_inline_block(&handler, index, 0) {
+            Ok(Flow::Next) => {
+                // A handler that runs to completion
+                // ends the program (the pre-existing
+                // behavior: completed handler -> End).
+                flow = Flow::End;
+            }
+            Ok(other) => {
+                flow = other;
+                completed = false;
+            }
+            Err(handler_error) => {
+                self.error_active = false;
+                return Err(handler_error);
+            }
+        }
+        self.error_active = false;
+        if was_local {
+            // A LOCAL handler runs in the owning PROC/FN:
+            // restore the handler saved for this frame and
+            // leave the PROC (fall-through counts as
+            // RETURN, as in the original executor).
+            self.restore_error_from_frame_save();
+            if completed {
+                flow = Flow::Return;
+            }
+        }
+        Ok(flow)
+    }
+
+    /// Executes a PROC/FN body: same-line statements first (via
+    /// the inline-block executor, so loops, ON ERROR registration
+    /// and error dispatch behave exactly as in the body lines),
+    /// then the following body lines. A dynamic loop opened on
+    /// the DEF line returns a JumpTo past its NEXT; execution
+    /// resumes there inside the body span.
+    fn exec_def_body(&mut self, def: &FunctionDef) -> Result<Flow> {
+        let flow = match self.exec_inline_block(&def.inline_stmts, def.start, def.start_stmt + 1) {
+            Ok(flow) => flow,
+            Err(error) => {
+                let number = self.program().line_number(def.start).unwrap_or(0);
+                self.dispatch_error(error, def.start, number)?
+            }
+        };
+        match flow {
+            Flow::Next => self.exec_lines(def.start + 1, def.end, true),
+            Flow::JumpTo(tl, ts) => self.exec_span(tl, ts, def.end, usize::MAX, true),
+            other => Ok(other),
+        }
+    }
+
     fn exec_span(
         &mut self,
         start_line: usize,
@@ -1505,53 +1580,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
                 let flow = match self.exec_stmt(stmt, index, si) {
                     Ok(flow) => flow,
-                    Err(error) => {
-                        let error = error.with_line(number);
-                        if self.error_active {
-                            return Err(error);
-                        }
-                        let Some(handler) = self.on_error.clone() else {
-                            return Err(error);
-                        };
-                        let was_local = self.on_error_local;
-                        self.on_error = None;
-                        self.err = error
-                            .code
-                            .unwrap_or_else(|| crate::error::error_code_for(&error.message));
-                        self.erl = error.line.unwrap_or(number);
-                        self.report = error.message.clone();
-                        self.error_active = true;
-                        let mut flow;
-                        let mut completed = true;
-                        match self.exec_inline_block(&handler, index, 0) {
-                            Ok(Flow::Next) => {
-                                // A handler that runs to completion
-                                // ends the program (the pre-existing
-                                // behavior: completed handler -> End).
-                                flow = Flow::End;
-                            }
-                            Ok(other) => {
-                                flow = other;
-                                completed = false;
-                            }
-                            Err(handler_error) => {
-                                self.error_active = false;
-                                return Err(handler_error);
-                            }
-                        }
-                        self.error_active = false;
-                        if was_local {
-                            // A LOCAL handler runs in the owning PROC/FN:
-                            // restore the handler saved for this frame and
-                            // leave the PROC (fall-through counts as
-                            // RETURN, as in the original executor).
-                            self.restore_error_from_frame_save();
-                            if completed {
-                                flow = Flow::Return;
-                            }
-                        }
-                        flow
-                    }
+                    Err(error) => self.dispatch_error(error, index, number)?,
                 };
                 match flow {
                     Flow::Next => {
@@ -2199,7 +2228,13 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 self.return_value = Some(self.eval(expr)?);
                 Ok(Flow::Return)
             }
-            Stmt::Def { .. } => {
+            Stmt::Def { body, .. } => {
+                // One-line definitions (ENDPROC among the same-line
+                // body statements): falling through skips the rest
+                // of this line, like a bare DEF line skip.
+                if stmts_contain_enddef(body) {
+                    return Ok(Flow::Next);
+                }
                 let end = self
                     .functions
                     .values()
@@ -3170,19 +3205,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             self.call_stack.push((false, key_string));
         }
         self.private_calls.push(Vec::new());
-        let mut result: Result<Flow> = Ok(Flow::Next);
-        for (idx, stmt) in def.inline_stmts.iter().enumerate() {
-            match self.exec_stmt(stmt, def.start, idx) {
-                Ok(Flow::Next) => {}
-                other => {
-                    result = other;
-                    break;
-                }
-            }
-        }
-        if matches!(result, Ok(Flow::Next)) {
-            result = self.exec_lines(def.start + 1, def.end, true);
-        }
+        let result: Result<Flow> = self.exec_def_body(def);
         let mut out_values = Vec::with_capacity(outputs.len());
         for (index, caller) in &outputs {
             let param = &def.params[*index];
@@ -3252,19 +3275,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         } else {
             // Same-line body statements (DEF FNf(N) IF ...) run first;
             // fall through to the following body lines if they complete.
-            let mut flow: Result<Flow> = Ok(Flow::Next);
-            for (idx, stmt) in def.inline_stmts.iter().enumerate() {
-                match self.exec_stmt(stmt, def.start, idx) {
-                    Ok(Flow::Next) => {}
-                    other => {
-                        flow = other;
-                        break;
-                    }
-                }
-            }
-            if matches!(flow, Ok(Flow::Next)) {
-                flow = self.exec_lines(def.start + 1, def.end, true);
-            }
+            let flow: Result<Flow> = self.exec_def_body(&def);
             match flow {
                 Ok(Flow::Return | Flow::Next | Flow::Exit(_)) => Ok(self
                     .return_value
@@ -5651,6 +5662,20 @@ impl ArgValues {
             ArgValues::Heap(values) => values,
         }
     }
+}
+
+/// Whether a statement list contains an ENDPROC/ENDFUNCTION at
+/// its top level or inside an inline IF branch.
+fn stmts_contain_enddef(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::EndDef => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_contain_enddef(then_body) || stmts_contain_enddef(else_body),
+        _ => false,
+    })
 }
 
 fn splitmix64(mut x: u64) -> u64 {
