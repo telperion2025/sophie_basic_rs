@@ -387,6 +387,10 @@ enum ExitKind {
     Repeat,
     Proc,
     Fn,
+    /// Internal: a false inline IF with no ELSE of its own jumps
+    /// to the first ELSE on the line (BBC rule), signalled to the
+    /// enclosing IF whose else_body it belongs to.
+    Else,
     Other(String),
 }
 
@@ -397,6 +401,7 @@ impl ExitKind {
             "FOR" => ExitKind::For,
             "WHILE" => ExitKind::While,
             "REPEAT" => ExitKind::Repeat,
+            "ELSE" => ExitKind::Else,
             "PROC" | "PROC/FN" => ExitKind::Proc,
             "FN" => ExitKind::Fn,
             _ => ExitKind::Other(name.to_string()),
@@ -409,6 +414,7 @@ impl ExitKind {
             ExitKind::For => "FOR",
             ExitKind::While => "WHILE",
             ExitKind::Repeat => "REPEAT",
+            ExitKind::Else => "ELSE",
             ExitKind::Proc => "PROC",
             ExitKind::Fn => "FN",
             ExitKind::Other(name) => name,
@@ -1589,6 +1595,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         }
                         return Err(BasicError::at("Not in a PROC/FN", number));
                     }
+                    Flow::Exit(ExitKind::Else) => {
+                        si += 1;
+                    }
                     Flow::Exit(kind) => return Ok(Flow::Exit(kind)),
                     Flow::End => return Ok(Flow::End),
                 }
@@ -2019,17 +2028,27 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 then_body,
                 else_body,
             } => {
-                let (branch, offset) = if self.eval(cond)?.truthy() {
-                    (then_body, stmt_index + 1)
-                } else {
-                    (else_body, stmt_index + 1 + then_body.len())
-                };
                 // A NEXT in an inline branch exits the current loop
                 // iteration (BBC semantics; the Python reference
                 // rejects this form with Mistake - divergence noted).
                 // Loops opening and closing inside the branch run
-                // list-locally (see exec_inline_block).
-                self.exec_inline_block(branch, line_index, offset)
+                // list-locally (see exec_inline_block). A false inner
+                // IF signals ExitKind::Else (BBC: skip to the first
+                // ELSE on the line); catch it here and run this
+                // IF's else_body.
+                if self.eval(cond)?.truthy() {
+                    match self.exec_inline_block(then_body, line_index, stmt_index + 1)? {
+                        Flow::Exit(ExitKind::Else) if !else_body.is_empty() => self
+                            .exec_inline_block(
+                                else_body,
+                                line_index,
+                                stmt_index + 1 + then_body.len(),
+                            ),
+                        other => Ok(other),
+                    }
+                } else {
+                    self.exec_inline_block(else_body, line_index, stmt_index + 1 + then_body.len())
+                }
             }
             Stmt::For {
                 var,
@@ -3978,6 +3997,135 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// written inside a one-line THEN or ON ERROR clause) execute
     /// list-locally; anything else delegates to exec_stmt, so
     /// multi-line spans keep the existing span-based behavior.
+    /// FOR opened inside an inline block whose NEXT is on a later
+    /// program line (BBC dynamic FOR/NEXT): each pass runs the
+    /// rest of the inline slice, then the following program lines
+    /// up to (but excluding) the matching NEXT.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_inline_for_dyn(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        step: Option<&Expr>,
+        rest: &[Stmt],
+        line_index: usize,
+        rest_base: usize,
+        for_stmt: usize,
+    ) -> Result<Flow> {
+        let (next_line, next_stmt) = self.find_matching(line_index, for_stmt, "NEXT")?;
+        let start_value = self.eval(start)?.as_num()?;
+        let end_value = self.eval(end)?.as_num()?;
+        let step_value = match step {
+            Some(expr) => self.eval(expr)?.as_num()?,
+            None => 1.0,
+        };
+        if step_value == 0.0 {
+            return Err(BasicError::new("Mistake"));
+        }
+        let mut value = start_value;
+        let mut exited = false;
+        'dyn_for: loop {
+            let keep_going = if step_value > 0.0 {
+                value <= end_value
+            } else {
+                value >= end_value
+            };
+            if !keep_going {
+                break;
+            }
+            self.set_var(var, Value::Num(value))?;
+            // An Else signal here means a false inner IF found no
+            // ELSE on its line segment: the pass is complete (BBC
+            // skips to end of line, NEXT still runs). Shapes where
+            // the ELSE belongs after NEXT error at find_matching.
+            match self.exec_inline_block(rest, line_index, rest_base)? {
+                Flow::Next | Flow::Exit(ExitKind::Next) | Flow::Exit(ExitKind::Else) => {}
+                Flow::Exit(ExitKind::For) => {
+                    exited = true;
+                    break 'dyn_for;
+                }
+                other => return Ok(other),
+            }
+            match self.exec_span(line_index + 1, 0, next_line, next_stmt, true)? {
+                Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::Exit(ExitKind::For) => {
+                    exited = true;
+                    break 'dyn_for;
+                }
+                other => return Ok(other),
+            }
+            value += step_value;
+        }
+        if !exited {
+            self.set_var(var, Value::Num(value))?;
+        }
+        Ok(Flow::JumpTo(next_line, next_stmt + 1))
+    }
+
+    /// WHILE opened inside an inline block whose ENDWHILE is on a
+    /// later program line (dynamic counterpart of exec_inline_for_dyn).
+    #[allow(clippy::too_many_arguments)]
+    fn exec_inline_while_dyn(
+        &mut self,
+        cond: &Expr,
+        rest: &[Stmt],
+        line_index: usize,
+        rest_base: usize,
+        while_stmt: usize,
+    ) -> Result<Flow> {
+        let (end_line, end_stmt) = self.find_matching(line_index, while_stmt, "ENDWHILE")?;
+        'dyn_while: loop {
+            if !self.eval(cond)?.truthy() {
+                break;
+            }
+            match self.exec_inline_block(rest, line_index, rest_base)? {
+                Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::Exit(ExitKind::While) => break 'dyn_while,
+                other => return Ok(other),
+            }
+            match self.exec_span(line_index + 1, 0, end_line, end_stmt, true)? {
+                Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::Exit(ExitKind::While) => break 'dyn_while,
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::JumpTo(end_line, end_stmt + 1))
+    }
+
+    /// REPEAT opened inside an inline block whose UNTIL is on a
+    /// later program line.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_inline_repeat_dyn(
+        &mut self,
+        rest: &[Stmt],
+        line_index: usize,
+        rest_base: usize,
+        repeat_stmt: usize,
+    ) -> Result<Flow> {
+        let (until_line, until_stmt) = self.find_matching(line_index, repeat_stmt, "UNTIL")?;
+        let until_cond = match self.program().lines[until_line].statements.get(until_stmt) {
+            Some(Stmt::Until(expr)) => expr.clone(),
+            _ => return Err(BasicError::new("Mistake")),
+        };
+        'dyn_repeat: loop {
+            match self.exec_inline_block(rest, line_index, rest_base)? {
+                Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::Exit(ExitKind::Repeat) => break 'dyn_repeat,
+                other => return Ok(other),
+            }
+            match self.exec_span(line_index + 1, 0, until_line, until_stmt, true)? {
+                Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::Exit(ExitKind::Repeat) => break 'dyn_repeat,
+                other => return Ok(other),
+            }
+            if self.eval(&until_cond)?.truthy() {
+                break;
+            }
+        }
+        Ok(Flow::JumpTo(until_line, until_stmt + 1))
+    }
+
     fn exec_inline_block(
         &mut self,
         stmts: &[Stmt],
@@ -4045,6 +4193,16 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         pos = next_pos + 1;
                         continue;
                     }
+                    return self.exec_inline_for_dyn(
+                        var,
+                        start,
+                        end,
+                        step.as_ref(),
+                        &stmts[pos + 1..],
+                        line_index,
+                        base + pos + 1,
+                        base + pos,
+                    );
                 }
                 Stmt::While(cond) => {
                     if let Some(end_pos) = Self::find_local_match(stmts, pos, "ENDWHILE") {
@@ -4063,6 +4221,13 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         pos = end_pos + 1;
                         continue;
                     }
+                    return self.exec_inline_while_dyn(
+                        cond,
+                        &stmts[pos + 1..],
+                        line_index,
+                        base + pos + 1,
+                        base + pos,
+                    );
                 }
                 Stmt::Repeat => {
                     if let Some(until_pos) = Self::find_local_match(stmts, pos, "UNTIL") {
@@ -4087,20 +4252,46 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         pos = until_pos + 1;
                         continue;
                     }
+                    return self.exec_inline_repeat_dyn(
+                        &stmts[pos + 1..],
+                        line_index,
+                        base + pos + 1,
+                        base + pos,
+                    );
                 }
                 Stmt::If {
                     cond,
                     then_body,
                     else_body,
                 } => {
-                    let branch = if self.eval(cond)?.truthy() {
-                        then_body
+                    if self.eval(cond)?.truthy() {
+                        match self.exec_inline_block(then_body, line_index, base + pos)? {
+                            Flow::Next => {}
+                            Flow::Exit(ExitKind::Else) if !else_body.is_empty() => {
+                                match self.exec_inline_block(
+                                    else_body,
+                                    line_index,
+                                    base + pos + then_body.len() + 1,
+                                )? {
+                                    Flow::Next => {}
+                                    other => return Ok(other),
+                                }
+                            }
+                            other => return Ok(other),
+                        }
+                    } else if else_body.is_empty() {
+                        // No ELSE of our own: BBC jumps to the first
+                        // ELSE on the line (an enclosing IF's else_body).
+                        return Ok(Flow::Exit(ExitKind::Else));
                     } else {
-                        else_body
-                    };
-                    match self.exec_inline_block(branch, line_index, base + pos)? {
-                        Flow::Next => {}
-                        other => return Ok(other),
+                        match self.exec_inline_block(
+                            else_body,
+                            line_index,
+                            base + pos + then_body.len() + 1,
+                        )? {
+                            Flow::Next => {}
+                            other => return Ok(other),
+                        }
                     }
                     pos += 1;
                     continue;
