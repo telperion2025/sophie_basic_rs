@@ -7117,6 +7117,9 @@ pub fn assemble_aarch64(
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "std"))]
+    use alloc::{vec, vec::Vec};
+
     fn machine(program: &[u8]) -> Mos6502 {
         let mut cpu = Mos6502::new();
         cpu.load_bytes(0x0200, program);

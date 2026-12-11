@@ -1,3 +1,5 @@
+#![cfg(feature = "std")]
+
 use sophie_basic::arm::{backend_policy, compile_numeric, ArmMode};
 use sophie_basic::parser::parse_expression;
 

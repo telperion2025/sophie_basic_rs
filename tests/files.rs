@@ -1,10 +1,14 @@
 use std::collections::HashMap;
+#[cfg(feature = "std")]
 use std::fs;
+#[cfg(feature = "std")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sophie_basic::platform::{FileError, FileIO};
+#[cfg(feature = "std")]
 use sophie_basic::run_source;
 
+#[cfg(feature = "std")]
 #[test]
 fn file_channels_round_trip() {
     let stamp = SystemTime::now()
@@ -23,6 +27,7 @@ fn file_channels_round_trip() {
     fs::remove_file(&path).unwrap();
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn failed_open_burns_channel_id() {
     let stamp = SystemTime::now()

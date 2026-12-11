@@ -301,6 +301,7 @@ fn repl_auto_and_renumber() {
     assert_eq!(session.take_output(), "ok\n");
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn repl_load_save_roundtrip() {
     let path = std::env::temp_dir().join(format!("sophie_repl_{}.bas", std::process::id()));

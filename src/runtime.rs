@@ -774,6 +774,20 @@ fn float_log10(x: f64) -> f64 {
     x.log10()
 }
 
+/// Error-free product split (Dekker): returns (p, e) with
+/// p + e == a * b exactly (under round-to-nearest, no overflow).
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let ca = 134217729.0 * a;
+    let ah = ca - (ca - a);
+    let al = a - ah;
+    let cb = 134217729.0 * b;
+    let bh = cb - (cb - b);
+    let bl = b - bh;
+    let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    (p, e)
+}
+
 fn split_hi(value: f64) -> (f64, f64) {
     let hi = f64::from_bits(value.to_bits() & !0xFFFF_FFFFu64);
     (hi, value - hi)
@@ -788,7 +802,7 @@ fn sin_poly(r: f64) -> f64 {
     let r2 = r * r;
     let mut term = r;
     let mut sum = r;
-    for i in 1..=6 {
+    for i in 1..=8 {
         term *= -r2 / ((2 * i * (2 * i + 1)) as f64);
         sum += term;
     }
@@ -800,7 +814,7 @@ fn cos_poly(r: f64) -> f64 {
     let r2 = r * r;
     let mut term = 1.0f64;
     let mut sum = 1.0f64;
-    for i in 1..=6 {
+    for i in 1..=8 {
         term *= -r2 / (((2 * i - 1) * (2 * i)) as f64);
         sum += term;
     }
@@ -808,11 +822,27 @@ fn cos_poly(r: f64) -> f64 {
 }
 
 fn approx_sin_cos(x: f64) -> (f64, f64) {
-    // Reduce modulo pi/2 (split constant keeps the remainder accurate for
-    // moderately large |x|), then pick the quadrant polynomial.
-    let (half_pi_hi, half_pi_lo) = split_hi(core::f64::consts::FRAC_PI_2);
+    // Reduce modulo pi/2 with a three-way split of the *real* pi/2
+    // (33-bit chunks; splitting the f64 pi/2 loses the remainder at
+    // multiples of pi/2 and drifts ~6e-17 per turn, which is ~4e-7
+    // at x=1e10). FMA reduction keeps each residual step to one
+    // rounding. Then pick the quadrant polynomial.
+    let p1 = 1.5707963267341256f64;
+    let p2 = 6.077100506303966e-11f64;
+    let p3 = 2.0222662487959506e-21f64;
     let turns = round_half_away(x * core::f64::consts::FRAC_2_PI);
-    let r = x - turns * half_pi_hi - turns * half_pi_lo;
+    // Dekker two-product compensated subtraction (no FMA needed,
+    // so this works in core/no_std too): each exact product
+    // turns*pi is split into (p, e) and subtracted in two steps.
+    let (pa, ea) = two_prod(turns, p1);
+    let mut r = x - pa;
+    r -= ea;
+    let (pb, eb) = two_prod(turns, p2);
+    r -= pb;
+    r -= eb;
+    let (pc, ec) = two_prod(turns, p3);
+    r -= pc;
+    r -= ec;
     let quadrant = ((turns as i64) % 4 + 4) % 4;
     let (s, c) = (sin_poly(r), cos_poly(r));
     match quadrant {
@@ -6091,7 +6121,7 @@ mod approx_float_tests {
         }
         close(
             approx_atan(f64::INFINITY),
-            std::f64::consts::FRAC_PI_2,
+            core::f64::consts::FRAC_PI_2,
             1e-15,
         );
     }

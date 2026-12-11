@@ -120,6 +120,13 @@ fn python_golden_corpus() {
         .unwrap()
         .as_nanos();
     for (index, case) in main.iter().enumerate() {
+        // Hosted file channels are a stub under no_std: OPENOUT
+        // cases that depend on the std platform are skipped there.
+        if cfg!(not(feature = "std"))
+            && (case.ends_with("access_denied.bas") || case.ends_with("ptr_negative.bas"))
+        {
+            continue;
+        }
         // Per-case temp working directory (the Python harness does
         // the same): file-writing cases must not pollute the repo.
         let dir = std::env::temp_dir().join(format!("sophie_golden_{stamp}_{index}"));
@@ -142,7 +149,7 @@ fn python_golden_corpus() {
     // Fileio cases run in per-case temporary directories; doing them
     // in this same test (not a parallel one) avoids cwd races with
     // the in-process corpus above.
-    if fileio.is_empty() {
+    if fileio.is_empty() || cfg!(not(feature = "std")) {
         return;
     }
     let original_dir = std::env::current_dir().unwrap();

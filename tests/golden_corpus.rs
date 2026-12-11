@@ -23,6 +23,10 @@ fn shared_golden_corpus() {
     assert!(!cases.is_empty());
     let mut failures = Vec::new();
     for case in cases {
+        // TIME$ is empty on no_std/bare-metal builds by design.
+        if cfg!(not(feature = "std")) && case.ends_with("time_string.bas") {
+            continue;
+        }
         let source = fs::read_to_string(&case).unwrap();
         let expected = fs::read_to_string(case.with_extension("out")).unwrap();
         match run_source(&source, Vec::new()) {
