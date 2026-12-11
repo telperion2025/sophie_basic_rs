@@ -1516,17 +1516,41 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// the DEF line returns a JumpTo past its NEXT; execution
     /// resumes there inside the body span.
     fn exec_def_body(&mut self, def: &FunctionDef) -> Result<Flow> {
-        let flow = match self.exec_inline_block(&def.inline_stmts, def.start, def.start_stmt + 1) {
+        let mut flow = match self.exec_inline_block(&def.inline_stmts, def.start, def.start_stmt + 1)
+        {
             Ok(flow) => flow,
             Err(error) => {
                 let number = self.program().line_number(def.start).unwrap_or(0);
                 self.dispatch_error(error, def.start, number)?
             }
         };
-        match flow {
-            Flow::Next => self.exec_lines(def.start + 1, def.end, true),
-            Flow::JumpTo(tl, ts) => self.exec_span(tl, ts, def.end, usize::MAX, true),
-            other => Ok(other),
+        flow = match flow {
+            Flow::Next => self.exec_lines(def.start + 1, def.end, true)?,
+            Flow::JumpTo(tl, ts) => self.exec_span(tl, ts, def.end, usize::MAX, true)?,
+            other => other,
+        };
+        loop {
+            match flow {
+                Flow::Goto(n) => {
+                    // A GOTO from same-line DEF statements lands
+                    // inside the body span: resume execution there
+                    // rather than unwinding the activation (BBC
+                    // keeps the PROC active for in-body targets).
+                    let Some(tl) = self.program().index_of(n) else {
+                        return Ok(flow);
+                    };
+                    if tl < def.start || tl > def.end {
+                        return Ok(flow);
+                    }
+                    flow = self.exec_span(tl, 0, def.end, usize::MAX, true)?;
+                }
+                // Fell off the end of the program with no ENDPROC
+                // found: the program ends, as inside a GOSUB.
+                Flow::Next if def.end + 1 >= self.program().lines.len() => {
+                    return Ok(Flow::End);
+                }
+                other => return Ok(other),
+            }
         }
     }
 
@@ -2212,7 +2236,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let result = self.exec_lines(target, self.program().lines.len(), true);
                 self.leave_call();
                 match result? {
-                    Flow::Return | Flow::Next => Ok(Flow::Next),
+                    Flow::Return => Ok(Flow::Next),
+                    // Ran off the end of the program inside the
+                    // subroutine without RETURN: the program ends
+                    // (BBC), it does not resume at the caller.
+                    Flow::Next => Ok(Flow::End),
                     other => Ok(other),
                 }
             }

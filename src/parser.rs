@@ -113,8 +113,9 @@ pub fn parse_program(source: &str) -> Result<Program> {
                 // An ON ERROR handler runs to the end of the line:
                 // `ON ERROR PRINT "h":END` keeps END in the handler
                 // instead of ending the program at registration.
-                let is_on_error =
-                    group[0].is_ident("ON") && group.get(1).is_some_and(|t| t.is_ident("ERROR"));
+                let is_on_error = group[0].is_ident("ON")
+                    && group.get(1).is_some_and(|t| t.is_ident("ERROR"))
+                    && !group.get(2).is_some_and(|t| t.is_ident("OFF"));
                 // Inline IF mid-line consumes the rest of the line
                 // into its THEN/ELSE branches (loops included),
                 // exactly as when IF is the line's first statement.
@@ -1276,8 +1277,9 @@ fn parse_inline(tokens: &[Token]) -> Result<Vec<Stmt>> {
         }
         // ON ERROR handlers extend to the end of the token list
         // (including a following END/ENDPROC), as in line assembly.
-        let is_on_error =
-            group[0].is_ident("ON") && group.get(1).is_some_and(|t| t.is_ident("ERROR"));
+        let is_on_error = group[0].is_ident("ON")
+            && group.get(1).is_some_and(|t| t.is_ident("ERROR"))
+            && !group.get(2).is_some_and(|t| t.is_ident("OFF"));
         if is_on_error && index + 1 < groups.len() {
             let mut merged = group.clone();
             for rest in &groups[index + 1..] {
