@@ -3646,7 +3646,7 @@ impl Compiler {
     }
 
     fn emit_print(&mut self, items: &[PrintItem], newline: bool) -> Result<()> {
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let root_allocated_output = self.is_allocated_string_expr(&item.expr);
             match &item.expr {
                 Expr::Binary(BinOp::Add, left, right)
@@ -3675,11 +3675,14 @@ impl Compiler {
                 expr if self.is_float_expr(expr) => {
                     self.emit_expr_fp(expr, 0)?;
                     self.emit_float_to_string(false)?;
+                    if index == 0 {
+                        self.emit_width_pad()?;
+                    }
                     self.emit_write()?;
                 }
                 expr => {
                     self.emit_expr(expr, 0)?;
-                    self.emit_print_int()?;
+                    self.emit_print_int(index == 0)?;
                 }
             }
             if root_allocated_output {
@@ -3939,21 +3942,58 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_print_int(&mut self) -> Result<()> {
+    fn emit_print_int(&mut self, pad_first: bool) -> Result<()> {
         match self.mode {
-            ArmMode::Arm64 => self.emit_print_int_arm64(),
-            ArmMode::Arm32 => self.emit_print_int_arm32(),
+            ArmMode::Arm64 => self.emit_print_int_arm64(pad_first),
+            ArmMode::Arm32 => self.emit_print_int_arm32(pad_first),
         }
     }
 
-    fn emit_print_int_arm64(&mut self) -> Result<()> {
+    fn emit_print_int_arm64(&mut self, pad_first: bool) -> Result<()> {
         self.emit_int_to_string()?; // ptr in 1, len in 2
+        if pad_first {
+            self.emit_width_pad()?;
+        }
         self.emit_write()
     }
 
-    fn emit_print_int_arm32(&mut self) -> Result<()> {
+    fn emit_print_int_arm32(&mut self, pad_first: bool) -> Result<()> {
         self.emit_int_to_string()?;
+        if pad_first {
+            self.emit_width_pad()?;
+        }
         self.emit_write()
+    }
+
+    /// Pads the formatted number in r1/r2 to the @% width byte
+    /// (hosted PRINT pads only the first numeric field). Writes
+    /// (width-len) spaces from a static buffer before the number;
+    /// ptr/len are restored afterwards for the caller's write.
+    fn emit_width_pad(&mut self) -> Result<()> {
+        let buf_offset = self.data.len();
+        self.data.extend_from_slice(&[b' '; 256]);
+        let at_off = self.ensure_at_pct_slot()?;
+        let slot = self.temp_base + self.temp_cursor;
+        self.temp_cursor += 2;
+        self.emit_store(1, slot)?;
+        self.emit_store(2, slot + 1)?;
+        self.emit_load_private_num(3, at_off)?;
+        self.emit_gp_and_imm_mask(3, 3, 0xFF); // width
+        self.emit_sub_regs(4, 3, 2); // pad = width - len
+        let done = self.new_label();
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0xD, done); // le => no padding
+        self.emit_adr(1, buf_offset);
+        self.emit_imm(5, 256)?;
+        self.emit_add_regs(1, 1, 5);
+        self.emit_sub_regs(1, 1, 4);
+        self.emit_move(2, 4)?;
+        self.emit_write()?;
+        self.place_label(done);
+        self.emit_load(1, slot)?;
+        self.emit_load(2, slot + 1)?;
+        self.temp_cursor -= 2;
+        Ok(())
     }
 
     fn emit_int_to_string(&mut self) -> Result<()> {

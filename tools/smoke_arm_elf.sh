@@ -283,7 +283,7 @@ run_one() {
   chmod +x "$TMP/hello.$arch"
   out="$(capture "$qemu" "$TMP/hello.$arch")"
   out="${out%__SOPHIE_CAPTURE_END__}"
-  expected=$'HELLO\n42\n'
+  expected=$'HELLO\n        42\n'
   if [ "$out" != "$expected" ]; then
     echo "FAIL $arch"
     printf 'expected: [%s]\n' "$expected"
@@ -294,7 +294,7 @@ run_one() {
   chmod +x "$TMP/ret.$arch"
   out2="$(capture "$qemu" "$TMP/ret.$arch")"
   out2="${out2%__SOPHIE_CAPTURE_END__}"
-  if [ "$out2" != $'42\n' ]; then
+  if [ "$out2" != $'        42\n' ]; then
     echo "FAIL $arch return-param"
     printf 'got: [%s]\n' "$out2"
     exit 1
@@ -303,7 +303,7 @@ run_one() {
   chmod +x "$TMP/len.$arch"
   out3="$(capture "$qemu" "$TMP/len.$arch")"
   out3="${out3%__SOPHIE_CAPTURE_END__}"
-  if [ "$out3" != $'5\n' ]; then
+  if [ "$out3" != $'         5\n' ]; then
     echo "FAIL $arch len"
     printf 'got: [%s]\n' "$out3"
     exit 1
@@ -321,7 +321,7 @@ run_one() {
   chmod +x "$TMP/chr.$arch"
   out5="$(capture "$qemu" "$TMP/chr.$arch")"
   out5="${out5%__SOPHIE_CAPTURE_END__}"
-  if [ "$out5" != $'A\n66\nCD\n66\n72\n79\n0\n' ]; then
+  if [ "$out5" != $'A\n        66\nCD\n        66\n        72\n        79\n         0\n' ]; then
     echo "FAIL $arch chr/asc"
     printf 'got: [%s]\n' "$out5"
     exit 1
@@ -357,7 +357,7 @@ run_one() {
   chmod +x "$TMP/val.$arch"
   out9="$(capture "$qemu" "$TMP/val.$arch")"
   out9="${out9%__SOPHIE_CAPTURE_END__}"
-  if [ "$out9" != $'-42\n123\n42\n0\n99\n0\n' ]; then
+  if [ "$out9" != $'       -42\n       123\n        42\n         0\n        99\n         0\n' ]; then
     echo "FAIL $arch val"
     printf 'got: [%s]\n' "$out9"
     exit 1
@@ -366,7 +366,7 @@ run_one() {
   chmod +x "$TMP/float.$arch"
   out9f="$(capture "$qemu" "$TMP/float.$arch")"
   out9f="${out9f%__SOPHIE_CAPTURE_END__}"
-  if [ "$out9f" != $'1.5\n3\n1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n-2\n-1\n-0.001\n1E20\n10000000000\n1.5\n3.5\n0\n2\nyes\n0.5\n1.5\n4\n3\n3\n-2\n0.841470985\n0.540302306\n1.55740772\n0.785398163\n2.71828183\n2.30258509\n2\n0.523598776\n1.04719755\n6.25\n3\n0.25\n3.3E-13.1E0\n0.333.14\n1.5\n-2.25\n42\n3.5\n' ]; then
+  if [ "$out9f" != $'       1.5\n         3\n      1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n        -2\n        -1\n    -0.001\n      1E20\n10000000000\n1.5\n       3.5\n         0\n         2\nyes\n       0.5\n       1.5\n         4\n         3\n         3\n        -2\n0.841470985\n0.540302306\n1.55740772\n0.785398163\n2.71828183\n2.30258509\n         2\n0.523598776\n1.04719755\n      6.25\n         3\n      0.25\n    3.3E-13.1E0\n      0.333.14\n       1.5\n     -2.25\n        42\n       3.5\n' ]; then
     echo "FAIL $arch float"
     printf 'got: [%s]\n' "$out9f"
     exit 1
@@ -384,7 +384,7 @@ run_one() {
   chmod +x "$TMP/concat.$arch"
   out11="$(capture "$qemu" "$TMP/concat.$arch")"
   out11="${out11%__SOPHIE_CAPTURE_END__}"
-  if [ "$out11" != $'HELLO WORLD\nHELLO  WORLD\nHELLO\nWORLD\n W\n11\nHELLO WORLD!\nMATCH\n' ]; then
+  if [ "$out11" != $'HELLO WORLD\nHELLO  WORLD\nHELLO\nWORLD\n W\n        11\nHELLO WORLD!\nMATCH\n' ]; then
     echo "FAIL $arch string-concat"
     printf 'got: [%s]\n' "$out11"
     exit 1
@@ -393,7 +393,7 @@ run_one() {
   chmod +x "$TMP/comma.$arch"
   out12="$(capture "$qemu" "$TMP/comma.$arch")"
   out12="${out12%__SOPHIE_CAPTURE_END__}"
-  if [ "$out12" != $'A       B       C\nHELLO   X\n1       22      333     4\nABCDEFGH        X\nABCDEFG X\nABCDEFGHI       X\nHEL     ORL\n123     -45\nA       B       ' ]; then
+  if [ "$out12" != $'A       B       C\nHELLO   X\n         1      22      333     4\nABCDEFGH        X\nABCDEFG X\nABCDEFGHI       X\nHEL     ORL\n123     -45\nA       B       ' ]; then
     echo "FAIL $arch comma-print"
     printf 'got: [%s]\n' "$out12"
     exit 1
@@ -402,7 +402,7 @@ run_one() {
   chmod +x "$TMP/sfn.$arch"
   out13="$(capture "$qemu" "$TMP/sfn.$arch")"
   out13="${out13%__SOPHIE_CAPTURE_END__}"
-  if [ "$out13" != $'HELLO WORLD!\nHELLO SOPHIE!\nMATCH\n9\nHELLO \n42\n' ]; then
+  if [ "$out13" != $'HELLO WORLD!\nHELLO SOPHIE!\nMATCH\n         9\nHELLO \n        42\n' ]; then
     echo "FAIL $arch string-fn-return"
     printf 'got: [%s]\n' "$out13"
     exit 1
@@ -411,7 +411,7 @@ run_one() {
   chmod +x "$TMP/instr.$arch"
   out14="$(capture "$qemu" "$TMP/instr.$arch")"
   out14="${out14%__SOPHIE_CAPTURE_END__}"
-  if [ "$out14" != $'7\n1\n3\n4\n10\n0\n0\n0\n7\n7\n0\n7\n0\n1\n6\n' ]; then
+  if [ "$out14" != $'         7\n         1\n         3\n         4\n        10\n         0\n         0\n         0\n         7\n         7\n         0\n         7\n         0\n         1\n         6\n' ]; then
     echo "FAIL $arch instr"
     printf 'got: [%s]\n' "$out14"
     exit 1
@@ -420,7 +420,7 @@ run_one() {
   chmod +x "$TMP/stringrep.$arch"
   out15="$(capture "$qemu" "$TMP/stringrep.$arch")"
   out15="${out15%__SOPHIE_CAPTURE_END__}"
-  if [ "$out15" != $'AAA\nBBBB\nCCCC\nHHHHH\n\n\nX\nZZZZ!\n5\n666\n' ]; then
+  if [ "$out15" != $'AAA\nBBBB\nCCCC\nHHHHH\n\n\nX\nZZZZ!\n         5\n666\n' ]; then
     echo "FAIL $arch string-repeat"
     printf 'got: [%s]\n' "$out15"
     exit 1
@@ -471,7 +471,7 @@ BAS
   chmod +x "$TMP/nasm.$arch"
   out17="$(capture "$qemu" "$TMP/nasm.$arch")"
   out17="${out17%__SOPHIE_CAPTURE_END__}"
-  if [ "$out17" != $'42\n9\n' ]; then
+  if [ "$out17" != $'        42\n         9\n' ]; then
     echo "FAIL $arch native-asm"
     printf 'got: [%s]\n' "$out17"
     exit 1
@@ -549,7 +549,7 @@ run_baremetal() {
   # 1 on ARM32 SYS_EXIT in QEMU 8.2); the UART output is the check.
   out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/bare.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   out="${out%__SOPHIE_CAPTURE_END__}"
-  expected=$'60\nHELLO\nWORLD\n5\n42\n'
+  expected=$'        60\nHELLO\nWORLD\n         5\n42\n'
   if [ "$out" != "$expected" ]; then
     echo "FAIL $arch baremetal"
     printf 'expected: [%s]\n' "$expected"
@@ -640,7 +640,7 @@ BAS
   chmod +x "$TMP/usr.$arch"
   usr_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/usr.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   usr_out="${usr_out%__SOPHIE_CAPTURE_END__}"
-  if [ "$usr_out" != $'42\n7\n' ]; then
+  if [ "$usr_out" != $'        42\n         7\n' ]; then
     echo "FAIL $arch baremetal-usr/call"
     printf 'expected: [42\n7\n]\n'
     printf 'got: [%s]\n' "$usr_out"
@@ -687,7 +687,7 @@ BAS
   "$BIN" "$flag" "$TMP/nasm.bas" "$TMP/nasm.$arch"
   asm_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/nasm.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   asm_out="${asm_out%__SOPHIE_CAPTURE_END__}"
-  if [ "$asm_out" != $'42\n7\n9\n' ]; then
+  if [ "$asm_out" != $'        42\n         7\n         9\n' ]; then
     echo "FAIL $arch baremetal-native-asm"
     printf 'expected: [42\n7\n9\n]\n'
     printf 'got: [%s]\n' "$asm_out"
@@ -769,7 +769,7 @@ BAS
   "$BIN" "$flag" "$TMP/float.bas" "$TMP/floatbare.$arch"
   on_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/floatbare.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   on_out="${on_out%__SOPHIE_CAPTURE_END__}"
-  if [ "$on_out" != $'1.5\n3\n1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n-2\n-1\n-0.001\n1E20\n10000000000\n1.5\n3.5\n0\n2\nyes\n0.5\n1.5\n4\n3\n3\n-2\n0.841470985\n0.540302306\n1.55740772\n0.785398163\n2.71828183\n2.30258509\n2\n0.523598776\n1.04719755\n6.25\n3\n0.25\n3.3E-13.1E0\n0.333.14\n1.5\n-2.25\n42\n3.5\n' ]; then
+  if [ "$on_out" != $'       1.5\n         3\n      1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n        -2\n        -1\n    -0.001\n      1E20\n10000000000\n1.5\n       3.5\n         0\n         2\nyes\n       0.5\n       1.5\n         4\n         3\n         3\n        -2\n0.841470985\n0.540302306\n1.55740772\n0.785398163\n2.71828183\n2.30258509\n         2\n0.523598776\n1.04719755\n      6.25\n         3\n      0.25\n    3.3E-13.1E0\n      0.333.14\n       1.5\n     -2.25\n        42\n       3.5\n' ]; then
     echo "FAIL $arch baremetal-float"
     printf 'got: [%s]\n' "$on_out"
     exit 1
