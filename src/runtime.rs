@@ -1117,6 +1117,10 @@ pub struct Runtime<'a, C = QueueConsole> {
     hw_gpio: HashMap<i64, i64>,
     hw_next: i64,
     steps: usize,
+    /// Absolute output row for TAB(x,y) (the text column is
+    /// per-statement in render_print; the row is global like the
+    /// native compiler's row cell).
+    tab_row: i64,
     /// Optional statement cap (None = unlimited, the default). Only
     /// embedders/test harnesses that want a guardrail should set
     /// it via `with_step_limit`; hosted runs are unbounded.
@@ -1250,6 +1254,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             hw_gpio: HashMap::new(),
             hw_next: 0,
             steps: 0,
+            tab_row: 0,
             step_limit: None,
             trace_on: false,
             step_on: false,
@@ -1900,6 +1905,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             Stmt::Print { items, newline } => {
                 let text = self.render_print(items, *newline)?;
+                self.tab_row += text.matches('\n').count() as i64;
                 self.console.write(text.as_bytes());
                 Ok(Flow::Next)
             }
@@ -2617,7 +2623,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         self.mem[base.wrapping_add(offset) as usize] = b;
                         offset = offset.wrapping_add(1);
                     }
-                    self.mem[base.wrapping_add(offset) as usize] = 0;
+                    // BBC $ stores are CR-terminated (13), as in the
+                    // Python reference (assign.py).
+                    self.mem[base.wrapping_add(offset) as usize] = 13;
                     return Ok(Flow::Next);
                 }
                 let stored = self.eval(value)?.as_int()? as u64;
@@ -3344,6 +3352,26 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// with nested classes flattened to `Outer.Inner` names.
     /// Interface problems surface here, as they do in the original
     /// when the first object is created.
+    /// Finalizes the currently open method's span at (li, si).
+    /// One-line methods (FUNCTION name(args):=expr) have no
+    /// ENDFUNCTION/ENDPROC marker, so a following MethodStart,
+    /// Class start or EndClass closes the previous method.
+    fn close_method(
+        classes: &mut HashMap<String, ClassDef>,
+        method: &mut Option<(String, String)>,
+        li: usize,
+        si: usize,
+    ) {
+        if let Some((mclass, mkey)) = method.take() {
+            if let Some(cls) = classes.get_mut(&mclass) {
+                if let Some(m) = cls.methods.get_mut(&mkey) {
+                    m.end_line = li;
+                    m.end_stmt = si;
+                }
+            }
+        }
+    }
+
     fn scan_classes(&mut self) -> Result<()> {
         #[derive(PartialEq)]
         enum Section {
@@ -3467,6 +3495,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         parent,
                         implements,
                     } => {
+                        Self::close_method(&mut classes, &mut method, li, si);
                         let full = match &cur {
                             Some(prefix) => format!("{prefix}.{name}"),
                             None => name.clone(),
@@ -3477,8 +3506,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         method = None;
                     }
                     Stmt::EndClass => {
+                        Self::close_method(&mut classes, &mut method, li, si);
                         cur = stack.pop().unwrap_or_default();
-                        method = None;
                     }
                     _ => {
                         let Some(class_name) = cur.clone() else {
@@ -3524,6 +3553,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 params,
                                 is_fn,
                             } => {
+                                Self::close_method(&mut classes, &mut method, li, si);
                                 let key = if let Some(cls) = classes.get(&class_name) {
                                     if cls.props.contains(name) {
                                         format!("{name}#SET")
@@ -3549,14 +3579,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 method = Some((class_name, key));
                             }
                             Stmt::MethodEnd | Stmt::EndDef => {
-                                if let Some((mclass, mkey)) = method.take() {
-                                    if let Some(cls) = classes.get_mut(&mclass) {
-                                        if let Some(m) = cls.methods.get_mut(&mkey) {
-                                            m.end_line = li;
-                                            m.end_stmt = si;
-                                        }
-                                    }
-                                }
+                                Self::close_method(&mut classes, &mut method, li, si);
                             }
                             _ => {}
                         }
@@ -3564,6 +3587,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
         }
+        Self::close_method(
+            &mut classes,
+            &mut method,
+            self.program().lines.len().saturating_sub(1),
+            usize::MAX,
+        );
         // Inheritance resolution: copy parent members down (the
         // original repeats until stable for multi-level chains).
         for _ in 0..=classes.len() {
@@ -4328,7 +4357,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     let mut a = base;
                     loop {
                         let b = self.mem[a as usize];
-                        if b == 0 {
+                        if b == 0 || b == 13 {
                             break;
                         }
                         text.push(b as char);
@@ -5144,24 +5173,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn render_tab(&mut self, text: &mut String, args: &[Expr]) -> Result<()> {
         let target_col = self.eval(&args[0])?.as_int()?.max(0) as usize;
         if args.len() == 2 {
-            let target_row = self.eval(&args[1])?.as_int()?.max(0) as usize;
-            let cur_row = text.matches('\n').count();
+            let target_row = self.eval(&args[1])?.as_int()?.max(0);
+            let cur_row = self.tab_row + text.matches('\n').count() as i64;
             if target_row > cur_row {
-                text.push_str(&"\n".repeat(target_row - cur_row));
+                text.push_str(&"\n".repeat((target_row - cur_row) as usize));
             }
         }
         let line_start = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
         let cur_col = text[line_start..].chars().count();
+        // BBC TAB: if the cursor is already past the target column,
+        // move to a new line first, then pad to the column. (The
+        // Python reference overwrites screen cells instead; this
+        // intentionally follows BBC BASIC.)
         if target_col > cur_col {
             text.push_str(&" ".repeat(target_col - cur_col));
         } else if target_col < cur_col {
-            let keep_chars = text.chars().count() - (cur_col - target_col);
-            let byte_idx = text
-                .char_indices()
-                .nth(keep_chars)
-                .map(|(i, _)| i)
-                .unwrap_or_else(|| text.len());
-            text.truncate(byte_idx);
+            text.push('\n');
+            text.push_str(&" ".repeat(target_col));
         }
         Ok(())
     }

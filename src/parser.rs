@@ -116,7 +116,22 @@ pub fn parse_program(source: &str) -> Result<Program> {
                 // instead of ending the program at registration.
                 let is_on_error =
                     group[0].is_ident("ON") && group.get(1).is_some_and(|t| t.is_ident("ERROR"));
+                // Inline IF mid-line consumes the rest of the line
+                // into its THEN/ELSE branches (loops included),
+                // exactly as when IF is the line's first statement.
+                let is_inline_if = group[0].is_ident("IF")
+                    && if_then_pos(group).is_some()
+                    && index + 1 < groups.len();
                 if is_on_error && index + 1 < groups.len() {
+                    let mut merged = group.clone();
+                    for rest in &groups[index + 1..] {
+                        merged.push(Token::Sym(':'));
+                        merged.extend(rest.iter().cloned());
+                    }
+                    out.push(parse_statement(&merged).map_err(|e| at_line(e, number))?);
+                    break;
+                }
+                if is_inline_if {
                     let mut merged = group.clone();
                     for rest in &groups[index + 1..] {
                         merged.push(Token::Sym(':'));
@@ -1230,12 +1245,35 @@ fn split_else(tokens: &[Token]) -> (Vec<Token>, Vec<Token>) {
     (tokens.to_vec(), Vec::new())
 }
 
+/// Position of the THEN keyword in an IF statement group, if any.
+fn if_then_pos(group: &[Token]) -> Option<usize> {
+    group.iter().position(|t| t.is_ident("THEN"))
+}
+
 fn parse_inline(tokens: &[Token]) -> Result<Vec<Stmt>> {
     let mut out = Vec::new();
-    for group in split_on_colon(tokens) {
-        if !group.is_empty() {
-            out.push(parse_statement(&group)?);
+    let groups = split_on_colon(tokens);
+    let mut index = 0;
+    while index < groups.len() {
+        let group = &groups[index];
+        if group.is_empty() {
+            index += 1;
+            continue;
         }
+        // Inline IF consumes the rest of the token list (its
+        // THEN/ELSE branches may contain further ':'-separated
+        // statements, including loops), mirroring line assembly.
+        if group[0].is_ident("IF") && if_then_pos(group).is_some() && index + 1 < groups.len() {
+            let mut merged = group.clone();
+            for rest in &groups[index + 1..] {
+                merged.push(Token::Sym(':'));
+                merged.extend(rest.iter().cloned());
+            }
+            out.push(parse_statement(&merged)?);
+            break;
+        }
+        out.push(parse_statement(group)?);
+        index += 1;
     }
     Ok(out)
 }

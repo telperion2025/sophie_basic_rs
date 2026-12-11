@@ -1,0 +1,11 @@
+10 S=NEW(A,3):PRINT S.sq(4)
+20 PRINT S.twice()
+30 PRINT S.tag$()
+40 END
+100 CLASS A
+105 PUBLIC v
+110 SUB NEW(x):v=x:ENDPROC
+120 FUNCTION sq(n):=n*n
+130 FUNCTION twice():=v*2
+140 FUNCTION tag$():="<"+STR$(v)+">"
+150 ENDCLASS

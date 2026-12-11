@@ -1,0 +1,5 @@
+10 DIM B 20
+20 $B="ABC"
+30 PRINT LEN($B);" ";?(B+3)
+40 $B="HELLO":$(B+2)="Y"
+50 PRINT $B
