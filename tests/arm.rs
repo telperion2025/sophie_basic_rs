@@ -1386,46 +1386,49 @@ fn arm_compiles_float_arithmetic_for_arrays_fns_and_loops() {
 }
 
 #[test]
-fn arm_rejects_float_trig_exp_log_and_pow() {
-    // Deferred float builtins are explicit compile errors.
+fn arm_compiles_float_trig_exp_log_and_pow() {
     for name in ["SIN", "COS", "TAN", "ATN", "EXP", "LN", "LOG", "ACS", "ASN"] {
         let source = format!("10 PRINT {name}(1)\n20 END\n");
-        let err = sophie_basic::arm::compile_program(&source, ArmMode::Arm64).unwrap_err();
-        assert!(err.message.contains("not native yet"), "{name}: {err:?}");
-        assert!(sophie_basic::arm::compile_program(&source, ArmMode::Arm32).is_err());
+        sophie_basic::arm::compile_program(&source, ArmMode::Arm64).unwrap();
+        sophie_basic::arm::compile_program(&source, ArmMode::Arm32).unwrap();
+        sophie_basic::arm::compile_program_baremetal_elf(&source, ArmMode::Arm64).unwrap();
+        sophie_basic::arm::compile_program_baremetal_elf(&source, ArmMode::Arm32).unwrap();
     }
-    // Float ^ is deferred, but integer ^ (literals/% vars) compiles.
-    assert!(
-        sophie_basic::arm::compile_program("10 PRINT 2.5^2\n20 END\n", ArmMode::Arm64).is_err()
-    );
-    assert!(
-        sophie_basic::arm::compile_program("10 X=3\n20 PRINT X^4\n30 END\n", ArmMode::Arm64)
-            .is_err()
-    );
+    // Float ^ compiles (integral exponents by squaring, general
+    // via exp/ln); integer ^ path still compiles via literals/%.
+    sophie_basic::arm::compile_program("10 PRINT 2.5^2\n20 END\n", ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program("10 X=3\n20 PRINT X^4\n30 END\n", ArmMode::Arm64).unwrap();
     sophie_basic::arm::compile_program("10 PRINT 2^10\n20 END\n", ArmMode::Arm64).unwrap();
     sophie_basic::arm::compile_program("10 A%=2\n20 PRINT A%^10\n30 END\n", ArmMode::Arm32)
         .unwrap();
+    // FP instruction markers: quadrant reduction uses frintm-style
+    // floor on Arm64 and vcmp/VFP ops on Arm32.
+    let asm64 = sophie_basic::arm::compile_program("10 PRINT SIN(1)\n20 END\n", ArmMode::Arm64)
+        .unwrap()
+        .asm
+        .join("\n");
+    assert!(asm64.contains("fmul") || asm64.contains("fMul"), "{asm64}");
+    let asm32 = sophie_basic::arm::compile_program("10 PRINT SIN(1)\n20 END\n", ArmMode::Arm32)
+        .unwrap()
+        .asm
+        .join("\n");
+    assert!(asm32.contains("vcmp.f64"), "{asm32}");
 }
 
 #[test]
-fn arm_rejects_float_data_datums() {
-    let err =
-        sophie_basic::arm::compile_program("10 DATA 1.5\n20 READ X\n30 END\n", ArmMode::Arm64)
-            .unwrap_err();
-    assert!(
-        err.message.contains("DATA numeric values must be integers"),
-        "{err:?}"
-    );
-    assert!(
-        sophie_basic::arm::compile_program("10 DATA 1.5\n20 READ X\n30 END\n", ArmMode::Arm32)
-            .is_err()
-    );
-    // Integer DATA read into a plain (float) variable still compiles.
-    sophie_basic::arm::compile_program(
-        "10 DATA 3\n20 READ X\n30 PRINT X\n40 END\n",
-        ArmMode::Arm64,
-    )
-    .unwrap();
+fn arm_compiles_float_data_datums() {
+    for mode in [ArmMode::Arm64, ArmMode::Arm32] {
+        sophie_basic::arm::compile_program(
+            "10 DATA 1.5,-2.25,42,\"3.5\"\n20 READ A,B,C%,D\n30 PRINT A;B;C%;D\n40 END\n",
+            mode,
+        )
+        .unwrap();
+        sophie_basic::arm::compile_program_baremetal_elf(
+            "10 DATA 1.5\n20 READ X\n30 PRINT X\n40 END\n",
+            mode,
+        )
+        .unwrap();
+    }
 }
 
 #[test]

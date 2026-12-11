@@ -115,13 +115,31 @@ cat > "$TMP/float.bas" <<'BAS'
 270 PRINT FNf(1.5)
 280 PROCp(1.5)
 290 PRINT -2
-300 END
-310 DEF FNf(X)
-320 =X*2
-330 ENDFUNCTION
-340 DEF PROCp(X)
-350 PRINT X*2
-360 ENDPROC
+300 PRINT SIN(1)
+310 PRINT COS(1)
+320 PRINT TAN(1)
+330 PRINT ATN(1)
+340 PRINT EXP(1)
+350 PRINT LN(10)
+360 PRINT LOG(100)
+370 PRINT ASN(0.5)
+380 PRINT ACS(0.5)
+390 PRINT 2.5^2
+392 PRINT 9^0.5
+394 PRINT 2^-2
+396 DATA 1.5,-2.25,42,"3.5"
+398 READ A,B,C%,D
+399 PRINT A
+401 PRINT B
+402 PRINT C%
+403 PRINT D
+410 END
+420 DEF FNf(X)
+430 =X*2
+440 ENDFUNCTION
+450 DEF PROCp(X)
+460 PRINT X*2
+470 ENDPROC
 BAS
 
 cat > "$TMP/slices.bas" <<'BAS'
@@ -343,7 +361,7 @@ run_one() {
   chmod +x "$TMP/float.$arch"
   out9f="$(capture "$qemu" "$TMP/float.$arch")"
   out9f="${out9f%__SOPHIE_CAPTURE_END__}"
-  if [ "$out9f" != $'1.5\n3\n1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n-2\n-1\n-0.001\n1E20\n10000000000\n1.5\n3.5\n0\n2\nyes\n0.5\n1.5\n4\n3\n3\n-2\n' ]; then
+  if [ "$out9f" != $'1.5\n3\n1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n-2\n-1\n-0.001\n1E20\n10000000000\n1.5\n3.5\n0\n2\nyes\n0.5\n1.5\n4\n3\n3\n-2\n0.841470985\n0.540302306\n1.55740772\n0.785398163\n2.71828183\n2.30258509\n2\n0.523598776\n1.04719755\n6.25\n3\n0.25\n1.5\n-2.25\n42\n3.5\n' ]; then
     echo "FAIL $arch float"
     printf 'got: [%s]\n' "$out9f"
     exit 1
@@ -746,7 +764,7 @@ BAS
   "$BIN" "$flag" "$TMP/float.bas" "$TMP/floatbare.$arch"
   on_out="$(timeout 6s "$qsys" -M virt -cpu "$cpu" -kernel "$TMP/floatbare.$arch" -display none -serial stdio -monitor none -semihosting 2>/dev/null || true; printf '__SOPHIE_CAPTURE_END__')"
   on_out="${on_out%__SOPHIE_CAPTURE_END__}"
-  if [ "$on_out" != $'1.5\n3\n1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n-2\n-1\n-0.001\n1E20\n10000000000\n1.5\n3.5\n0\n2\nyes\n0.5\n1.5\n4\n3\n3\n-2\n' ]; then
+  if [ "$on_out" != $'1.5\n3\n1.75\n0.333333333\n3.14285714\n3.14159265\n1.41421356\n-2\n-1\n-0.001\n1E20\n10000000000\n1.5\n3.5\n0\n2\nyes\n0.5\n1.5\n4\n3\n3\n-2\n0.841470985\n0.540302306\n1.55740772\n0.785398163\n2.71828183\n2.30258509\n2\n0.523598776\n1.04719755\n6.25\n3\n0.25\n1.5\n-2.25\n42\n3.5\n' ]; then
     echo "FAIL $arch baremetal-float"
     printf 'got: [%s]\n' "$on_out"
     exit 1

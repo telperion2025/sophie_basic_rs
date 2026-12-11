@@ -662,6 +662,701 @@ impl Compiler {
         }
     }
 
+    // GP helpers for the transcendental routines below. All
+    // templates verified against the assembler for both targets.
+    fn emit_gp_and_imm_mask(&mut self, rd: u32, rn: u32, mask: u32) {
+        match self.mode {
+            ArmMode::Arm64 => {
+                // AND (immediate), mask of the form 2^k-1 with N=1.
+                let imms = mask.trailing_ones().saturating_sub(1);
+                self.emit_word(
+                    0x9240_0000 | (imms << 10) | (rn << 5) | rd,
+                    format!("and x{}, x{}, #{}", rd, rn, mask),
+                );
+            }
+            ArmMode::Arm32 => self.emit_word(
+                0xE200_0000 | (rn << 16) | (rd << 12) | mask,
+                format!("and r{}, r{}, #{}", rd, rn, mask),
+            ),
+        }
+    }
+
+    fn emit_gp_and_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x8A00_0000 | (rm << 16) | (rn << 5) | rd,
+                format!("and x{}, x{}, x{}", rd, rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE000_0000 | (rn << 16) | (rd << 12) | rm,
+                format!("and r{}, r{}, r{}", rd, rn, rm),
+            ),
+        }
+    }
+
+    fn emit_gp_orr_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xAA00_0000 | (rm << 16) | (rn << 5) | rd,
+                format!("orr x{}, x{}, x{}", rd, rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE180_0000 | (rn << 16) | (rd << 12) | rm,
+                format!("orr r{}, r{}, r{}", rd, rn, rm),
+            ),
+        }
+    }
+
+    fn emit_lsl_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xD340_0000
+                    | (1 << 22)
+                    | ((64 - shift) << 16)
+                    | ((63 - shift) << 10)
+                    | (rn << 5)
+                    | rd,
+                format!("lsl x{}, x{}, #{}", rd, rn, shift),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE1A0_0000 | (shift << 7) | (rd << 12) | rn,
+                format!("lsl r{}, r{}, #{}", rd, rn, shift),
+            ),
+        }
+    }
+
+    fn emit_lsr_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xD340_0000 | (1 << 22) | (shift << 16) | (63 << 10) | (rn << 5) | rd,
+                format!("lsr x{}, x{}, #{}", rd, rn, shift),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE1A0_0000 | (shift << 7) | (1 << 5) | (rd << 12) | rn,
+                format!("lsr r{}, r{}, #{}", rd, rn, shift),
+            ),
+        }
+    }
+
+    /// One FP scratch register (d15 down) that is neither excluded
+    /// nor a live pool temp.
+    fn fp_scratch_for(&self, exclude: &[u32]) -> Result<u32> {
+        let live_start = 8u32;
+        let live_end = 8 + self.fp_temp_cursor as u32;
+        for cand in [15u32, 14, 13, 12, 11, 10, 9, 8] {
+            if !exclude.contains(&cand) && !(live_start..live_end).contains(&cand) {
+                return Ok(cand);
+            }
+        }
+        Err(BasicError::new("ARM compiler: float expression too deep"))
+    }
+
+    /// dst = src (FP register copy via multiply by 1.0).
+    fn emit_fp_copy(&mut self, dst: u32, src: u32) -> Result<()> {
+        if dst == src {
+            return Ok(());
+        }
+        let sc = self.fp_scratch_for(&[dst, src])?;
+        self.emit_fp_load_const(sc, 1.0)?;
+        self.emit_fp_binop(BinOp::Mul, dst, src, sc)
+    }
+
+    /// Raises `msg` if |dst| >= inf (NaN passes through: its
+    /// comparisons are unordered and do not take the branch).
+    fn emit_fp_raise_if_inf(&mut self, dst: u32, msg: &str, code: i64) -> Result<()> {
+        let (a, b) = self.fp_scratches_except(dst)?;
+        self.emit_fp_load_const(b, f64::INFINITY)?;
+        self.emit_fp_unary(1, a, dst)?;
+        self.emit_fp_cmp(a, b);
+        let bad = self.new_label();
+        let done = self.new_label();
+        self.emit_fp_bcond(BinOp::Ge, bad, true)?;
+        self.emit_branch(done);
+        self.place_label(bad);
+        self.emit_raise_error(msg, code)?;
+        self.place_label(done);
+        Ok(())
+    }
+
+    /// acc = acc - rn*rm with a single rounding (FMADD/FMSUB
+    /// family; Arm32 VFMS keeps the accumulator in the dest).
+    /// Used for accurate range reduction. Encodings verified
+    /// against the assembler for both targets.
+    fn emit_fp_fmsub(&mut self, acc: u32, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x1F40_8000 | (rm << 16) | (acc << 10) | (rn << 5) | acc,
+                format!("fmsub d{}, d{}, d{}, d{}", acc, rn, rm, acc),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xEEA0_0B40
+                    | ((rn & 0xF) << 16)
+                    | ((rn >> 4) << 7)
+                    | ((acc & 0xF) << 12)
+                    | ((acc >> 4) << 22)
+                    | (rm & 0xF)
+                    | ((rm >> 4) << 5),
+                format!("vfms.f64 d{}, d{}, d{}", acc, rn, rm),
+            ),
+        }
+    }
+
+    /// dst = Horner(coeffs, r2) [* r], where coeffs are powers of
+    /// r2 ascending (coeffs[0] is the constant term).
+    fn emit_horner(
+        &mut self,
+        dst: u32,
+        r: u32,
+        r2: u32,
+        coeffs: &[f64],
+        multiply_by_r: bool,
+    ) -> Result<()> {
+        let mut iter = coeffs.iter().rev();
+        let first = iter.next().copied().unwrap_or(1.0);
+        self.emit_fp_load_const(dst, first)?;
+        for coeff in iter {
+            self.emit_fp_binop(BinOp::Mul, dst, dst, r2)?;
+            let sc = self.fp_scratch_for(&[dst, r, r2])?;
+            self.emit_fp_load_const(sc, *coeff)?;
+            self.emit_fp_binop(BinOp::Add, dst, dst, sc)?;
+        }
+        if multiply_by_r {
+            self.emit_fp_binop(BinOp::Mul, dst, dst, r)?;
+        }
+        Ok(())
+    }
+
+    /// dst = sin(dst) (cos=false) or cos(dst), in place. Mirrors
+    /// the runtime approx_sin_cos: reduce modulo pi/2 with a
+    /// three-way split constant, evaluate Taylor polynomials on
+    /// the remainder (|r| <= pi/4), select by quadrant. GP r4
+    /// holds the sign flag, r5/r6 the quadrant count.
+    fn emit_fp_sin_cos(&mut self, dst: u32, cos: bool) -> Result<()> {
+        let kf = self.fp_temp_alloc()?;
+        let s = self.fp_temp_alloc()?;
+        let c = self.fp_temp_alloc()?;
+        let r2 = self.fp_temp_alloc()?;
+        let result = (|| {
+            // Sign flag (sin is odd; cos ignores it).
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(dst, sc);
+            let isneg = self.new_label();
+            let notneg = self.new_label();
+            self.emit_fp_bcond(BinOp::Lt, isneg, true)?;
+            self.emit_imm(4, 0)?;
+            self.emit_branch(notneg);
+            self.place_label(isneg);
+            self.emit_imm(4, 1)?;
+            self.place_label(notneg);
+            self.emit_fp_unary(1, dst, dst)?; // fabs
+                                              // kf = floor(|x| * 2/pi + 0.5)
+            let sc = self.fp_scratch_for(&[dst, kf])?;
+            self.emit_fp_load_const(sc, core::f64::consts::FRAC_2_PI)?;
+            self.emit_fp_binop(BinOp::Mul, kf, dst, sc)?;
+            let sc = self.fp_scratch_for(&[dst, kf])?;
+            self.emit_fp_load_const(sc, 0.5)?;
+            self.emit_fp_binop(BinOp::Add, kf, kf, sc)?;
+            self.emit_fp_floor(kf)?;
+            self.emit_conv_fp_to_int(5, 6, kf)?;
+            // r = |x| - kf*p1 - kf*p2 - kf*p3 in dst, where
+            // p1+p2+p3 is the *real* pi/2 in three 33-bit chunks
+            // (splitting the f64 pi/2 would make the remainder
+            // identically zero at multiples of pi/2, losing e.g.
+            // sin(pi) = 1.22e-16).
+            let p1 = 1.5707963267341256f64;
+            let p2 = 6.077100506303966e-11f64;
+            let p3 = 2.0222662487959506e-21f64;
+            for p in [p1, p2, p3] {
+                let sc = self.fp_scratch_for(&[dst, kf, s])?;
+                self.emit_fp_load_const(sc, p)?;
+                // FMA keeps the remainder accurate near zero
+                // crossings (e.g. sin(pi) ~ 1.22e-16, not 0).
+                self.emit_fp_fmsub(dst, kf, sc);
+            }
+            self.emit_fp_binop(BinOp::Mul, r2, dst, dst)?;
+            let sin_coeffs = [
+                1.0,
+                -1.0 / 6.0,
+                1.0 / 120.0,
+                -1.0 / 5040.0,
+                1.0 / 362880.0,
+                -1.0 / 39916800.0,
+                1.0 / 6227020800.0,
+                -1.0 / 1307674368000.0,
+                1.0 / 355687428096000.0,
+            ];
+            let cos_coeffs = [
+                1.0,
+                -1.0 / 2.0,
+                1.0 / 24.0,
+                -1.0 / 720.0,
+                1.0 / 40320.0,
+                -1.0 / 3628800.0,
+                1.0 / 479001600.0,
+                -1.0 / 87178291200.0,
+                1.0 / 20922789888000.0,
+            ];
+            self.emit_horner(s, dst, r2, &sin_coeffs, true)?;
+            self.emit_horner(c, dst, r2, &cos_coeffs, false)?;
+            // Quadrant = k mod 4 in r6.
+            self.emit_gp_and_imm_mask(6, 5, 3);
+            let q0 = self.new_label();
+            let q1 = self.new_label();
+            let q2 = self.new_label();
+            let done = self.new_label();
+            let sel_done = self.new_label();
+            self.emit_cmp_imm(6, 0);
+            self.emit_bcond_label(0, q0);
+            self.emit_cmp_imm(6, 1);
+            self.emit_bcond_label(0, q1);
+            self.emit_cmp_imm(6, 2);
+            self.emit_bcond_label(0, q2);
+            // q3 fallthrough: sin -> -c, cos -> s
+            if cos {
+                self.emit_fp_copy(dst, s)?;
+            } else {
+                self.emit_fp_unary(0, dst, c)?;
+            }
+            self.emit_branch(sel_done);
+            self.place_label(q0);
+            if cos {
+                self.emit_fp_copy(dst, c)?;
+            } else {
+                self.emit_fp_copy(dst, s)?;
+            }
+            self.emit_branch(sel_done);
+            self.place_label(q1);
+            if cos {
+                self.emit_fp_unary(0, dst, s)?;
+            } else {
+                self.emit_fp_copy(dst, c)?;
+            }
+            self.emit_branch(sel_done);
+            self.place_label(q2);
+            if cos {
+                self.emit_fp_unary(0, dst, c)?;
+            } else {
+                self.emit_fp_unary(0, dst, s)?;
+            }
+            self.place_label(sel_done);
+            if !cos {
+                self.emit_cmp_imm(4, 0);
+                self.emit_bcond_label(0, done);
+                self.emit_fp_unary(0, dst, dst)?;
+            }
+            self.place_label(done);
+            Ok(())
+        })();
+        self.fp_temp_free();
+        self.fp_temp_free();
+        self.fp_temp_free();
+        self.fp_temp_free();
+        result
+    }
+
+    /// dst = atan(dst), in place. Sign symmetry, complement for
+    /// v > 1, two half-angle reductions (result x4), then the
+    /// Taylor series. Mirrors runtime approx_atan (10 terms).
+    fn emit_fp_atan(&mut self, dst: u32) -> Result<()> {
+        let a = self.fp_temp_alloc()?;
+        let t = self.fp_temp_alloc()?;
+        let result = (|| {
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(dst, sc);
+            let isneg = self.new_label();
+            let notneg = self.new_label();
+            self.emit_fp_bcond(BinOp::Lt, isneg, true)?;
+            self.emit_imm(4, 0)?; // sign flag
+            self.emit_branch(notneg);
+            self.place_label(isneg);
+            self.emit_imm(4, 1)?;
+            self.place_label(notneg);
+            self.emit_fp_unary(1, dst, dst)?; // fabs
+            self.emit_imm(6, 0)?; // complement flag
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 1.0)?;
+            self.emit_fp_cmp(dst, sc);
+            let comp = self.new_label();
+            let nocomp = self.new_label();
+            self.emit_fp_bcond(BinOp::Gt, comp, true)?;
+            self.emit_branch(nocomp);
+            self.place_label(comp);
+            self.emit_imm(6, 1)?;
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 1.0)?;
+            self.emit_fp_binop(BinOp::Div, dst, sc, dst)?;
+            self.place_label(nocomp);
+            // Two half-angle reductions.
+            for _ in 0..2 {
+                self.emit_fp_binop(BinOp::Mul, a, dst, dst)?;
+                let one = self.fp_scratch_for(&[dst, a])?;
+                self.emit_fp_load_const(one, 1.0)?;
+                self.emit_fp_binop(BinOp::Add, a, a, one)?;
+                self.emit_fp_unary(2, a, a)?; // sqrt
+                let one = self.fp_scratch_for(&[dst, a])?;
+                self.emit_fp_load_const(one, 1.0)?;
+                self.emit_fp_binop(BinOp::Add, a, a, one)?;
+                self.emit_fp_binop(BinOp::Div, dst, dst, a)?;
+            }
+            // Taylor series; a becomes v^2, t is the running term.
+            self.emit_fp_binop(BinOp::Mul, a, dst, dst)?;
+            self.emit_fp_copy(t, dst)?;
+            for i in 1..=10u32 {
+                self.emit_fp_binop(BinOp::Mul, t, t, a)?;
+                let sc = self.fp_scratch_for(&[dst, a, t])?;
+                self.emit_fp_load_const(sc, (2 * i + 1) as f64)?;
+                self.emit_fp_binop(BinOp::Div, sc, t, sc)?;
+                if i % 2 == 1 {
+                    self.emit_fp_binop(BinOp::Sub, dst, dst, sc)?;
+                } else {
+                    self.emit_fp_binop(BinOp::Add, dst, dst, sc)?;
+                }
+            }
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 4.0)?;
+            self.emit_fp_binop(BinOp::Mul, dst, dst, sc)?;
+            self.emit_cmp_imm(6, 0);
+            let nocomp2 = self.new_label();
+            self.emit_bcond_label(0, nocomp2);
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, core::f64::consts::FRAC_PI_2)?;
+            self.emit_fp_binop(BinOp::Sub, dst, sc, dst)?;
+            self.place_label(nocomp2);
+            self.emit_cmp_imm(4, 0);
+            let done = self.new_label();
+            self.emit_bcond_label(0, done);
+            self.emit_fp_unary(0, dst, dst)?;
+            self.place_label(done);
+            Ok(())
+        })();
+        self.fp_temp_free();
+        self.fp_temp_free();
+        result
+    }
+
+    /// dst = exp(dst), in place. Overflow yields +inf (callers
+    /// raise "Exp range"/"Number too big" as appropriate);
+    /// deep underflow yields 0. Mirrors runtime approx_exp:
+    /// k = round(x*log2e), r = x - k*ln2 (split), Taylor series,
+    /// scale by 2^k constructed in GP registers.
+    fn emit_fp_exp(&mut self, dst: u32) -> Result<()> {
+        let kf = self.fp_temp_alloc()?;
+        let ser = self.fp_temp_alloc()?;
+        let result = (|| {
+            let done = self.new_label();
+            let over = self.new_label();
+            let under = self.new_label();
+            // x > ln(max finite) => inf
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 709.782712893384)?;
+            self.emit_fp_cmp(dst, sc);
+            self.emit_fp_bcond(BinOp::Gt, over, true)?;
+            // kf = floor(x*log2e + 0.5)
+            let sc = self.fp_scratch_for(&[dst, kf])?;
+            self.emit_fp_load_const(sc, core::f64::consts::LOG2_E)?;
+            self.emit_fp_binop(BinOp::Mul, kf, dst, sc)?;
+            let sc = self.fp_scratch_for(&[dst, kf])?;
+            self.emit_fp_load_const(sc, 0.5)?;
+            self.emit_fp_binop(BinOp::Add, kf, kf, sc)?;
+            self.emit_fp_floor(kf)?;
+            // r = x - kf*ln2_hi - kf*ln2_lo in dst
+            let ln2 = core::f64::consts::LN_2;
+            let ln2_hi = f64::from_bits(ln2.to_bits() & !0xFFFF_FFFFu64);
+            let ln2_lo = ln2 - ln2_hi;
+            for part in [ln2_hi, ln2_lo] {
+                let sc = self.fp_scratch_for(&[dst, kf, ser])?;
+                self.emit_fp_load_const(sc, part)?;
+                self.emit_fp_fmsub(dst, kf, sc);
+            }
+            // ser = exp(r) by Taylor (Horner in r, coeffs 1/i!).
+            self.emit_fp_load_const(ser, 1.0 / 20922789888000.0)?; // 1/16!
+            for i in (0..=15u32).rev() {
+                self.emit_fp_binop(BinOp::Mul, ser, ser, dst)?;
+                let fact: f64 = (1..=i).map(|k| k as f64).product();
+                let sc = self.fp_scratch_for(&[dst, kf, ser])?;
+                self.emit_fp_load_const(sc, 1.0 / fact)?;
+                self.emit_fp_binop(BinOp::Add, ser, ser, sc)?;
+            }
+            // ki in GP r5 (lo) / r6 (hi)
+            self.emit_conv_fp_to_int(5, 6, kf)?;
+            self.emit_imm(7, 1024)?;
+            self.emit_cmp_reg(5, 7);
+            self.emit_bcond_label(0xA, over); // ge => overflow
+            self.emit_imm(7, -1023)?;
+            self.emit_cmp_reg(5, 7);
+            self.emit_bcond_label(0xB, under); // lt => underflow
+                                               // Scale bits: (ki+1023) << 52 in the GP pair, then fmov.
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_add_imm(5, 5, 1023)?;
+                    self.emit_lsl_imm(5, 5, 52);
+                    self.emit_fmov_gp_fp(kf, 5, 6)?;
+                }
+                ArmMode::Arm32 => {
+                    self.emit_imm(7, 1023)?;
+                    self.emit_add_regs(6, 5, 7);
+                    self.emit_lsl_imm(6, 6, 20);
+                    self.emit_imm(7, 0)?;
+                    self.emit_fmov_gp_fp(kf, 7, 6)?;
+                }
+            }
+            self.emit_fp_binop(BinOp::Mul, dst, ser, kf)?;
+            self.emit_branch(done);
+            self.place_label(over);
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, f64::INFINITY)?;
+            self.emit_fp_copy(dst, sc)?;
+            self.emit_branch(done);
+            self.place_label(under);
+            self.emit_fp_load_const(dst, 0.0)?;
+            self.place_label(done);
+            Ok(())
+        })();
+        self.fp_temp_free();
+        self.fp_temp_free();
+        result
+    }
+
+    /// dst = ln(dst), in place. Caller must have checked dst > 0.
+    /// Splits exponent/mantissa from the bit pattern in GP regs;
+    /// ln(m) via 2*atanh((m-1)/(m+1)) series (12 terms).
+    fn emit_fp_ln(&mut self, dst: u32) -> Result<()> {
+        let tm = self.fp_temp_alloc()?;
+        let tt = self.fp_temp_alloc()?;
+        let result = (|| {
+            // Bits into GP pair r5 (lo) / r6 (hi); exponent e in r6.
+            self.emit_fmov_fp_gp(5, 6, dst)?;
+            match self.mode {
+                ArmMode::Arm64 => {
+                    self.emit_move(6, 5)?;
+                    self.emit_lsr_imm(6, 6, 52);
+                    self.emit_gp_and_imm_mask(6, 6, 0x7FF);
+                    self.emit_sub_imm(6, 6, 1023)?;
+                    self.emit_imm(7, 0x000F_FFFF_FFFF_FFFF)?;
+                    self.emit_gp_and_reg(5, 5, 7);
+                    self.emit_imm(7, 0x3FF0_0000_0000_0000u64 as i64)?;
+                    self.emit_gp_orr_reg(5, 5, 7);
+                }
+                ArmMode::Arm32 => {
+                    // Preserve the hi word in r4 for exponent
+                    // extraction; build the mantissa hi word in r6
+                    // first (Arm64 keeps them in x6/x5 separately).
+                    self.emit_move(4, 6)?;
+                    self.emit_imm(7, 0x000F_FFFF)?;
+                    self.emit_gp_and_reg(6, 6, 7);
+                    self.emit_imm(7, 0x3FF0_0000)?;
+                    self.emit_gp_orr_reg(6, 6, 7);
+                    // Exponent field sits at hi-word bits 30..20.
+                    self.emit_lsr_imm(4, 4, 20);
+                    self.emit_imm(7, 0x7FF)?;
+                    self.emit_gp_and_reg(4, 4, 7);
+                    self.emit_imm(7, 1023)?;
+                    self.emit_sub_regs(4, 4, 7);
+                }
+            }
+            self.emit_fmov_gp_fp(tm, 5, 6)?; // mantissa in [1, 2)
+                                             // tt = (m-1)/(m+1)
+            let sc = self.fp_scratch_for(&[dst, tm, tt])?;
+            self.emit_fp_load_const(sc, 1.0)?;
+            self.emit_fp_binop(BinOp::Sub, tt, tm, sc)?;
+            let sc = self.fp_scratch_for(&[dst, tm, tt])?;
+            self.emit_fp_load_const(sc, 1.0)?;
+            self.emit_fp_binop(BinOp::Add, tm, tm, sc)?;
+            self.emit_fp_binop(BinOp::Div, tt, tt, tm)?;
+            // Series in dst; tm becomes the running term.
+            self.emit_fp_copy(dst, tt)?;
+            self.emit_fp_copy(tm, tt)?;
+            for i in 1..=12u32 {
+                let t2 = self.fp_scratch_for(&[dst, tm, tt])?;
+                self.emit_fp_binop(BinOp::Mul, t2, tt, tt)?;
+                self.emit_fp_binop(BinOp::Mul, tm, tm, t2)?;
+                let sc = self.fp_scratch_for(&[dst, tm, tt, t2])?;
+                self.emit_fp_load_const(sc, (2 * i + 1) as f64)?;
+                self.emit_fp_binop(BinOp::Div, sc, tm, sc)?;
+                self.emit_fp_binop(BinOp::Add, dst, dst, sc)?;
+            }
+            let sc = self.fp_scratch_for(&[dst])?;
+            self.emit_fp_load_const(sc, 2.0)?;
+            self.emit_fp_binop(BinOp::Mul, dst, dst, sc)?;
+            // + e*ln2 (e in GP r6 on Arm64, r4 on Arm32;
+            // sign-extend the pair on Arm32)
+            let (e_reg, e_hi) = match self.mode {
+                ArmMode::Arm64 => (6, 7),
+                ArmMode::Arm32 => (4, 7),
+            };
+            if self.mode == ArmMode::Arm32 {
+                self.emit_move(7, 4)?;
+                self.emit_word(
+                    0xE1A0_0000 | (31 << 7) | (2 << 5) | (7 << 12) | 7,
+                    "asr r7, r7, #31",
+                );
+            }
+            self.emit_conv_int_to_fp(tt, e_reg, e_hi)?;
+            let sc = self.fp_scratch_for(&[dst, tt])?;
+            self.emit_fp_load_const(sc, core::f64::consts::LN_2)?;
+            self.emit_fp_binop(BinOp::Mul, tt, tt, sc)?;
+            self.emit_fp_binop(BinOp::Add, dst, dst, tt)?;
+            Ok(())
+        })();
+        self.fp_temp_free();
+        self.fp_temp_free();
+        result
+    }
+
+    /// dst = asin(dst) via atan(x/sqrt(1-x*x)); caller checks the
+    /// domain |x| <= 1 (endpoints give atan(inf) = pi/2).
+    fn emit_fp_asin(&mut self, dst: u32) -> Result<()> {
+        let t = self.fp_temp_alloc()?;
+        let result = (|| {
+            self.emit_fp_binop(BinOp::Mul, t, dst, dst)?;
+            let sc = self.fp_scratch_for(&[dst, t])?;
+            self.emit_fp_load_const(sc, 1.0)?;
+            self.emit_fp_binop(BinOp::Sub, t, sc, t)?;
+            self.emit_fp_unary(2, t, t)?; // sqrt
+            self.emit_fp_binop(BinOp::Div, dst, dst, t)?;
+            self.emit_fp_atan(dst)
+        })();
+        self.fp_temp_free();
+        result
+    }
+
+    /// dst = dst ** expo_reg, in place (hosted POW semantics:
+    /// 0^negative is "Division by zero", negative base with a
+    /// non-integral exponent is "Log range", NaN is "Log range",
+    /// overflow is "Number too big"). Integral exponents use
+    /// exponentiation by squaring (exact for small cases);
+    /// otherwise exp(expo * ln(base)) for base > 0.
+    fn emit_fp_pow(&mut self, dst: u32, expo: u32) -> Result<()> {
+        let te = self.fp_temp_alloc()?;
+        let res = self.fp_temp_alloc()?;
+        let factor = self.fp_temp_alloc()?;
+        (|| {
+            let done = self.new_label();
+            let finite_check = self.new_label();
+            let gen_path = self.new_label();
+            let check = self.new_label();
+            // base == 0 && expo < 0 => Division by zero
+            let sc = self.fp_scratch_for(&[dst, expo])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(dst, sc);
+            self.emit_fp_bcond(BinOp::Ne, check, true)?;
+            let sc = self.fp_scratch_for(&[dst, expo])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(expo, sc);
+            self.emit_fp_bcond(BinOp::Ge, check, true)?;
+            self.emit_raise_error("Division by zero", 18)?;
+            self.place_label(check);
+            // Integral exponent? te = floor(expo); expo == te?
+            self.emit_fp_copy(te, expo)?;
+            self.emit_fp_floor(te)?;
+            self.emit_fp_cmp(expo, te);
+            self.emit_fp_bcond(BinOp::Ne, gen_path, true)?;
+            // ---- integer-exponent path (by squaring) ----
+            // Sign flag in GP r4; magnitude exponent in te.
+            let sc = self.fp_scratch_for(&[dst, expo, te])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(expo, sc);
+            let negflag = self.new_label();
+            let negdone = self.new_label();
+            self.emit_fp_bcond(BinOp::Lt, negflag, true)?;
+            self.emit_imm(4, 0)?;
+            self.emit_branch(negdone);
+            self.place_label(negflag);
+            self.emit_imm(4, 1)?;
+            self.place_label(negdone);
+            self.emit_fp_unary(1, te, te)?; // fabs(expo)
+            self.emit_conv_fp_to_int(5, 6, te)?; // ki magnitude
+            self.emit_fp_load_const(res, 1.0)?;
+            self.emit_fp_copy(factor, dst)?;
+            let loop_top = self.new_label();
+            let loop_body = self.new_label();
+            let loop_done = self.new_label();
+            let skip_mul = self.new_label();
+            self.place_label(loop_top);
+            self.emit_cmp_imm(5, 0);
+            self.emit_bcond_label(1, loop_body); // ne
+            if self.mode == ArmMode::Arm32 {
+                self.emit_cmp_imm(6, 0);
+                self.emit_bcond_label(1, loop_body); // ne (hi word)
+            }
+            self.emit_branch(loop_done);
+            self.place_label(loop_body);
+            self.emit_gp_and_imm_mask(7, 5, 1);
+            self.emit_cmp_imm(7, 0);
+            self.emit_bcond_label(0, skip_mul); // eq => bit clear
+            self.emit_fp_binop(BinOp::Mul, res, res, factor)?;
+            self.place_label(skip_mul);
+            self.emit_fp_binop(BinOp::Mul, factor, factor, factor)?;
+            match self.mode {
+                ArmMode::Arm64 => self.emit_lsr_imm(5, 5, 1),
+                ArmMode::Arm32 => {
+                    self.emit_gp_and_imm_mask(7, 5, 1);
+                    self.emit_lsl_imm(7, 7, 31);
+                    self.emit_lsr_imm(6, 6, 1);
+                    self.emit_gp_orr_reg(6, 6, 7);
+                    self.emit_lsr_imm(5, 5, 1);
+                }
+            }
+            self.emit_branch(loop_top);
+            self.place_label(loop_done);
+            self.emit_cmp_imm(4, 0);
+            let posres = self.new_label();
+            self.emit_bcond_label(0, posres); // eq => positive expo
+            let sc = self.fp_scratch_for(&[dst, res])?;
+            self.emit_fp_load_const(sc, 1.0)?;
+            self.emit_fp_binop(BinOp::Div, dst, sc, res)?;
+            self.emit_branch(finite_check);
+            self.place_label(posres);
+            self.emit_fp_copy(dst, res)?;
+            self.emit_branch(finite_check);
+            // ---- general path ----
+            self.place_label(gen_path);
+            let sc = self.fp_scratch_for(&[dst, expo])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(dst, sc);
+            let base_nonneg = self.new_label();
+            self.emit_fp_bcond(BinOp::Ge, base_nonneg, true)?;
+            self.emit_raise_error("Log range", 22)?;
+            self.place_label(base_nonneg);
+            // base == 0 (expo > 0 here) => 0
+            let sc = self.fp_scratch_for(&[dst, expo])?;
+            self.emit_fp_load_const(sc, 0.0)?;
+            self.emit_fp_cmp(dst, sc);
+            let gen_compute = self.new_label();
+            self.emit_fp_bcond(BinOp::Ne, gen_compute, true)?;
+            self.emit_fp_load_const(dst, 0.0)?;
+            self.emit_branch(finite_check);
+            self.place_label(gen_compute);
+            // Int-path temps are dead here; free them (compile-time
+            // cursor only) so ln/exp below have pool room.
+            self.fp_temp_free();
+            self.fp_temp_free();
+            self.fp_temp_free();
+            let tb = self.fp_temp_alloc()?;
+            self.emit_fp_copy(tb, dst)?;
+            self.emit_fp_ln(tb)?;
+            self.emit_fp_binop(BinOp::Mul, tb, tb, expo)?;
+            self.emit_fp_exp(tb)?;
+            self.emit_fp_copy(dst, tb)?;
+            self.fp_temp_free();
+            // ---- finite check ----
+            self.place_label(finite_check);
+            self.emit_fp_cmp(dst, dst);
+            let nan_bad = self.new_label();
+            let inf_check = self.new_label();
+            self.emit_fp_bcond(BinOp::Ne, nan_bad, true)?; // unordered
+            self.emit_branch(inf_check);
+            self.place_label(nan_bad);
+            self.emit_raise_error("Log range", 22)?;
+            self.place_label(inf_check);
+            self.emit_fp_raise_if_inf(dst, "Number too big", 20)?;
+            self.place_label(done);
+            Ok(())
+        })()
+    }
+
     /// Raises a runtime BASIC error: sets ERR/ERL/REPORT$ then
     /// branches to the handler (or program end), as emit_error_stmt.
     fn emit_raise_error(&mut self, message: &str, code: i64) -> Result<()> {
@@ -744,7 +1439,10 @@ impl Compiler {
                 self.is_float_expr(left) || self.is_float_expr(right)
             }
             Expr::Binary(BinOp::Pow, left, right) => {
-                self.is_float_pow_operand(left) || self.is_float_pow_operand(right)
+                self.is_float_pow_operand(left)
+                    || self.is_float_pow_operand(right)
+                    || Self::is_negative_exponent(right)
+                    || Self::is_large_literal_exponent(right)
             }
             Expr::Call(name, _) => {
                 let upper = name.to_ascii_uppercase();
@@ -814,6 +1512,26 @@ impl Compiler {
                     }
                 }
             }
+            _ => false,
+        }
+    }
+
+    /// Literal negative exponent: the integer pow path yields 0
+    /// for negative exponents, so route these to float pow.
+    fn is_negative_exponent(expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(n) => *n < 0.0,
+            Expr::Unary(UnOp::Neg, _) => true,
+            _ => false,
+        }
+    }
+
+    /// Literal exponent too large for the integer pow path
+    /// (GP overflow wraps instead of reporting "Number too big").
+    fn is_large_literal_exponent(expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(n) => n.abs() > 18.0,
+            Expr::Unary(UnOp::Neg, inner) => Self::is_large_literal_exponent(inner),
             _ => false,
         }
     }
@@ -959,6 +1677,15 @@ impl Compiler {
                     self.fp_temp_free();
                     result
                 }
+                BinOp::Pow => {
+                    let tmp = self.fp_temp_alloc()?;
+                    let result = self.emit_expr_fp(right, tmp).and_then(|()| {
+                        self.emit_expr_fp(left, dst)?;
+                        self.emit_fp_pow(dst, tmp)
+                    });
+                    self.fp_temp_free();
+                    result
+                }
                 _ => Err(BasicError::new(
                     "ARM compiler: float operator not native yet",
                 )),
@@ -1068,9 +1795,98 @@ impl Compiler {
                 }
                 self.emit_val_fp(&args[0], dst)
             }
-            "SIN" | "COS" | "TAN" | "ATN" | "EXP" | "LN" | "LOG" | "ACS" | "ASN" => Err(
-                BasicError::new(format!("ARM compiler: {upper} not native yet")),
-            ),
+            "SIN" | "COS" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new(format!(
+                        "ARM compiler: {upper} takes 1 arg"
+                    )));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                self.emit_fp_sin_cos(dst, upper == "COS")
+            }
+            "TAN" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: TAN takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let tx = self.fp_temp_alloc()?;
+                let result = (|| {
+                    self.emit_fp_copy(tx, dst)?;
+                    self.emit_fp_sin_cos(dst, false)?;
+                    self.emit_fp_sin_cos(tx, true)?;
+                    self.emit_fp_binop(BinOp::Div, dst, dst, tx)?;
+                    self.emit_fp_raise_if_inf(dst, "Number too big", 20)
+                })();
+                self.fp_temp_free();
+                result
+            }
+            "ATN" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: ATN takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                self.emit_fp_atan(dst)
+            }
+            "EXP" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: EXP takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                self.emit_fp_exp(dst)?;
+                self.emit_fp_raise_if_inf(dst, "Exp range", 24)
+            }
+            "LN" | "LOG" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new(format!(
+                        "ARM compiler: {upper} takes 1 arg"
+                    )));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let zero = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(zero, 0.0)?;
+                self.emit_fp_cmp(dst, zero);
+                let ok = self.new_label();
+                self.emit_fp_bcond(BinOp::Gt, ok, true)?; // gt => valid
+                self.emit_raise_error("Log range", 22)?;
+                self.place_label(ok);
+                self.emit_fp_ln(dst)?;
+                if upper == "LOG" {
+                    let sc = self.fp_scratches_except(dst)?.0;
+                    self.emit_fp_load_const(sc, core::f64::consts::LN_10)?;
+                    self.emit_fp_binop(BinOp::Div, dst, dst, sc)?;
+                }
+                Ok(())
+            }
+            "ASN" | "ACS" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new(format!(
+                        "ARM compiler: {upper} takes 1 arg"
+                    )));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                // Domain |x| <= 1 (hosted reports "Negative root").
+                let one = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(one, 1.0)?;
+                self.emit_fp_cmp(dst, one);
+                let ok1 = self.new_label();
+                self.emit_fp_bcond(BinOp::Le, ok1, true)?;
+                self.emit_raise_error("Negative root", 21)?;
+                self.place_label(ok1);
+                let negone = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(negone, -1.0)?;
+                self.emit_fp_cmp(dst, negone);
+                let ok2 = self.new_label();
+                self.emit_fp_bcond(BinOp::Ge, ok2, true)?;
+                self.emit_raise_error("Negative root", 21)?;
+                self.place_label(ok2);
+                self.emit_fp_asin(dst)?;
+                if upper == "ACS" {
+                    let sc = self.fp_scratches_except(dst)?.0;
+                    self.emit_fp_load_const(sc, core::f64::consts::FRAC_PI_2)?;
+                    self.emit_fp_binop(BinOp::Sub, dst, sc, dst)?;
+                }
+                Ok(())
+            }
             _ => {
                 // User FN returning float: bits arrive in the GP
                 // result pair (r0 on Arm64, r0:r1 on Arm32).
@@ -6661,10 +7477,10 @@ impl Compiler {
     }
 
     fn emit_data_entry_addr(&mut self, pos_reg: u32, addr_reg: u32, table_reg: u32) -> Result<()> {
-        // addr = table + pos * stride_bytes (stride is 4 slots: 32 or 16 bytes)
+        // addr = table + pos * stride_bytes (stride is 32 bytes on
+        // both modes: 4 slots on Arm64, 8 slots on Arm32)
         self.emit_move(addr_reg, pos_reg)?;
-        let shifts = if self.mode == ArmMode::Arm64 { 5 } else { 4 };
-        for _ in 0..shifts {
+        for _ in 0..5 {
             self.emit_add_regs(addr_reg, addr_reg, addr_reg);
         }
         self.emit_add_regs(addr_reg, addr_reg, table_reg);
@@ -6712,17 +7528,37 @@ impl Compiler {
             self.emit_bcond_label(8, default_label); // hi
             self.emit_adr(10, table_offset);
             self.emit_data_entry_addr(3, 5, 10)?;
+            // Field layout: Arm64 [line, floatbits, stroff, strlen];
+            // Arm32 [line, floatlo, floathi, pad, stroff, strlen, ..]
+            let (float_lo_field, float_hi_field, str_field) = match self.mode {
+                ArmMode::Arm64 => (1, 1, 2),
+                ArmMode::Arm32 => (1, 2, 4),
+            };
             if is_str {
-                self.emit_load_data_field(1, 5, 2)?;
+                self.emit_load_data_field(1, 5, str_field)?;
                 self.emit_add_regs(1, 1, 10);
-                self.emit_load_data_field(2, 5, 3)?;
+                self.emit_load_data_field(2, 5, str_field + 1)?;
                 self.emit_store_string_var(name, 1, 2)?;
             } else if name.ends_with('%') {
-                self.emit_load_data_field(0, 5, 1)?;
+                // % coercion: floor(x + 0.5), wrapped to i32.
+                self.emit_load_data_field(0, 5, float_lo_field)?;
+                if self.mode == ArmMode::Arm32 {
+                    self.emit_load_data_field(1, 5, float_hi_field)?;
+                }
+                self.emit_fmov_gp_fp(0, 0, 1)?;
+                let half = self.fp_scratches_except(0)?.0;
+                self.emit_fp_load_const(half, 0.5)?;
+                self.emit_fp_binop(BinOp::Add, 0, 0, half)?;
+                self.emit_fp_floor(0)?;
+                self.emit_conv_fp_to_int(0, 11, 0)?;
+                self.emit_wrap_i32(0);
                 self.emit_store_var_num(0, name)?;
             } else {
-                self.emit_load_data_field(0, 5, 1)?;
-                self.emit_conv_int_to_fp(0, 0, 1)?;
+                self.emit_load_data_field(0, 5, float_lo_field)?;
+                if self.mode == ArmMode::Arm32 {
+                    self.emit_load_data_field(1, 5, float_hi_field)?;
+                }
+                self.emit_fmov_gp_fp(0, 0, 1)?;
                 self.emit_fmov_fp_gp(0, 1, 0)?;
                 self.emit_store_var_bits(0, 1, name)?;
             }
@@ -7085,40 +7921,45 @@ pub fn compile_native_program(program: &Program, mode: ArmMode) -> Result<Emitte
     compile_native_program_inner(program, mode, false, false)
 }
 
-fn native_data_parse_leading_int(text: &str, arm32: bool) -> i64 {
-    // Compile-time numeric representation of a string datum: optional leading
-    // spaces, sign, and digit prefix (mirrors native VAL); no digits yields 0.
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
-        index += 1;
+fn native_data_parse_leading_float(text: &str) -> f64 {
+    // Compile-time numeric representation of a string datum read
+    // into a numeric variable: longest valid float prefix after
+    // optional leading spaces/sign; no digits yields 0.
+    let t = text.trim_start_matches([' ', '\t']);
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
     }
-    let mut negative = false;
-    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
-        negative = bytes[index] == b'-';
-        index += 1;
-    }
-    let mut value: i128 = 0;
     let mut any_digit = false;
-    while index < bytes.len() && bytes[index].is_ascii_digit() {
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
         any_digit = true;
-        value = value
-            .saturating_mul(10)
-            .saturating_add((bytes[index] - b'0') as i128);
-        if value > (i64::MAX as i128) + 1 {
-            value = i64::MAX as i128 + 1;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            any_digit = true;
+            i += 1;
         }
-        index += 1;
     }
     if !any_digit {
-        return 0;
+        return 0.0;
     }
-    let signed = if negative { -value } else { value };
-    if arm32 {
-        signed.clamp(i32::MIN as i128, i32::MAX as i128) as i64
-    } else {
-        signed.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
     }
+    t[..i].parse::<f64>().unwrap_or(0.0)
 }
 
 fn native_write_data_slot(data: &mut [u8], at: usize, value: u64, slot_size: usize) {
@@ -7129,27 +7970,20 @@ fn native_write_data_slot(data: &mut [u8], at: usize, value: u64, slot_size: usi
 fn build_native_data_table(c: &mut Compiler, program: &Program) -> Result<()> {
     let slot_size = if c.mode == ArmMode::Arm64 { 8 } else { 4 };
     let arm32 = c.mode == ArmMode::Arm32;
-    // Each entry carries both representations so READ needs no runtime conversion:
-    // fields are line, numeric value, string offset relative to table, string len.
-    let mut entries: Vec<(u32, i64, String)> = Vec::new();
+    // Each entry carries the datum as f64 bits plus its text form.
+    // Layout (32-byte stride): Arm64 [line, floatbits, stroff,
+    // strlen]; Arm32 [line, floatlo, floathi, pad, stroff, strlen, ..]
+    let mut entries: Vec<(u32, u64, String)> = Vec::new();
     for line in &program.lines {
         for stmt in line.statements.iter() {
             if let Stmt::Data(values) = stmt {
                 for value in values {
-                    let (num, text) = match value {
-                        Expr::Number(n) => {
-                            if n.fract() != 0.0 {
-                                return Err(BasicError::new(
-                                    "ARM compiler: DATA numeric values must be integers",
-                                ));
-                            }
-                            let num = if arm32 { *n as i32 as i64 } else { *n as i64 };
-                            (num, num.to_string())
-                        }
-                        Expr::Str(s) => (native_data_parse_leading_int(s, arm32), s.clone()),
-                        _ => (0, String::new()),
+                    let (bits, text) = match value {
+                        Expr::Number(n) => (n.to_bits(), crate::value::format_number(*n)),
+                        Expr::Str(s) => (native_data_parse_leading_float(s).to_bits(), s.clone()),
+                        _ => (0.0f64.to_bits(), String::new()),
                     };
-                    entries.push((line.number, num, text));
+                    entries.push((line.number, bits, text));
                 }
             }
         }
@@ -7164,23 +7998,39 @@ fn build_native_data_table(c: &mut Compiler, program: &Program) -> Result<()> {
         c.data_table_offset = None;
         return Ok(());
     }
-    let stride = slot_size * 4;
+    let stride = 32usize;
+    let str_field = if arm32 { 4 } else { 2 };
     let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
     c.data.extend_from_slice(&vec![0; pad]);
     let table_offset = c.data.len();
     c.data_table_offset = Some(table_offset);
     c.data.extend_from_slice(&vec![0; entries.len() * stride]);
-    for (index, (line_number, num, text)) in entries.iter().enumerate() {
+    for (index, (line_number, bits, text)) in entries.iter().enumerate() {
         let entry_at = table_offset + index * stride;
         let str_offset = c.data.len();
         c.data.extend_from_slice(text.as_bytes());
         let rel_offset = (str_offset - table_offset) as u64;
         native_write_data_slot(&mut c.data, entry_at, *line_number as u64, slot_size);
-        native_write_data_slot(&mut c.data, entry_at + slot_size, *num as u64, slot_size);
-        native_write_data_slot(&mut c.data, entry_at + slot_size * 2, rel_offset, slot_size);
+        if arm32 {
+            native_write_data_slot(&mut c.data, entry_at + slot_size, *bits, slot_size);
+            native_write_data_slot(
+                &mut c.data,
+                entry_at + slot_size * 2,
+                *bits >> 32,
+                slot_size,
+            );
+        } else {
+            native_write_data_slot(&mut c.data, entry_at + slot_size, *bits, slot_size);
+        }
         native_write_data_slot(
             &mut c.data,
-            entry_at + slot_size * 3,
+            entry_at + slot_size * str_field,
+            rel_offset,
+            slot_size,
+        );
+        native_write_data_slot(
+            &mut c.data,
+            entry_at + slot_size * (str_field + 1),
             text.len() as u64,
             slot_size,
         );
