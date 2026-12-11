@@ -3674,7 +3674,7 @@ impl Compiler {
                 }
                 expr if self.is_float_expr(expr) => {
                     self.emit_expr_fp(expr, 0)?;
-                    self.emit_float_to_string()?;
+                    self.emit_float_to_string(false)?;
                     self.emit_write()?;
                 }
                 expr => {
@@ -4249,13 +4249,18 @@ impl Compiler {
         }
     }
 
-    /// Formats FP d0 as BBC G-format text (9 significant digits,
-    /// the hosted default precision; @% E/F modes ignored) into a
-    /// per-site buffer. Output: ptr in r1, len in r2 (like
+    /// Formats FP d0 as BBC number text honouring @% (precision
+    /// byte, G/E/F format byte), as the hosted formatter does;
+    /// for STR$ (`str_context`) @% applies only when its byte 3
+    /// is set, otherwise the G9 default is used. Width padding
+    /// is not applied (documented divergence). Into a per-site
+    /// buffer. Output: ptr in r1, len in r2 (like
     /// emit_int_to_string). Clobbers GP r3-r12 and FP d1-d3.
-    fn emit_float_to_string(&mut self) -> Result<()> {
+    /// Precision is capped at 11 significant digits (G/F) or 12
+    /// fraction digits (E); F format requires |x|*10^prec < 1e18.
+    fn emit_float_to_string(&mut self, str_context: bool) -> Result<()> {
         let buf_offset = self.data.len();
-        self.data.extend_from_slice(&[0; 64]);
+        self.data.extend_from_slice(&[0; 512]);
         // GP plan: r4=sign r5=cursor r6=base r7=e10 r8=counter
         // r9=rounded value r10=digit base/scratch r11=digit cursor r12=10
         let no_sign = self.new_label();
@@ -4274,14 +4279,82 @@ impl Compiler {
         let frac_write = self.new_label();
         let frac_out = self.new_label();
         let e_frac_write = self.new_label();
+        let e_frac_all = self.new_label();
+        let e_frac_all_loop = self.new_label();
+        let zero_g = self.new_label();
+        let e_zero_sign_neg = self.new_label();
+        let e_zero_sign_done = self.new_label();
+        let e_zero_loop = self.new_label();
+        let e_zero_done = self.new_label();
         let e_exp_write = self.new_label();
         let exp_first_done = self.new_label();
         let finish = self.new_label();
 
-        // Hosted fast path: integral values below 1e12 print as
-        // plain integers (also gives the common small cases free).
         let float_path = self.new_label();
         let int_done = self.new_label();
+        let f_path = self.new_label();
+        // ---- @% dispatch: compute effective (prec, fmt) and spill
+        // them plus the significant-digit count S for later phases.
+        // Spill slots: buf+52 = S, buf+53 = fmt, buf+54 = prec.
+        // GP here: r9 = @% value, r10 = fmt, r11 = byte3, then
+        // r9 = prec. d0 is preserved throughout.
+        {
+            let at_off = self.ensure_at_pct_slot()?;
+            self.emit_load_private_num(9, at_off)?;
+            // fmt = (pct >> 16) & 0xFF -> r10
+            self.emit_lsr_imm(10, 9, 16);
+            self.emit_gp_and_imm_mask(10, 10, 0xFF);
+            // byte3 -> r11
+            self.emit_lsr_imm(11, 9, 24);
+            self.emit_gp_and_imm_mask(11, 11, 0xFF);
+            // prec byte -> r9 (0 means 9)
+            self.emit_lsr_imm(9, 9, 8);
+            self.emit_gp_and_imm_mask(9, 9, 0xFF);
+            let prec_done = self.new_label();
+            self.emit_cmp_imm(9, 0);
+            self.emit_bcond_label(1, prec_done); // ne
+            self.emit_imm(9, 9)?;
+            self.place_label(prec_done);
+            if str_context {
+                // STR$ honours @% only when byte 3 is set.
+                let keep = self.new_label();
+                self.emit_cmp_imm(11, 0);
+                self.emit_bcond_label(1, keep); // ne => honoured
+                self.emit_imm(9, 9)?;
+                self.emit_imm(10, 0)?;
+                self.place_label(keep);
+            }
+            // Clamp prec: cap = 12 for E, else 11 (G prec is also
+            // at least 1 by construction: byte 0 mapped to 9 above).
+            let cap_done = self.new_label();
+            let prec_ok = self.new_label();
+            self.emit_imm(11, 11)?;
+            self.emit_cmp_imm(10, 1);
+            self.emit_bcond_label(1, cap_done); // ne => cap stays 11
+            self.emit_imm(11, 12)?;
+            self.place_label(cap_done);
+            self.emit_cmp_reg(9, 11);
+            self.emit_bcond_label(0xD, prec_ok); // le
+            self.emit_move(9, 11)?;
+            self.place_label(prec_ok);
+            // spill prec (buf+54), fmt (buf+53)
+            self.emit_adr(11, buf_offset + 54);
+            self.emit_strb_r(9, 11);
+            self.emit_sub_imm(11, 11, 1)?;
+            self.emit_strb_r(10, 11);
+            // S (significant digits) = prec for G and E alike
+            // (E fraction digits = prec-1), spilled at buf+52.
+            self.emit_sub_imm(11, 11, 1)?;
+            self.emit_strb_r(9, 11);
+            // Branch: F -> f_path; E -> float_path (skip int fast
+            // path); G -> int fast path below.
+            self.emit_cmp_imm(10, 2);
+            self.emit_bcond_label(0, f_path); // eq => F
+            self.emit_cmp_imm(10, 0);
+            self.emit_bcond_label(1, float_path); // ne => E (skip fast path)
+        }
+        // Hosted fast path (G format only): integral values below
+        // 1e12 print as plain integers.
         self.emit_fp_unary(1, 1, 0)?;
         self.emit_fp_load_const(2, 1e12)?;
         self.emit_fp_cmp(1, 2);
@@ -4317,6 +4390,57 @@ impl Compiler {
         self.emit_fp_load_const(2, 0.0)?;
         self.emit_fp_cmp(1, 2);
         self.emit_fp_bcond(BinOp::Ne, nonzero, true)?;
+        // E format zero: sign from bits, "0[.000]E0" (no trim).
+        self.emit_adr(3, buf_offset + 53);
+        self.emit_ldrb_r(3, 3);
+        self.emit_cmp_imm(3, 1);
+        self.emit_bcond_label(1, zero_g); // ne => G zero below
+        self.emit_fmov_fp_gp(3, 2, 0)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_lsr_imm(3, 3, 63);
+                self.emit_cmp_imm(3, 0);
+                self.emit_bcond_label(1, e_zero_sign_neg); // ne
+            }
+            ArmMode::Arm32 => {
+                self.emit_cmp_imm(2, 0);
+                self.emit_bcond_label(0xB, e_zero_sign_neg); // lt
+            }
+        }
+        self.emit_branch(e_zero_sign_done);
+        self.place_label(e_zero_sign_neg);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(e_zero_sign_done);
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        // (prec-1) fraction zeros after a point, if any.
+        self.emit_adr(3, buf_offset + 54);
+        self.emit_ldrb_r(9, 3);
+        self.emit_sub_imm(9, 9, 1)?;
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(0xD, e_zero_done); // le => no fraction
+        self.emit_imm(3, b'.' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(e_zero_loop);
+        self.emit_imm(3, b'0' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_sub_imm(9, 9, 1)?;
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(1, e_zero_loop); // ne
+        self.place_label(e_zero_done);
+        self.emit_imm(9, b'E' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_branch(finish);
+        self.place_label(zero_g);
         self.emit_cmp_imm(4, 0);
         self.emit_bcond_label(0, zero_write);
         self.emit_imm(9, b'-' as i64)?;
@@ -4345,51 +4469,112 @@ impl Compiler {
         self.emit_sub_imm(7, 7, 1)?;
         self.emit_branch(check_lt1);
         self.place_label(scaled_ready);
-        // d1 *= 10^8 (nine significant digits)
-        self.emit_imm(8, 0)?;
+        // d1 *= 10^(S-1); r12 counts down from the S spill slot
+        // (the loop body has no constant loads, so r12 survives).
+        self.emit_adr(3, buf_offset + 52);
+        self.emit_ldrb_r(12, 3);
+        self.emit_sub_imm(12, 12, 1)?;
         self.place_label(loop8);
-        self.emit_cmp_imm(8, 8);
-        self.emit_bcond_label(0xA, scaled_done); // ge
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0xD, scaled_done); // le
         self.emit_fp_binop(BinOp::Mul, 1, 1, 2)?;
-        self.emit_add_imm(8, 8, 1)?;
+        self.emit_sub_imm(12, 12, 1)?;
         self.emit_branch(loop8);
         self.place_label(scaled_done);
-        // r9 = trunc(d1 + 0.5), adjusted to stay below 10^9
+        // Rounded scaled value in GP pair (r9, r10), adjusted to
+        // stay below 10^S (threshold built in FP d3 by an S-loop).
         self.emit_fp_load_const(3, 0.5)?;
         self.emit_fp_binop(BinOp::Add, 1, 1, 3)?;
-        self.emit_conv_fp_to_int(9, 10, 1)?;
-        self.emit_imm(10, 1_000_000_000)?;
-        self.emit_cmp_reg(9, 10);
-        self.emit_bcond_label(0xB, skip_adj); // lt
-        self.emit_imm(10, 10)?;
-        self.emit_udiv(9, 9, 10);
+        self.emit_fp_load_const(3, 1.0)?;
+        self.emit_adr(12, buf_offset + 52);
+        self.emit_ldrb_r(12, 12);
+        let thr_loop = self.new_label();
+        let thr_done = self.new_label();
+        self.place_label(thr_loop);
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0xD, thr_done); // le
+        self.emit_fp_binop(BinOp::Mul, 3, 3, 2)?;
+        self.emit_sub_imm(12, 12, 1)?;
+        self.emit_branch(thr_loop);
+        self.place_label(thr_done);
+        self.emit_fp_cmp(1, 3);
+        self.emit_fp_bcond(BinOp::Lt, skip_adj, true)?;
+        self.emit_fp_binop(BinOp::Div, 1, 1, 2)?;
         self.emit_add_imm(7, 7, 1)?;
         self.place_label(skip_adj);
-        // Extract 9 digits backward into buf+32..buf+41.
+        self.emit_conv_fp_to_int(9, 10, 1)?;
+        // Extract S digits backward into buf+41-S..buf+40.
         self.emit_adr(11, buf_offset + 40);
-        self.emit_imm(12, 10)?;
-        self.emit_imm(8, 0)?;
-        self.place_label(loop9);
-        self.emit_cmp_imm(8, 9);
-        self.emit_bcond_label(0xA, digits_done); // ge
-        self.emit_udiv(10, 9, 12);
-        self.emit_msub(3, 10, 12, 9);
-        self.emit_add_imm(3, 3, b'0' as u32)?;
-        self.emit_strb_r(3, 11);
-        self.emit_move(9, 10)?;
-        self.emit_sub_imm(11, 11, 1)?;
-        self.emit_add_imm(8, 8, 1)?;
-        self.emit_branch(loop9);
+        self.emit_adr(3, buf_offset + 52);
+        self.emit_ldrb_r(8, 3); // r8 = S countdown
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(12, 10)?;
+                self.place_label(loop9);
+                self.emit_cmp_imm(8, 0);
+                self.emit_bcond_label(0xD, digits_done); // le
+                self.emit_udiv(10, 9, 12);
+                self.emit_msub(3, 10, 12, 9);
+                self.emit_add_imm(3, 3, b'0' as u32)?;
+                self.emit_strb_r(3, 11);
+                self.emit_move(9, 10)?;
+                self.emit_sub_imm(11, 11, 1)?;
+                self.emit_sub_imm(8, 8, 1)?;
+                self.emit_branch(loop9);
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(12, 10)?;
+                self.place_label(loop9);
+                self.emit_cmp_imm(8, 0);
+                self.emit_bcond_label(0xD, digits_done); // le
+                                                         // Divide the 64-bit pair (r9:r10) by 10 in 16-bit
+                                                         // limbs; temps r0=q_hi r1=q_mid r2=n2/digit r3=scratch.
+                self.emit_udiv(0, 10, 12);
+                self.emit_msub(3, 0, 12, 10);
+                self.emit_lsr_imm(1, 9, 16);
+                self.emit_lsl_imm(3, 3, 16);
+                self.emit_gp_orr_reg(3, 3, 1);
+                self.emit_udiv(1, 3, 12);
+                self.emit_msub(3, 1, 12, 3);
+                self.emit_lsl_imm(2, 9, 16);
+                self.emit_lsr_imm(2, 2, 16);
+                self.emit_lsl_imm(3, 3, 16);
+                self.emit_gp_orr_reg(2, 2, 3);
+                self.emit_udiv(3, 2, 12);
+                self.emit_lsl_imm(1, 1, 16);
+                self.emit_gp_orr_reg(1, 1, 3);
+                self.emit_msub(2, 3, 12, 2);
+                self.emit_add_imm(2, 2, b'0' as u32)?;
+                self.emit_strb_r(2, 11);
+                self.emit_sub_imm(11, 11, 1)?;
+                self.emit_move(9, 1)?;
+                self.emit_move(10, 0)?;
+                self.emit_sub_imm(8, 8, 1)?;
+                self.emit_branch(loop9);
+            }
+        }
         self.place_label(digits_done);
-        self.emit_adr(10, buf_offset + 32); // digit base
-                                            // Notation: E when e10 < -4 or e10 >= 9.
-        self.emit_imm(12, -4)?;
-        self.emit_cmp_reg(7, 12);
+        // Digit base = buf+41-S.
+        self.emit_adr(10, buf_offset + 41);
+        self.emit_adr(3, buf_offset + 52);
+        self.emit_ldrb_r(3, 3);
+        self.emit_sub_regs(10, 10, 3);
+        // Forced E format?
+        self.emit_adr(3, buf_offset + 53);
+        self.emit_ldrb_r(3, 3);
+        self.emit_cmp_imm(3, 1);
+        self.emit_bcond_label(0, e_notation); // eq => E format
+                                              // Notation: E when e10 < -4 or e10 >= S.
+        self.emit_imm(3, -4)?;
+        self.emit_cmp_reg(7, 3);
         self.emit_bcond_label(0xB, e_notation); // lt
-        self.emit_imm(12, 9)?;
+        self.emit_adr(12, buf_offset + 52);
+        self.emit_ldrb_r(12, 12);
         self.emit_cmp_reg(7, 12);
         self.emit_bcond_label(0xA, e_notation); // ge
-                                                // Fixed notation: integer part has e10+1 digits (r8).
+                                                // LAST = S-1 in r12 for the scan loops below.
+        self.emit_sub_imm(12, 12, 1)?;
+        // Fixed notation: integer part has e10+1 digits (r8).
         self.emit_add_imm(8, 7, 1)?;
         self.emit_cmp_imm(4, 0);
         let no_sign2 = self.new_label();
@@ -4423,7 +4608,7 @@ impl Compiler {
         self.emit_sub_imm(9, 9, 1)?;
         self.emit_branch(zero_loop);
         self.place_label(zeros_done);
-        self.emit_imm(9, 8)?;
+        self.emit_move(9, 12)?; // LAST
         let scan2 = self.new_label();
         let write_all = self.new_label();
         self.place_label(scan2);
@@ -4460,8 +4645,8 @@ impl Compiler {
         self.emit_add_imm(9, 9, 1)?;
         self.emit_branch(int_loop);
         self.place_label(frac_scan);
-        // r9 = last index to write (scan trailing zeros from digit 8)
-        self.emit_imm(9, 8)?;
+        // r9 = last index to write (scan trailing zeros from LAST)
+        self.emit_move(9, 12)?;
         let scan_loop = self.new_label();
         self.place_label(scan_loop);
         self.emit_cmp_reg(9, 8);
@@ -4491,6 +4676,9 @@ impl Compiler {
         self.emit_branch(finish);
         // E notation: d[.dddd]E<exp>, trailing zeros trimmed.
         self.place_label(e_notation);
+        self.emit_adr(3, buf_offset + 52);
+        self.emit_ldrb_r(12, 3);
+        self.emit_sub_imm(12, 12, 1)?; // LAST
         self.emit_cmp_imm(4, 0);
         let no_sign3 = self.new_label();
         self.emit_bcond_label(0, no_sign3);
@@ -4501,7 +4689,12 @@ impl Compiler {
         self.emit_ldrb_r(3, 10);
         self.emit_strb_r(3, 5);
         self.emit_add_imm(5, 5, 1)?;
-        self.emit_imm(9, 8)?;
+        self.emit_move(9, 12)?; // LAST
+                                // E format keeps all fraction digits (no trimming).
+        self.emit_adr(11, buf_offset + 53);
+        self.emit_ldrb_r(8, 11);
+        self.emit_cmp_imm(8, 1);
+        self.emit_bcond_label(0, e_frac_all); // eq => E format
         let e_scan = self.new_label();
         self.place_label(e_scan);
         self.emit_cmp_imm(9, 1);
@@ -4527,6 +4720,20 @@ impl Compiler {
         self.emit_add_imm(11, 11, 1)?;
         self.emit_cmp_reg(11, 9);
         self.emit_bcond_label(0xD, e_frac_loop); // le
+        self.emit_branch(e_exp_write);
+        self.place_label(e_frac_all);
+        self.emit_imm(3, b'.' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_imm(11, 1)?;
+        self.place_label(e_frac_all_loop);
+        self.emit_add_regs(8, 10, 11);
+        self.emit_ldrb_r(3, 8);
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(11, 11, 1)?;
+        self.emit_cmp_reg(11, 9);
+        self.emit_bcond_label(0xD, e_frac_all_loop); // le
         self.emit_branch(e_exp_write);
         self.place_label(e_frac_write);
         self.place_label(e_exp_write);
@@ -4587,6 +4794,321 @@ impl Compiler {
             ),
         }
         self.emit_move(1, 6)?;
+        self.emit_branch(int_done);
+        // ---- F format (fmt==2): |x| scaled by 10^prec must fit
+        //                                   // in a u64 (< 1e18), digits extracted backward
+        //                                   // at buf+440, point inserted prec digits
+        //                                   // from the right. ----
+        self.place_label(f_path);
+        self.emit_adr(6, buf_offset);
+        self.emit_move(5, 6)?;
+        // Sign from the bit pattern (preserves -0.0).
+        self.emit_fmov_fp_gp(3, 2, 0)?;
+        let f_sign_set = self.new_label();
+        let f_sign_done = self.new_label();
+        self.emit_imm(4, 0)?;
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_lsr_imm(3, 3, 63);
+                self.emit_cmp_imm(3, 0);
+                self.emit_bcond_label(1, f_sign_set); // ne
+            }
+            ArmMode::Arm32 => {
+                self.emit_cmp_imm(2, 0);
+                self.emit_bcond_label(0xB, f_sign_set); // lt
+            }
+        }
+        self.emit_branch(f_sign_done);
+        self.place_label(f_sign_set);
+        self.emit_imm(4, 1)?;
+        self.place_label(f_sign_done);
+        self.emit_fp_unary(1, 1, 0)?; // d1 = |d0|
+        self.emit_fp_copy(4, 1)?;
+        self.emit_adr(3, buf_offset + 54);
+        self.emit_ldrb_r(8, 3); // r8 = prec
+        self.emit_fp_load_const(2, 10.0)?;
+        self.emit_move(12, 8)?;
+        let f_scale_loop = self.new_label();
+        let f_scale_done = self.new_label();
+        self.place_label(f_scale_loop);
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0xD, f_scale_done); // le
+        self.emit_fp_binop(BinOp::Mul, 1, 1, 2)?;
+        self.emit_sub_imm(12, 12, 1)?;
+        self.emit_branch(f_scale_loop);
+        self.place_label(f_scale_done);
+        // |x|*10^prec >= 1e18 => FP digit-loop fallback (f_big).
+        let f_big = self.new_label();
+        let sc = self.fp_scratch_for(&[1, 2])?;
+        self.emit_fp_load_const(sc, 1e18)?;
+        self.emit_fp_cmp(1, sc);
+        self.emit_fp_bcond(BinOp::Ge, f_big, true)?;
+        let sc = self.fp_scratch_for(&[1, 2])?;
+        self.emit_fp_load_const(sc, 0.5)?;
+        self.emit_fp_binop(BinOp::Add, 1, 1, sc)?;
+        self.emit_conv_fp_to_int(9, 10, 1)?;
+        // Extract scaled digits backward at buf+440; count -> r12.
+        self.emit_adr(11, buf_offset + 440);
+        let f_extract_loop = self.new_label();
+        let f_extract_done = self.new_label();
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_imm(12, 0)?;
+                self.place_label(f_extract_loop);
+                self.emit_cmp_imm(9, 0);
+                self.emit_bcond_label(0, f_extract_done); // eq
+                self.emit_imm(3, 10)?;
+                self.emit_udiv(10, 9, 3);
+                self.emit_msub(7, 10, 3, 9);
+                self.emit_add_imm(7, 7, b'0' as u32)?;
+                self.emit_strb_r(7, 11);
+                self.emit_sub_imm(11, 11, 1)?;
+                self.emit_move(9, 10)?;
+                self.emit_add_imm(12, 12, 1)?;
+                self.emit_branch(f_extract_loop);
+                self.place_label(f_extract_done);
+            }
+            ArmMode::Arm32 => {
+                self.emit_imm(8, 0)?;
+                self.emit_imm(12, 10)?;
+                let f_extract_body = self.new_label();
+                self.place_label(f_extract_loop);
+                self.emit_cmp_imm(9, 0);
+                self.emit_bcond_label(1, f_extract_body); // ne
+                self.emit_cmp_imm(10, 0);
+                self.emit_bcond_label(1, f_extract_body); // ne
+                self.emit_branch(f_extract_done);
+                self.place_label(f_extract_body);
+                self.emit_udiv(0, 10, 12);
+                self.emit_msub(3, 0, 12, 10);
+                self.emit_lsr_imm(1, 9, 16);
+                self.emit_lsl_imm(3, 3, 16);
+                self.emit_gp_orr_reg(3, 3, 1);
+                self.emit_udiv(1, 3, 12);
+                self.emit_msub(3, 1, 12, 3);
+                self.emit_lsl_imm(2, 9, 16);
+                self.emit_lsr_imm(2, 2, 16);
+                self.emit_lsl_imm(3, 3, 16);
+                self.emit_gp_orr_reg(2, 2, 3);
+                self.emit_udiv(3, 2, 12);
+                self.emit_lsl_imm(1, 1, 16);
+                self.emit_gp_orr_reg(1, 1, 3);
+                self.emit_msub(2, 3, 12, 2);
+                self.emit_add_imm(2, 2, b'0' as u32)?;
+                self.emit_strb_r(2, 11);
+                self.emit_sub_imm(11, 11, 1)?;
+                self.emit_move(9, 1)?;
+                self.emit_move(10, 0)?;
+                self.emit_add_imm(8, 8, 1)?;
+                self.emit_branch(f_extract_loop);
+                self.place_label(f_extract_done);
+                self.emit_move(12, 8)?;
+            }
+        }
+        let f_finish = self.new_label();
+        let f_zero_out = self.new_label();
+        let f_have_digits = self.new_label();
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0, f_zero_out); // eq => scaled == 0
+        self.place_label(f_have_digits);
+        // prec back into r8 (Arm32 extraction used r8 as count).
+        self.emit_adr(3, buf_offset + 54);
+        self.emit_ldrb_r(8, 3);
+        // digit base r10 = r11 + 1
+        self.emit_move(10, 11)?;
+        self.emit_add_imm(10, 10, 1)?;
+        // sign
+        let f_no_sign = self.new_label();
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, f_no_sign);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(f_no_sign);
+        // int_len = count - prec in r9
+        self.emit_move(9, 12)?;
+        self.emit_sub_regs(9, 9, 8);
+        let f_int_copy = self.new_label();
+        let f_point = self.new_label();
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(0xC, f_int_copy); // gt
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_branch(f_point);
+        self.place_label(f_int_copy);
+        self.emit_imm(3, 0)?;
+        let f_int_loop = self.new_label();
+        self.place_label(f_int_loop);
+        self.emit_cmp_reg(3, 9);
+        self.emit_bcond_label(0xA, f_point); // ge
+        self.emit_add_regs(11, 10, 3);
+        self.emit_ldrb_r(7, 11);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(f_int_loop);
+        self.place_label(f_point);
+        self.emit_imm(9, b'.' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        // zeros_needed r7 = max(prec-count, 0); start_idx r9 = max(count-prec, 0)
+        let f_zeros_ok = self.new_label();
+        let f_start_ok = self.new_label();
+        self.emit_move(7, 8)?;
+        self.emit_sub_regs(7, 7, 12);
+        self.emit_cmp_imm(7, 0);
+        self.emit_bcond_label(0xA, f_zeros_ok); // ge
+        self.emit_imm(7, 0)?;
+        self.place_label(f_zeros_ok);
+        self.emit_move(9, 12)?;
+        self.emit_sub_regs(9, 9, 8);
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(0xA, f_start_ok); // ge
+        self.emit_imm(9, 0)?;
+        self.place_label(f_start_ok);
+        let f_zero_loop = self.new_label();
+        let f_zero_done = self.new_label();
+        self.place_label(f_zero_loop);
+        self.emit_cmp_imm(7, 0);
+        self.emit_bcond_label(0xD, f_zero_done); // le
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_sub_imm(7, 7, 1)?;
+        self.emit_branch(f_zero_loop);
+        self.place_label(f_zero_done);
+        let f_copy_loop = self.new_label();
+        self.place_label(f_copy_loop);
+        self.emit_cmp_reg(9, 12);
+        self.emit_bcond_label(0xA, f_finish); // ge
+        self.emit_add_regs(11, 10, 9);
+        self.emit_ldrb_r(7, 11);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(9, 9, 1)?;
+        self.emit_branch(f_copy_loop);
+        self.emit_branch(f_finish);
+        self.place_label(f_zero_out);
+        let f_zs_done = self.new_label();
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, f_zs_done);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(f_zs_done);
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_imm(9, b'.' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_adr(3, buf_offset + 54);
+        self.emit_ldrb_r(12, 3);
+        let f_zero2_loop = self.new_label();
+        self.place_label(f_zero2_loop);
+        self.emit_cmp_imm(12, 0);
+        self.emit_bcond_label(0xD, f_finish); // le
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_sub_imm(12, 12, 1)?;
+        self.emit_branch(f_zero2_loop);
+        self.place_label(f_finish);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xCB00_0000 | (6 << 16) | (5 << 5) | 2,
+                "sub x2, x5, x6".to_string(),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE040_0000 | (5 << 16) | (2 << 12) | 6,
+                "sub r2, r5, r6".to_string(),
+            ),
+        }
+        self.emit_move(1, 6)?;
+        self.emit_branch(int_done);
+        // ---- F fallback for |x|*10^prec >= 1e18: integer digits
+        // by repeated FP truncating division by 10, fraction
+        // digits from the remainder. Trailing integer digits may
+        // drift for |x| > 2^53 (f64 spacing), where the scaled
+        // path above is not applicable anyway. ----
+        self.place_label(f_big);
+        self.emit_fp_copy(6, 4)?;
+        self.emit_fp_floor(6)?;
+        self.emit_fp_binop(BinOp::Sub, 7, 4, 6)?; // d7 = fraction remainder
+        let f_big_no_sign = self.new_label();
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, f_big_no_sign);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(f_big_no_sign);
+        // Digit cursor in r7: r11 is clobbered by emit_fp_floor's
+        // back-conversion on Arm32 (r10/r11 are its work pair).
+        self.emit_adr(7, buf_offset + 440);
+        self.emit_imm(8, 0)?;
+        let f_big_loop = self.new_label();
+        let f_big_int_done = self.new_label();
+        self.place_label(f_big_loop);
+        let sc = self.fp_scratch_for(&[4, 5, 6, 7, 2])?;
+        self.emit_fp_load_const(sc, 1.0)?;
+        self.emit_fp_cmp(4, sc);
+        self.emit_fp_bcond(BinOp::Lt, f_big_int_done, true)?;
+        self.emit_fp_binop(BinOp::Div, 5, 4, 2)?; // q = v/10 (d2 = 10.0)
+        self.emit_fp_copy(6, 5)?;
+        self.emit_fp_floor(6)?;
+        self.emit_fp_binop(BinOp::Mul, 5, 6, 2)?;
+        self.emit_fp_binop(BinOp::Sub, 5, 4, 5)?; // digit = v - trunc(q)*10
+        self.emit_conv_fp_to_int(3, 2, 5)?;
+        self.emit_add_imm(3, 3, b'0' as u32)?;
+        self.emit_strb_r(3, 7);
+        self.emit_sub_imm(7, 7, 1)?;
+        self.emit_add_imm(8, 8, 1)?;
+        self.emit_fp_copy(4, 6)?;
+        self.emit_branch(f_big_loop);
+        self.place_label(f_big_int_done);
+        let f_big_point = self.new_label();
+        let f_big_copy_int = self.new_label();
+        self.emit_cmp_imm(8, 0);
+        self.emit_bcond_label(1, f_big_copy_int); // ne
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_branch(f_big_point);
+        self.place_label(f_big_copy_int);
+        self.emit_move(10, 7)?;
+        self.emit_add_imm(10, 10, 1)?;
+        self.emit_adr(12, buf_offset + 440);
+        let f_big_copy_loop = self.new_label();
+        self.place_label(f_big_copy_loop);
+        self.emit_cmp_reg(10, 12);
+        self.emit_bcond_label(0xC, f_big_point); // gt => done
+        self.emit_ldrb_r(7, 10);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(10, 10, 1)?;
+        self.emit_branch(f_big_copy_loop);
+        self.place_label(f_big_point);
+        self.emit_imm(9, b'.' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_adr(3, buf_offset + 54);
+        self.emit_ldrb_r(8, 3); // prec
+        let f_big_frac_loop = self.new_label();
+        self.place_label(f_big_frac_loop);
+        self.emit_cmp_imm(8, 0);
+        self.emit_bcond_label(0xD, f_finish); // le
+        self.emit_fp_binop(BinOp::Mul, 7, 7, 2)?;
+        self.emit_fp_copy(5, 7)?;
+        self.emit_fp_floor(5)?;
+        self.emit_conv_fp_to_int(3, 2, 5)?;
+        self.emit_fp_binop(BinOp::Sub, 7, 7, 5)?;
+        self.emit_add_imm(3, 3, b'0' as u32)?;
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_sub_imm(8, 8, 1)?;
+        self.emit_branch(f_big_frac_loop);
+        self.emit_branch(f_finish);
         self.place_label(int_done);
         let _ = frac_out;
         Ok(())
@@ -4939,8 +5461,17 @@ impl Compiler {
         self.data.extend_from_slice(&vec![0; pad]);
         let offset = self.data.len();
         self.data.extend_from_slice(&vec![0; cell]);
+        if key == "@%" {
+            native_write_data_slot(&mut self.data, offset, 0x90A, cell);
+        }
         self.global_num_slots.insert(key, offset);
         Ok(offset)
+    }
+
+    /// The @% system-variable cell (created with the hosted
+    /// default 0x90A on first use, e.g. by the float formatter).
+    fn ensure_at_pct_slot(&mut self) -> Result<usize> {
+        self.ensure_global_num_slot("@%")
     }
 
     /// Allocates the ASM cave (64 KiB of .data) on first use and
@@ -5789,7 +6320,7 @@ impl Compiler {
             Expr::Call(name, args) if name.eq_ignore_ascii_case("STR$") && args.len() == 1 => {
                 if self.is_float_expr(&args[0]) {
                     self.emit_expr_fp(&args[0], 0)?;
-                    self.emit_float_to_string()?;
+                    self.emit_float_to_string(true)?;
                 } else {
                     self.emit_expr(&args[0], 0)?;
                     self.emit_int_to_string()?;
@@ -8260,6 +8791,9 @@ fn compile_native_program_inner(
             c.data.extend_from_slice(&vec![0; pad]);
             let offset = c.data.len();
             c.data.extend_from_slice(&vec![0; cell]);
+            if key == "@%" {
+                native_write_data_slot(&mut c.data, offset, 0x90A, cell);
+            }
             c.global_num_slots.insert(key.clone(), offset);
         }
         let mut str_offsets: Vec<usize> = Vec::new();
