@@ -8,18 +8,27 @@ fn compile(expr: &str, mode: ArmMode) -> Vec<u8> {
 
 #[test]
 fn arm64_mov_and_ret_encoding() {
+    // A numeric literal is a float in the native model:
+    // adr/ldr d0, fcvtzs, asr (sign extend), ret.
     assert_eq!(
         compile("42", ArmMode::Arm64),
-        [0x40, 0x05, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6]
+        [
+            0x0C, 0x00, 0x00, 0x10, 0x80, 0x01, 0x40, 0xFD, 0x00, 0x00, 0x78, 0x9E, 0x0B, 0xFC,
+            0x7F, 0x93, 0xC0, 0x03, 0x5F, 0xD6
+        ]
     );
 }
 
 #[test]
 fn arm32_movw_and_bx_encoding() {
+    // Float literal: movw/movt r12 (unpatched placeholder), vldr d0,
+    // ... conversion ..., bx lr.
+    let bytes = compile("42", ArmMode::Arm32);
     assert_eq!(
-        compile("42", ArmMode::Arm32),
-        [0x2A, 0x00, 0x00, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1]
+        &bytes[0..12],
+        &[0x00, 0xC0, 0x00, 0xE3, 0x00, 0xC0, 0x40, 0xE3, 0x00, 0x0B, 0x9C, 0xED]
     );
+    assert_eq!(&bytes[bytes.len() - 4..], &[0x1E, 0xFF, 0x2F, 0xE1]);
 }
 
 #[test]
@@ -30,8 +39,8 @@ fn arm_codegen_compiles_arithmetic_expression() {
         .unwrap()
         .asm
         .join("\n");
-    assert!(asm.contains("mul x1, x1, x2"));
-    assert!(asm.contains("add x0, x0, x1"));
+    assert!(asm.contains("fMul d8, d8, d9"));
+    assert!(asm.contains("fAdd d0, d0, d8"));
 }
 
 #[test]
@@ -45,7 +54,7 @@ fn arm_compiles_numeric_assignments() {
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     assert!(code.asm.iter().any(|line| line.contains("str x0, [x12]")));
     assert!(code.asm.iter().any(|line| line.contains("ldr x0, [x12]")));
-    assert!(code.asm.iter().any(|line| line.contains("mul")));
+    assert!(code.asm.iter().any(|line| line.contains("fMul")));
     assert!(code.asm.iter().any(|line| line.contains("ret")));
 }
 
@@ -63,7 +72,7 @@ fn arm64_compiles_inline_if() {
     let source = "10 X=1\n20 IF X=1 THEN Y=2 ELSE Y=3\n30 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("cmp x0, x1"));
+    assert!(asm.contains("fcmp d0, d8"));
     assert!(asm.contains("L"));
     assert!(asm.contains("ret"));
 }
@@ -73,7 +82,7 @@ fn arm32_compiles_inline_if() {
     let source = "10 X=1\n20 IF X=1 THEN Y=2 ELSE Y=3\n30 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("cmp r0, r1"));
+    assert!(asm.contains("vcmp.f64 d0, d8"));
     assert!(asm.contains("bx lr"));
 }
 
@@ -82,7 +91,7 @@ fn arm64_compiles_for_loop() {
     let source = "10 X=0\n20 FOR I=1 TO 3\n30 X=X+I\n40 NEXT I\n50 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("cmp x0, x1"));
+    assert!(asm.contains("fcmp d0, d8"));
     assert!(asm.contains("b."));
     assert!(asm.contains("ret"));
 }
@@ -92,7 +101,7 @@ fn arm64_compiles_block_if() {
     let source = "10 X=1\n20 IF X=1 THEN\n30 Y=2\n40 ELSE\n50 Y=3\n60 ENDIF\n70 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("cmp x0, x1"));
+    assert!(asm.contains("fcmp"));
     assert!(asm.contains("L"));
 }
 
@@ -101,7 +110,7 @@ fn arm64_compiles_while_and_repeat() {
     let source =
         "10 X=0\n20 WHILE X<2\n30 X=X+1\n40 ENDWHILE\n50 REPEAT\n60 X=X-1\n70 UNTIL X=0\n80 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
-    assert!(code.asm.iter().any(|line| line.starts_with("cmp")));
+    assert!(code.asm.iter().any(|line| line.contains("fcmp")));
     assert!(code.asm.iter().any(|line| line.contains("b.")));
 }
 
@@ -111,7 +120,7 @@ fn arm64_compiles_native_function_call() {
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
     assert!(asm.contains("bl L"));
-    assert!(asm.contains("add x0, x0, x1"));
+    assert!(asm.contains("fAdd d0, d0, d8"));
     assert!(asm.matches("ret").count() >= 2);
 }
 
@@ -121,7 +130,7 @@ fn arm32_compiles_native_function_call() {
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
     assert!(asm.contains("bl L"));
-    assert!(asm.contains("add r0, r0, r1"));
+    assert!(asm.contains("vAdd.f64 d0, d0, d8"));
 }
 
 #[test]
@@ -171,8 +180,8 @@ fn arm64_compiles_native_array() {
     let source = "10 DIM A(2)\n20 A(1)=42\n30 X=A(1)\n40 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("str x0, [x2]"));
-    assert!(asm.contains("ldr x0, [x2]"));
+    assert!(asm.contains("str x9, [x2]"));
+    assert!(asm.contains("ldr x9, [x2]"));
 }
 
 #[test]
@@ -180,8 +189,8 @@ fn arm32_compiles_native_array() {
     let source = "10 DIM A(2)\n20 A(1)=42\n30 X=A(1)\n40 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("str r0, [r2]"));
-    assert!(asm.contains("ldr r0, [r2]"));
+    assert!(asm.contains("str r9, [r2]"));
+    assert!(asm.contains("ldr r9, [r2]"));
 }
 
 #[test]
@@ -190,8 +199,8 @@ fn arm64_compiles_2d_array() {
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
     assert!(asm.contains("mul"));
-    assert!(asm.contains("str x0, [x2]"));
-    assert!(asm.contains("ldr x0, [x2]"));
+    assert!(asm.contains("str x9, [x2]"));
+    assert!(asm.contains("ldr x9, [x2]"));
 }
 
 #[test]
@@ -200,7 +209,7 @@ fn arm32_compiles_2d_array() {
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
     assert!(asm.contains("mul"));
-    assert!(asm.contains("str r0, [r2]"));
+    assert!(asm.contains("str r9, [r2]"));
 }
 
 #[test]
@@ -262,7 +271,8 @@ fn arm32_compiles_native_numeric_print() {
         sophie_basic::arm::compile_program("10 PRINT 42\n20 PRINT -7\n30 END\n", ArmMode::Arm32)
             .unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("udiv r1, r0, r3"));
+    // Float fast path uses the Arm32 i64 printer (pair division).
+    assert!(asm.contains("udiv r9, r8, r12"));
     assert!(asm.contains("svc #0"));
 }
 
@@ -430,8 +440,8 @@ fn arm32_compiles_native_str() {
     let source = "10 X=-42\n20 PRINT STR$(X)\n30 A$=STR$(X+1)\n40 PRINT A$\n50 IF STR$(X)=\"-42\" THEN PRINT \"MATCH\"\n60 IF STR$(X)=STR$(X) THEN PRINT \"SAME\"\n70 DEF PROC P(S$)\n80 PRINT S$\n90 ENDPROC\n100 PROC P(STR$(X))\n110 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("udiv r1, r0, r3"));
-    assert!(asm.contains("mls r2, r1, r3, r0"));
+    assert!(asm.contains("udiv r9, r8, r12"));
+    assert!(asm.contains("mls r3, r9, r12, r8"));
     assert!(asm.contains("cmp r9, r2"));
     assert!(asm.contains("svc #0"));
 }
@@ -450,9 +460,9 @@ fn arm32_compiles_native_val() {
     let source = "10 A$=\" -42 \"\n20 X=VAL(A$)\n30 PRINT X\n40 PRINT VAL(STR$(X))\n50 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("ldrb r3, [r1]"));
-    assert!(asm.contains("mul r5, r5, r6"));
-    assert!(asm.contains("rsb r5, r5, #0"));
+    assert!(asm.contains("ldrb r6, [r3]"));
+    assert!(asm.contains("vMul.f64"));
+    assert!(asm.contains("vneg.f64"));
 }
 
 #[test]
@@ -460,9 +470,9 @@ fn arm64_compiles_native_val() {
     let source = "10 A$=\" -42 \"\n20 X=VAL(A$)\n30 PRINT X\n40 PRINT VAL(STR$(X))\n50 END\n";
     let code = sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
     let asm = code.asm.join("\n");
-    assert!(asm.contains("ldrb w3, [x1]"));
-    assert!(asm.contains("mul x5, x5, x6"));
-    assert!(asm.contains("neg x5, x5"));
+    assert!(asm.contains("ldrb w6, [x3]"));
+    assert!(asm.contains("fMul"));
+    assert!(asm.contains("fneg"));
 }
 
 #[test]
@@ -643,9 +653,11 @@ fn arm64_reclaims_print_only_allocated_outputs() {
 
 #[test]
 fn arm32_integer_min_str_uses_literal_without_negation_overflow() {
-    let code =
-        sophie_basic::arm::compile_program("10 PRINT STR$(-2147483648)\n20 END\n", ArmMode::Arm32)
-            .unwrap();
+    let code = sophie_basic::arm::compile_program(
+        "10 X%=-2147483648\n20 PRINT STR$(X%)\n30 END\n",
+        ArmMode::Arm32,
+    )
+    .unwrap();
     let needle = b"-2147483648";
     assert!(code.bytes.windows(needle.len()).any(|w| w == needle));
 }
@@ -1116,14 +1128,14 @@ fn arm_compiles_on_error_local_and_restore_error() {
 #[test]
 fn arm64_compiles_pow_and_int() {
     let source =
-        "10 PRINT 2^10;2^0;0^5;(-3)^3;INT(42);INT(-7)\n20 X=3\n30 PRINT X^4;2^(1+2)\n40 END\n";
+        "10 PRINT 2^10;2^0;0^5;(-3)^3;INT(42);INT(-7)\n20 X%=3\n30 PRINT X%^4;2^(1+2)\n40 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm64).unwrap();
 }
 
 #[test]
 fn arm32_compiles_pow_and_int() {
     let source =
-        "10 PRINT 2^10;2^0;0^5;(-3)^3;INT(42);INT(-7)\n20 X=3\n30 PRINT X^4;2^(1+2)\n40 END\n";
+        "10 PRINT 2^10;2^0;0^5;(-3)^3;INT(42);INT(-7)\n20 X%=3\n30 PRINT X%^4;2^(1+2)\n40 END\n";
     sophie_basic::arm::compile_program(source, ArmMode::Arm32).unwrap();
 }
 
@@ -1349,6 +1361,80 @@ fn arm_compiles_line_input_forms() {
         ArmMode::Arm64
     )
     .is_err());
+}
+
+#[test]
+fn arm_compiles_float_arithmetic_for_arrays_fns_and_loops() {
+    // Plain numeric variables/arrays/params are f64 cells; % stay int.
+    let source = "10 X=1.5\n20 PRINT X;X*2;X+0.25;1/3;22/7;PI;SQR(2);INT(-1.5)\n30 FOR I=0.5 TO 2\n40 PRINT I\n50 NEXT\n60 DIM A(2)\n70 A(0)=1.5\n80 A(1)=2.5\n90 PRINT A(0)+A(1)\n100 PRINT FNf(1.5)\n110 PROCp(1.5)\n120 END\n130 DEF FNf(X)\n140 =X*2\n150 ENDFUNCTION\n160 DEF PROCp(X)\n170 PRINT X*2\n180 ENDPROC\n";
+    for mode in [ArmMode::Arm64, ArmMode::Arm32] {
+        sophie_basic::arm::compile_program(source, mode).unwrap();
+        sophie_basic::arm::compile_program_baremetal_elf(source, mode).unwrap();
+    }
+    let asm64 = sophie_basic::arm::compile_program(source, ArmMode::Arm64)
+        .unwrap()
+        .asm
+        .join("\n");
+    assert!(asm64.contains("fMul"), "{asm64}");
+    assert!(asm64.contains("frintm d"), "{asm64}");
+    let asm32 = sophie_basic::arm::compile_program(source, ArmMode::Arm32)
+        .unwrap()
+        .asm
+        .join("\n");
+    assert!(asm32.contains("vMul.f64"), "{asm32}");
+    assert!(asm32.contains("vmrs r12, fpscr"), "{asm32}");
+}
+
+#[test]
+fn arm_rejects_float_trig_exp_log_and_pow() {
+    // Deferred float builtins are explicit compile errors.
+    for name in ["SIN", "COS", "TAN", "ATN", "EXP", "LN", "LOG", "ACS", "ASN"] {
+        let source = format!("10 PRINT {name}(1)\n20 END\n");
+        let err = sophie_basic::arm::compile_program(&source, ArmMode::Arm64).unwrap_err();
+        assert!(err.message.contains("not native yet"), "{name}: {err:?}");
+        assert!(sophie_basic::arm::compile_program(&source, ArmMode::Arm32).is_err());
+    }
+    // Float ^ is deferred, but integer ^ (literals/% vars) compiles.
+    assert!(
+        sophie_basic::arm::compile_program("10 PRINT 2.5^2\n20 END\n", ArmMode::Arm64).is_err()
+    );
+    assert!(
+        sophie_basic::arm::compile_program("10 X=3\n20 PRINT X^4\n30 END\n", ArmMode::Arm64)
+            .is_err()
+    );
+    sophie_basic::arm::compile_program("10 PRINT 2^10\n20 END\n", ArmMode::Arm64).unwrap();
+    sophie_basic::arm::compile_program("10 A%=2\n20 PRINT A%^10\n30 END\n", ArmMode::Arm32)
+        .unwrap();
+}
+
+#[test]
+fn arm_rejects_float_data_datums() {
+    let err =
+        sophie_basic::arm::compile_program("10 DATA 1.5\n20 READ X\n30 END\n", ArmMode::Arm64)
+            .unwrap_err();
+    assert!(
+        err.message.contains("DATA numeric values must be integers"),
+        "{err:?}"
+    );
+    assert!(
+        sophie_basic::arm::compile_program("10 DATA 1.5\n20 READ X\n30 END\n", ArmMode::Arm32)
+            .is_err()
+    );
+    // Integer DATA read into a plain (float) variable still compiles.
+    sophie_basic::arm::compile_program(
+        "10 DATA 3\n20 READ X\n30 PRINT X\n40 END\n",
+        ArmMode::Arm64,
+    )
+    .unwrap();
+}
+
+#[test]
+fn arm_compiles_float_print_str_and_val() {
+    let source = "10 X=VAL(\"2.5\")\n20 PRINT X;X+1;STR$(X);VAL(\"12abc\")\n30 PRINT 1E20;1E-5;-0.001\n40 END\n";
+    for mode in [ArmMode::Arm64, ArmMode::Arm32] {
+        sophie_basic::arm::compile_program(source, mode).unwrap();
+        sophie_basic::arm::compile_program_baremetal_elf(source, mode).unwrap();
+    }
 }
 
 #[test]

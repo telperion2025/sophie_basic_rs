@@ -65,6 +65,12 @@ pub fn compile_numeric(expr: &Expr, mode: ArmMode) -> Result<Emitted> {
         error_handler_prev: None,
         asm_cave_offset: None,
         data_addr_fixups: Vec::new(),
+        fp_consts: HashMap::new(),
+        fp_temp_cursor: 0,
+        float_fns: std::collections::HashSet::new(),
+        fn_params: HashMap::new(),
+        proc_params: HashMap::new(),
+        current_fn_float: false,
         current_line: 0,
         rng_state_offset: None,
         baremetal: false,
@@ -99,6 +105,7 @@ struct ArraySlot {
     stride: usize,
     len: usize, // total reserved scalar slots per element-set; used for whole-array SWAP
     data_offset: Option<usize>, // .data byte offset for shared top-level arrays
+    is_float: bool, // plain numeric array (f64 elements)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,7 +153,13 @@ struct Compiler {
     error_handler: Option<Vec<Stmt>>,  // compile-time ON ERROR handler statements
     error_handler_prev: Option<Vec<Stmt>>, // previous handler for RESTORE ERROR
     asm_cave_offset: Option<usize>,    // .data offset of the ASM (P%) cave
-    data_addr_fixups: Vec<(usize, usize)>, // (slot data offset, target data offset)
+    data_addr_fixups: Vec<(usize, usize, bool)>, // (slot data offset, target data offset, as f64)
+    fp_consts: HashMap<u64, usize>,    // f64 bits -> .data offset (constant pool)
+    fp_temp_cursor: usize,             // next free FP temp register (d8..d15 pool)
+    float_fns: std::collections::HashSet<String>, // DEF FN names returning float
+    fn_params: HashMap<String, Vec<String>>, // DEF FN name -> param names (bare)
+    proc_params: HashMap<String, Vec<String>>, // DEF PROC name -> param names (bare)
+    current_fn_float: bool,            // compiling a float-returning FN body
     current_line: u32,                 // line being compiled (for ERL)
     rng_state_offset: Option<usize>,   // .data offset of the 64-bit RND state
     baremetal: bool,                   // emit UART/semihosting instead of Linux syscalls
@@ -160,9 +173,1191 @@ impl Compiler {
         self.asm.push(text.into());
     }
 
+    // ---- Floating point helpers (hardware FP on both native
+    // targets: AArch64 FP registers, ARMv7ve VFPv4 double regs).
+    // FP temps are d8..d15 allocated LIFO via fp_temp_cursor;
+    // conversions clobber GP r9-r11 and FP scratch regs from
+    // fp_scratches_except (never live temps or the destination).
+
+    fn fp_const_offset(&mut self, value: f64) -> usize {
+        let bits = value.to_bits();
+        if let Some(offset) = self.fp_consts.get(&bits).copied() {
+            return offset;
+        }
+        while !self.data.len().is_multiple_of(8) {
+            self.data.push(0);
+        }
+        let offset = self.data.len();
+        self.data.extend_from_slice(&bits.to_le_bytes());
+        self.fp_consts.insert(bits, offset);
+        offset
+    }
+
+    fn emit_fp_load_const(&mut self, dreg: u32, value: f64) -> Result<()> {
+        let offset = self.fp_const_offset(value);
+        self.emit_adr(12, offset);
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xFD40_0000 | (12 << 5) | dreg,
+                format!("ldr d{}, [x12]", dreg),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xED90_0B00 | (12 << 16) | ((dreg & 0xF) << 12) | ((dreg >> 4) << 22),
+                format!("vldr d{}, [r12]", dreg),
+            ),
+        }
+        Ok(())
+    }
+
+    fn emit_fmov_gp_fp(&mut self, dreg: u32, lo: u32, hi: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x9E67_0000 | (lo << 5) | dreg,
+                format!("fmov d{}, x{}", dreg, lo),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xEC40_0B10 | (hi << 16) | (lo << 12) | (dreg & 0xF) | ((dreg >> 4) << 5),
+                format!("vmov d{}, r{}, r{}", dreg, lo, hi),
+            ),
+        }
+        Ok(())
+    }
+
+    fn emit_fmov_fp_gp(&mut self, lo: u32, hi: u32, dreg: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x9E66_0000 | (dreg << 5) | lo,
+                format!("fmov x{}, d{}", lo, dreg),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xEC50_0B10 | (hi << 16) | (lo << 12) | (dreg & 0xF) | ((dreg >> 4) << 5),
+                format!("vmov r{}, r{}, d{}", lo, hi, dreg),
+            ),
+        }
+        Ok(())
+    }
+
+    fn emit_fp_binop(&mut self, op: BinOp, rd: u32, rn: u32, rm: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => {
+                let base = match op {
+                    BinOp::Mul => 0x1E60_0800,
+                    BinOp::Div => 0x1E60_1800,
+                    BinOp::Add => 0x1E60_2800,
+                    BinOp::Sub => 0x1E60_3800,
+                    _ => return Err(BasicError::new("ARM compiler: bad FP operator")),
+                };
+                self.emit_word(
+                    base | (rm << 16) | (rn << 5) | rd,
+                    format!("f{:?} d{}, d{}, d{}", op, rd, rn, rm),
+                );
+            }
+            ArmMode::Arm32 => {
+                let base = match op {
+                    BinOp::Mul => 0xEE20_0B00,
+                    BinOp::Div => 0xEE80_0B00,
+                    BinOp::Add => 0xEE30_0B00,
+                    BinOp::Sub => 0xEE30_0B40,
+                    _ => return Err(BasicError::new("ARM compiler: bad FP operator")),
+                };
+                self.emit_word(
+                    base | ((rn & 0xF) << 16)
+                        | ((rn >> 4) << 7)
+                        | ((rd & 0xF) << 12)
+                        | ((rd >> 4) << 22)
+                        | (rm & 0xF)
+                        | ((rm >> 4) << 5),
+                    format!("v{:?}.f64 d{}, d{}, d{}", op, rd, rn, rm),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// kind: 0 = negate, 1 = abs, 2 = sqrt.
+    fn emit_fp_unary(&mut self, kind: u8, rd: u32, rn: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => {
+                let base = match kind {
+                    0 => 0x1E61_4000,
+                    1 => 0x1E60_C000,
+                    _ => 0x1E61_C000,
+                };
+                let name = ["fneg", "fabs", "fsqrt"][kind as usize];
+                self.emit_word(base | (rn << 5) | rd, format!("{} d{}, d{}", name, rd, rn));
+            }
+            ArmMode::Arm32 => {
+                let base = match kind {
+                    0 => 0xEEB1_0B40,
+                    1 => 0xEEB0_0BC0,
+                    _ => 0xEEB1_0BC0,
+                };
+                let name = ["vneg", "vabs", "vsqrt"][kind as usize];
+                self.emit_word(
+                    base | (rn & 0xF) | ((rn >> 4) << 5) | ((rd & 0xF) << 12) | ((rd >> 4) << 22),
+                    format!("{}.f64 d{}, d{}", name, rd, rn),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_fp_cmp(&mut self, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x1E60_2000 | (rm << 16) | (rn << 5),
+                format!("fcmp d{}, d{}", rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xEEB4_0B40
+                    | ((rn & 0xF) << 12)
+                    | ((rn >> 4) << 22)
+                    | (rm & 0xF)
+                    | ((rm >> 4) << 5),
+                format!("vcmp.f64 d{}, d{}", rn, rm),
+            ),
+        }
+    }
+
+    /// Branches on the FP flags set by the immediately preceding
+    /// emit_fp_cmp. On Arm64 FCMP sets NZCV directly; on Arm32 the
+    /// flags live in FPSCR (CPSR is not reliably updated), so read
+    /// the FPSCR nibble into r12 and branch on GP compares.
+    /// Nibble encodings: GT=2, EQ=6, UN=7, LT=8.
+    fn emit_fp_bcond(&mut self, op: BinOp, label: usize, branch_if_true: bool) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => {
+                let cond = match op {
+                    BinOp::Eq => 0,
+                    BinOp::Ne => 1,
+                    BinOp::Lt => 0xB,
+                    BinOp::Le => 0xD,
+                    BinOp::Gt => 0xC,
+                    BinOp::Ge => 0xA,
+                    _ => return Err(BasicError::new("ARM compiler: bad FP comparison")),
+                };
+                let cond = if branch_if_true { cond } else { cond ^ 1 };
+                self.emit_bcond_label(cond, label);
+                Ok(())
+            }
+            ArmMode::Arm32 => {
+                self.emit_word(0xEEF1_0A10 | (12 << 12), "vmrs r12, fpscr");
+                self.emit_word(
+                    0xE1A0_0000 | (28 << 7) | (1 << 5) | (12 << 12) | 12,
+                    "lsr r12, r12, #28",
+                );
+                let cmp_eq = |c: &mut Compiler, nibble: u32| c.emit_cmp_imm(12, nibble);
+                match (op, branch_if_true) {
+                    (BinOp::Eq, true) | (BinOp::Ne, false) => {
+                        cmp_eq(self, 6);
+                        self.emit_bcond_label(0, label); // eq
+                    }
+                    (BinOp::Eq, false) | (BinOp::Ne, true) => {
+                        cmp_eq(self, 6);
+                        self.emit_bcond_label(1, label); // ne
+                    }
+                    (BinOp::Lt, true) => {
+                        cmp_eq(self, 8);
+                        self.emit_bcond_label(0, label);
+                    }
+                    (BinOp::Lt, false) => {
+                        cmp_eq(self, 8);
+                        self.emit_bcond_label(1, label);
+                    }
+                    (BinOp::Gt, true) => {
+                        cmp_eq(self, 2);
+                        self.emit_bcond_label(0, label);
+                    }
+                    (BinOp::Gt, false) => {
+                        cmp_eq(self, 2);
+                        self.emit_bcond_label(1, label);
+                    }
+                    (BinOp::Le, true) => {
+                        cmp_eq(self, 8);
+                        self.emit_bcond_label(0, label);
+                        cmp_eq(self, 6);
+                        self.emit_bcond_label(0, label);
+                    }
+                    (BinOp::Le, false) => {
+                        let skip = self.new_label();
+                        cmp_eq(self, 8);
+                        self.emit_bcond_label(0, skip);
+                        cmp_eq(self, 6);
+                        self.emit_bcond_label(0, skip);
+                        self.emit_branch(label);
+                        self.place_label(skip);
+                    }
+                    (BinOp::Ge, true) => {
+                        cmp_eq(self, 2);
+                        self.emit_bcond_label(0, label);
+                        cmp_eq(self, 6);
+                        self.emit_bcond_label(0, label);
+                    }
+                    (BinOp::Ge, false) => {
+                        let skip = self.new_label();
+                        cmp_eq(self, 2);
+                        self.emit_bcond_label(0, skip);
+                        cmp_eq(self, 6);
+                        self.emit_bcond_label(0, skip);
+                        self.emit_branch(label);
+                        self.place_label(skip);
+                    }
+                    _ => return Err(BasicError::new("ARM compiler: bad FP comparison")),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn fp_temp_alloc(&mut self) -> Result<u32> {
+        if self.fp_temp_cursor >= 8 {
+            return Err(BasicError::new("ARM compiler: float expression too deep"));
+        }
+        let reg = 8 + self.fp_temp_cursor as u32;
+        self.fp_temp_cursor += 1;
+        Ok(reg)
+    }
+
+    fn fp_temp_free(&mut self) {
+        self.fp_temp_cursor = self.fp_temp_cursor.saturating_sub(1);
+    }
+
+    /// Two FP scratch regs (from d15 down) that are neither `dst`
+    /// nor live pool temps.
+    fn fp_scratches_except(&self, dst: u32) -> Result<(u32, u32)> {
+        let live_start = 8u32;
+        let live_end = 8 + self.fp_temp_cursor as u32;
+        let mut found: Vec<u32> = Vec::new();
+        for cand in [15u32, 14, 13, 12, 11, 10, 9, 8] {
+            if cand != dst && !(live_start..live_end).contains(&cand) {
+                found.push(cand);
+                if found.len() == 2 {
+                    break;
+                }
+            }
+        }
+        match (found.first(), found.get(1)) {
+            (Some(a), Some(b)) => Ok((*a, *b)),
+            _ => Err(BasicError::new("ARM compiler: float expression too deep")),
+        }
+    }
+
+    // Arm32 single-precision transfer/convert helpers (s-regs).
+    fn emit_vmov_s_gp(&mut self, sn: u32, rt: u32) {
+        self.emit_word(
+            0xEE00_0A10 | ((sn >> 1) << 16) | ((sn & 1) << 7) | (rt << 12),
+            format!("vmov s{}, r{}", sn, rt),
+        );
+    }
+
+    fn emit_vmov_gp_s(&mut self, rt: u32, sn: u32) {
+        self.emit_word(
+            0xEE10_0A10 | ((sn >> 1) << 16) | ((sn & 1) << 7) | (rt << 12),
+            format!("vmov r{}, s{}", rt, sn),
+        );
+    }
+
+    fn emit_vcvt_f64_u32(&mut self, d: u32, sn: u32) {
+        self.emit_word(
+            0xEEB8_0B40
+                | ((d & 0xF) << 12)
+                | ((d >> 4) << 22)
+                | ((sn >> 1) & 0xF)
+                | ((sn & 1) << 5),
+            format!("vcvt.f64.u32 d{}, s{}", d, sn),
+        );
+    }
+
+    fn emit_vcvt_f64_s32(&mut self, d: u32, sn: u32) {
+        self.emit_word(
+            0xEEB8_0BC0
+                | ((d & 0xF) << 12)
+                | ((d >> 4) << 22)
+                | ((sn >> 1) & 0xF)
+                | ((sn & 1) << 5),
+            format!("vcvt.f64.s32 d{}, s{}", d, sn),
+        );
+    }
+
+    fn emit_vcvt_s32_f64(&mut self, sn: u32, d: u32) {
+        self.emit_word(
+            0xEEBD_0BC0 | (d & 0xF) | ((d >> 4) << 5) | ((sn >> 1) << 12) | ((sn & 1) << 22),
+            format!("vcvt.s32.f64 s{}, d{}", sn, d),
+        );
+    }
+
+    fn emit_vcvt_u32_f64(&mut self, sn: u32, d: u32) {
+        self.emit_word(
+            0xEEBC_0BC0 | (d & 0xF) | ((d >> 4) << 5) | ((sn >> 1) << 12) | ((sn & 1) << 22),
+            format!("vcvt.u32.f64 s{}, d{}", sn, d),
+        );
+    }
+
+    /// Signed i64 in GP reg pair (lo,hi) -> FP dreg. Arm32 clobbers
+    /// GP r10/r11 and FP scratch regs, negates the pair in place
+    /// (lo/hi contents are destroyed for negative inputs); lo/hi
+    /// must not be r10/r11.
+    fn emit_conv_int_to_fp(&mut self, dreg: u32, lo: u32, hi: u32) -> Result<()> {
+        // Arm32 sequence uses r10/r11, so shuffle pair inputs out
+        // of those registers first if needed.
+        let (mut lo, mut hi) = (lo, hi);
+        if self.mode == ArmMode::Arm32 && (lo == 10 || lo == 11 || hi == 10 || hi == 11) {
+            if lo == 3 || lo == 10 || lo == 11 {
+                self.emit_move(2, lo)?;
+                lo = 2;
+            }
+            if hi == 10 || hi == 11 {
+                self.emit_move(3, hi)?;
+                hi = 3;
+            }
+        }
+        debug_assert!(
+            self.mode == ArmMode::Arm64 || (lo != 10 && lo != 11 && hi != 10 && hi != 11)
+        );
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(
+                    0x9E62_0000 | (lo << 5) | dreg,
+                    format!("scvtf d{}, x{}", dreg, lo),
+                );
+                Ok(())
+            }
+            ArmMode::Arm32 => {
+                let (tmp, _other) = self.fp_scratches_except(dreg)?;
+                let stmp = tmp * 2;
+                let neg_label = self.new_label();
+                let is_pos = self.new_label();
+                let done = self.new_label();
+                // Sign check on hi word; negate pair if negative.
+                self.emit_cmp_imm(hi, 0);
+                self.emit_bcond_label(0xB, neg_label); // lt
+                self.emit_imm(11, 0)?;
+                self.emit_branch(is_pos);
+                self.place_label(neg_label);
+                self.emit_imm(11, 1)?;
+                self.emit_imm(10, 0)?;
+                self.emit_word(
+                    0xE050_0000 | (10 << 16) | (lo << 12) | lo,
+                    format!("subs r{}, r10, r{}", lo, lo),
+                );
+                self.emit_word(
+                    0xE0C0_0000 | (10 << 16) | (hi << 12) | hi,
+                    format!("sbc r{}, r10, r{}", hi, hi),
+                );
+                self.place_label(is_pos);
+                // dreg = u32(hi) as f64
+                self.emit_vmov_s_gp(stmp, hi);
+                self.emit_vcvt_f64_u32(dreg, stmp);
+                // dreg *= 2^32; dreg += u32(lo)
+                self.emit_fp_load_const(tmp, 4294967296.0)?;
+                self.emit_fp_binop(BinOp::Mul, dreg, dreg, tmp)?;
+                self.emit_vmov_s_gp(stmp, lo);
+                self.emit_vcvt_f64_u32(tmp, stmp);
+                self.emit_fp_binop(BinOp::Add, dreg, dreg, tmp)?;
+                self.emit_cmp_imm(11, 0);
+                self.emit_bcond_label(0, done);
+                self.emit_fp_unary(0, dreg, dreg)?;
+                self.place_label(done);
+                Ok(())
+            }
+        }
+    }
+
+    /// FP dreg -> signed i64 in GP pair (lo,hi), truncating toward
+    /// zero and saturating (matching Rust `as` conversion).
+    fn emit_conv_fp_to_int(&mut self, lo: u32, hi: u32, dreg: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(
+                    0x9E78_0000 | (dreg << 5) | lo,
+                    format!("fcvtzs x{}, d{}", lo, dreg),
+                );
+                self.emit_word(
+                    0x937F_FC00 | (lo << 5) | hi,
+                    format!("asr x{}, x{}, #63", hi, lo),
+                );
+                Ok(())
+            }
+            ArmMode::Arm32 => {
+                let (a, b) = self.fp_scratches_except(dreg)?;
+                let stmp = b * 2;
+                let saturate = self.new_label();
+                let lo_pos = self.new_label();
+                let done = self.new_label();
+                // |x| >= 2^63 saturates.
+                self.emit_fp_unary(1, a, dreg)?;
+                self.emit_fp_load_const(b, 9223372036854775808.0)?;
+                self.emit_fp_cmp(a, b);
+                self.emit_fp_bcond(BinOp::Ge, saturate, true)?; // ge
+                                                                // hi = trunc(x * 2^-32) as s32
+                self.emit_fp_load_const(b, 1.0 / 4294967296.0)?;
+                self.emit_fp_binop(BinOp::Mul, a, dreg, b)?;
+                self.emit_vcvt_s32_f64(stmp, a);
+                self.emit_vmov_gp_s(hi, stmp);
+                // rem = x - hi*2^32
+                self.emit_vmov_s_gp(stmp, hi);
+                self.emit_vcvt_f64_s32(a, stmp);
+                self.emit_fp_load_const(b, 4294967296.0)?;
+                self.emit_fp_binop(BinOp::Mul, a, a, b)?;
+                self.emit_fp_binop(BinOp::Sub, a, dreg, a)?;
+                // lo = trunc(rem): u32 path for rem >= 0, s32 otherwise
+                self.emit_fp_load_const(b, 0.0)?;
+                self.emit_fp_cmp(a, b);
+                self.emit_fp_bcond(BinOp::Ge, lo_pos, true)?; // ge
+                self.emit_vcvt_s32_f64(stmp, a);
+                self.emit_vmov_gp_s(lo, stmp);
+                // lo_signed < 0: i64 = hi*2^32 + lo_signed needs hi-1
+                // (but trunc(rem)==0 for -1<rem<0 needs no adjustment).
+                self.emit_cmp_imm(lo, 0);
+                self.emit_bcond_label(0, done); // eq => no adjust
+                self.emit_sub_imm(hi, hi, 1)?;
+                self.emit_branch(done);
+                self.place_label(lo_pos);
+                self.emit_vcvt_u32_f64(stmp, a);
+                self.emit_vmov_gp_s(lo, stmp);
+                self.emit_branch(done);
+                self.place_label(saturate);
+                self.emit_fp_load_const(b, 0.0)?;
+                self.emit_fp_cmp(dreg, b);
+                let pos_sat = self.new_label();
+                self.emit_fp_bcond(BinOp::Ge, pos_sat, true)?; // ge => positive
+                self.emit_imm(hi, -2147483648)?;
+                self.emit_imm(lo, 0)?;
+                self.emit_branch(done);
+                self.place_label(pos_sat);
+                self.emit_imm(hi, 2147483647)?;
+                self.emit_imm(lo, 0)?;
+                self.place_label(done);
+                Ok(())
+            }
+        }
+    }
+
+    /// dreg = floor(dreg).
+    fn emit_fp_floor(&mut self, dreg: u32) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => {
+                self.emit_word(
+                    0x1E65_4000 | (dreg << 5) | dreg,
+                    format!("frintm d{}, d{}", dreg, dreg),
+                );
+                Ok(())
+            }
+            ArmMode::Arm32 => {
+                let (a, b) = self.fp_scratches_except(dreg)?;
+                let done = self.new_label();
+                self.emit_fp_load_const(b, 0.0)?;
+                self.emit_fp_binop(BinOp::Add, a, dreg, b)?;
+                self.emit_conv_fp_to_int(9, 10, a)?;
+                self.emit_conv_int_to_fp(a, 9, 10)?;
+                self.emit_fp_cmp(a, dreg);
+                self.emit_fp_bcond(BinOp::Le, done, true)?; // le => already floored
+                self.emit_fp_load_const(b, 1.0)?;
+                self.emit_fp_binop(BinOp::Sub, a, a, b)?;
+                self.place_label(done);
+                self.emit_fp_load_const(b, 0.0)?;
+                self.emit_fp_binop(BinOp::Add, dreg, a, b)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Raises a runtime BASIC error: sets ERR/ERL/REPORT$ then
+    /// branches to the handler (or program end), as emit_error_stmt.
+    fn emit_raise_error(&mut self, message: &str, code: i64) -> Result<()> {
+        let err_off = self.error_cell(0);
+        let erl_off = self.error_cell(1);
+        let report_off = self.error_cell(2);
+        self.emit_imm(0, code)?;
+        self.emit_store_private_num(0, err_off)?;
+        self.emit_imm(0, self.current_line as i64)?;
+        self.emit_store_private_num(0, erl_off)?;
+        let offset = self.data.len();
+        self.data.extend_from_slice(message.as_bytes());
+        self.emit_adr(1, offset);
+        self.emit_imm(2, message.len() as i64)?;
+        self.emit_store_private_pair(1, 2, report_off)?;
+        self.emit_error_tail()
+    }
+
+    fn emit_error_tail(&mut self) -> Result<()> {
+        let active_off = self.error_cell(4);
+        if let Some(label) = self.return_label {
+            return self.emit_branch_default_return(label);
+        }
+        if let Some(done) = self.done_label {
+            self.emit_load_private_num(0, active_off)?;
+            self.emit_cmp_imm(0, 0);
+            self.emit_bcond_label(1, done); // ne => already in a handler
+        }
+        self.emit_imm(0, 1)?;
+        self.emit_store_private_num(0, active_off)?;
+        if let Some(handler) = self.error_handler.take() {
+            for stmt in &handler {
+                match stmt {
+                    Stmt::ProcCall {
+                        name,
+                        args,
+                        ret_args,
+                    } => compile_native_proc_call(self, name, args, ret_args)?,
+                    Stmt::Return | Stmt::ReturnValue(_) => {
+                        if let Some(done) = self.done_label {
+                            self.emit_branch(done);
+                        }
+                    }
+                    Stmt::Exit(kind)
+                        if matches!(
+                            kind.to_ascii_uppercase().as_str(),
+                            "PROC" | "FN" | "PROC/FN"
+                        ) =>
+                    {
+                        if let Some(done) = self.done_label {
+                            self.emit_branch(done);
+                        }
+                    }
+                    _ => compile_native_stmt(self, stmt)?,
+                }
+            }
+            self.error_handler = Some(handler);
+        }
+        if let Some(done) = self.done_label {
+            self.emit_branch(done);
+        }
+        Ok(())
+    }
+
+    /// Whether this expression's value is a float in the native
+    /// model: plain (non-%) variables and literals are float,
+    /// % variables are integers, strings are separate.
+    fn is_float_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(_) => true,
+            Expr::Var(name) => {
+                let upper = name.to_ascii_uppercase();
+                !matches!(upper.as_str(), "TRUE" | "FALSE" | "ERR" | "ERL" | "TIME")
+                    && !name.ends_with('%')
+                    && !name.ends_with('$')
+                    && !name.contains('.')
+            }
+            Expr::Unary(UnOp::Neg, inner) => self.is_float_expr(inner),
+            Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, left, right) => {
+                self.is_float_expr(left) || self.is_float_expr(right)
+            }
+            Expr::Binary(BinOp::Pow, left, right) => {
+                self.is_float_pow_operand(left) || self.is_float_pow_operand(right)
+            }
+            Expr::Call(name, _) => {
+                let upper = name.to_ascii_uppercase();
+                if upper == "PI" {
+                    return true;
+                }
+                if matches!(
+                    upper.as_str(),
+                    "ABS"
+                        | "SGN"
+                        | "INT"
+                        | "SQR"
+                        | "SIN"
+                        | "COS"
+                        | "TAN"
+                        | "ATN"
+                        | "EXP"
+                        | "LN"
+                        | "LOG"
+                        | "ROUND"
+                        | "DEG"
+                        | "RAD"
+                        | "ACS"
+                        | "ASN"
+                        | "VAL"
+                ) {
+                    return true;
+                }
+                if let Some(array) = self.arrays.get(&upper) {
+                    if array.is_float {
+                        return true;
+                    }
+                }
+                let key = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
+                self.float_fns.contains(&key)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a `^` operand must use the (deferred) float pow
+    /// path: plain variables, fractional literals, float division
+    /// and float-valued calls/FNs. Integral literals and % operands
+    /// keep the integer pow path, matching the pre-float compiler.
+    fn is_float_pow_operand(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(n) => n.fract() != 0.0,
+            Expr::Var(_) => self.is_float_expr(expr),
+            Expr::Unary(UnOp::Neg, inner) => self.is_float_pow_operand(inner),
+            Expr::Binary(BinOp::Div, _, _) => true,
+            Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Pow, left, right) => {
+                self.is_float_pow_operand(left) || self.is_float_pow_operand(right)
+            }
+            Expr::Call(name, args) => {
+                let upper = name.to_ascii_uppercase();
+                match upper.as_str() {
+                    // ABS/SGN of an integer operand stay integer.
+                    "ABS" | "SGN" => args.first().is_some_and(|a| self.is_float_pow_operand(a)),
+                    "PI" | "INT" | "SQR" | "SIN" | "COS" | "TAN" | "ATN" | "EXP" | "LN" | "LOG"
+                    | "ROUND" | "DEG" | "RAD" | "ACS" | "ASN" | "VAL" => true,
+                    _ => {
+                        if self.arrays.get(&upper).is_some_and(|array| array.is_float) {
+                            return true;
+                        }
+                        let key = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
+                        self.float_fns.contains(&key)
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Sign-extends the low 32 bits of GP `reg` (BBC % wraparound).
+    fn emit_wrap_i32(&mut self, reg: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x9340_7C00 | (reg << 5) | reg,
+                format!("sxtw x{}, w{}", reg, reg),
+            ),
+            // Arm32 registers are already 32 bits wide: the low
+            // 32 bits are the whole register, so wrapping is a no-op
+            // (an lsl/asr #16 pair would wrongly truncate to 16 bits).
+            ArmMode::Arm32 => {}
+        }
+    }
+
+    /// Loads a plain numeric variable's f64 bits into a GP pair
+    /// (hi ignored on Arm64). Resolution mirrors emit_load_var_num.
+    fn emit_load_var_bits(&mut self, lo: u32, hi: u32, name: &str) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_slots.get(&key).copied() {
+            return self.emit_load_private_bits(lo, hi, offset);
+        }
+        if let Some(slot) = self.slots.get(&key).copied() {
+            self.emit_load(lo, slot)?;
+            if self.mode == ArmMode::Arm32 {
+                self.emit_load(hi, slot + 1)?;
+            }
+            return Ok(());
+        }
+        if let Some(offset) = self.global_num_slots.get(&key).copied() {
+            return self.emit_load_private_bits(lo, hi, offset);
+        }
+        Err(BasicError::new(format!(
+            "ARM compiler: unknown variable {name}"
+        )))
+    }
+
+    fn emit_store_var_bits(&mut self, lo: u32, hi: u32, name: &str) -> Result<()> {
+        let key = name.to_ascii_uppercase();
+        if let Some(offset) = self.private_slots.get(&key).copied() {
+            return self.emit_store_private_bits(lo, hi, offset);
+        }
+        if let Some(slot) = self.slots.get(&key).copied() {
+            self.emit_store(lo, slot)?;
+            if self.mode == ArmMode::Arm32 {
+                self.emit_store(hi, slot + 1)?;
+            }
+            return Ok(());
+        }
+        if let Some(offset) = self.global_num_slots.get(&key).copied() {
+            return self.emit_store_private_bits(lo, hi, offset);
+        }
+        Err(BasicError::new("ARM compiler: variable"))
+    }
+
+    fn emit_load_private_bits(&mut self, lo: u32, hi: u32, offset: usize) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_load_private_num(lo, offset),
+            ArmMode::Arm32 => {
+                self.emit_adr(12, offset);
+                self.emit_load_base(lo, 12)?;
+                self.emit_add_imm(12, 12, 4)?;
+                self.emit_load_base(hi, 12)
+            }
+        }
+    }
+
+    fn emit_store_private_bits(&mut self, lo: u32, hi: u32, offset: usize) -> Result<()> {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_store_private_num(lo, offset),
+            ArmMode::Arm32 => {
+                self.emit_adr(12, offset);
+                self.emit_store_base(lo, 12)?;
+                self.emit_add_imm(12, 12, 4)?;
+                self.emit_store_base(hi, 12)
+            }
+        }
+    }
+
+    /// Evaluates `expr` as a float into FP register `dst`.
+    /// Clobbers GP r0-r12 (via nested int evaluation) and FP
+    /// pool temps above any caller-held temporaries.
+    fn emit_expr_fp(&mut self, expr: &Expr, dst: u32) -> Result<()> {
+        if !self.is_float_expr(expr) {
+            self.emit_expr(expr, 0)?;
+            if self.mode == ArmMode::Arm32 {
+                // emit_conv_int_to_fp reads an i64 pair (r0, r1);
+                // integer evaluation only guarantees r0, so sign-
+                // extend it into r1 (hi = 0 or -1).
+                self.emit_move(1, 0)?;
+                self.emit_word(
+                    0xE1A0_0000 | (31 << 7) | (2 << 5) | (1 << 12) | 1,
+                    "asr r1, r1, #31",
+                );
+            }
+            return self.emit_conv_int_to_fp(dst, 0, 1);
+        }
+        match expr {
+            Expr::Number(n) => {
+                if !n.is_finite() {
+                    return Err(BasicError::new("ARM compiler: Number too big"));
+                }
+                self.emit_fp_load_const(dst, *n)
+            }
+            Expr::Var(name) => {
+                let upper = name.to_ascii_uppercase();
+                match upper.as_str() {
+                    "PI" => self.emit_fp_load_const(dst, core::f64::consts::PI),
+                    _ => {
+                        self.emit_load_var_bits(9, 10, name)?;
+                        self.emit_fmov_gp_fp(dst, 9, 10)
+                    }
+                }
+            }
+            Expr::Unary(UnOp::Neg, inner) => {
+                self.emit_expr_fp(inner, dst)?;
+                self.emit_fp_unary(0, dst, dst)
+            }
+            Expr::Binary(op, left, right) => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                    // Right operand first: evaluating it may clobber
+                    // FP d0 (int-expression delegates), which must
+                    // not destroy a left operand already in dst.
+                    let tmp = self.fp_temp_alloc()?;
+                    let result = self.emit_expr_fp(right, tmp).and_then(|()| {
+                        self.emit_expr_fp(left, dst)?;
+                        if *op == BinOp::Div {
+                            // Division by zero is a BASIC error, not
+                            // IEEE infinity (matches hosted checks).
+                            let zero = self.fp_scratches_except(tmp)?.0;
+                            self.emit_fp_load_const(zero, 0.0)?;
+                            self.emit_fp_cmp(tmp, zero);
+                            let ok = self.new_label();
+                            self.emit_fp_bcond(BinOp::Ne, ok, true)?; // ne => nonzero divisor
+                            self.emit_raise_error("Division by zero", 18)?;
+                            self.place_label(ok);
+                        }
+                        self.emit_fp_binop(*op, dst, dst, tmp)
+                    });
+                    self.fp_temp_free();
+                    result
+                }
+                _ => Err(BasicError::new(
+                    "ARM compiler: float operator not native yet",
+                )),
+            },
+            Expr::Call(name, args) => self.emit_call_fp(name, args, dst),
+            _ => Err(BasicError::new(
+                "ARM compiler: float expression not native yet",
+            )),
+        }
+    }
+
+    fn emit_call_fp(&mut self, name: &str, args: &[Expr], dst: u32) -> Result<()> {
+        let upper = name.to_ascii_uppercase();
+        if self.arrays.get(&upper).is_some_and(|array| array.is_float) {
+            return self.emit_array_load_fp(name, args, dst);
+        }
+        match upper.as_str() {
+            "PI" => {
+                if !args.is_empty() {
+                    return Err(BasicError::new("ARM compiler: PI takes 0 args"));
+                }
+                self.emit_fp_load_const(dst, core::f64::consts::PI)
+            }
+            "ABS" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: ABS takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                self.emit_fp_unary(1, dst, dst)
+            }
+            "SGN" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: SGN takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let zero = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(zero, 0.0)?;
+                self.emit_fp_cmp(dst, zero);
+                let pos = self.new_label();
+                let done = self.new_label();
+                self.emit_fp_bcond(BinOp::Gt, pos, true)?;
+                self.emit_fp_bcond(BinOp::Eq, done, true)?; // eq => already 0.0 (or -0.0)
+                self.emit_fp_load_const(dst, -1.0)?;
+                self.emit_branch(done);
+                self.place_label(pos);
+                self.emit_fp_load_const(dst, 1.0)?;
+                self.place_label(done);
+                Ok(())
+            }
+            "INT" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: INT takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                self.emit_fp_floor(dst)
+            }
+            "ROUND" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(BasicError::new("ARM compiler: ROUND takes 1 arg"));
+                }
+                // Hosted ROUND ignores the places argument (but
+                // evaluates it); native keeps the BBC additive rule.
+                if args.len() == 2 {
+                    self.emit_expr(&args[1], 0)?;
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let half = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(half, 0.5)?;
+                self.emit_fp_binop(BinOp::Add, dst, dst, half)?;
+                self.emit_fp_floor(dst)
+            }
+            "SQR" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: SQR takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let zero = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(zero, 0.0)?;
+                self.emit_fp_cmp(dst, zero);
+                let ok = self.new_label();
+                self.emit_fp_bcond(BinOp::Ge, ok, true)?; // ge
+                self.emit_raise_error("Negative root", 21)?;
+                self.place_label(ok);
+                self.emit_fp_unary(2, dst, dst)
+            }
+            "DEG" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: DEG takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let tmp = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(tmp, 180.0 / core::f64::consts::PI)?;
+                self.emit_fp_binop(BinOp::Mul, dst, dst, tmp)
+            }
+            "RAD" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: RAD takes 1 arg"));
+                }
+                self.emit_expr_fp(&args[0], dst)?;
+                let tmp = self.fp_scratches_except(dst)?.0;
+                self.emit_fp_load_const(tmp, core::f64::consts::PI / 180.0)?;
+                self.emit_fp_binop(BinOp::Mul, dst, dst, tmp)
+            }
+            "VAL" => {
+                if args.len() != 1 {
+                    return Err(BasicError::new("ARM compiler: VAL takes 1 arg"));
+                }
+                self.emit_val_fp(&args[0], dst)
+            }
+            "SIN" | "COS" | "TAN" | "ATN" | "EXP" | "LN" | "LOG" | "ACS" | "ASN" => Err(
+                BasicError::new(format!("ARM compiler: {upper} not native yet")),
+            ),
+            _ => {
+                // User FN returning float: bits arrive in the GP
+                // result pair (r0 on Arm64, r0:r1 on Arm32).
+                let key = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
+                if !self.float_fns.contains(&key) {
+                    return Err(BasicError::new(format!(
+                        "ARM compiler: unsupported float call {name}"
+                    )));
+                }
+                let label = *self
+                    .functions
+                    .get(&key)
+                    .ok_or_else(|| BasicError::new("ARM compiler: unsupported call"))?;
+                let params = self.fn_params.get(&key).cloned().unwrap_or_default();
+                let allocated = self.emit_call_args_mode(args, &params)?;
+                self.emit_call(label);
+                if !allocated.is_empty() {
+                    // Preserve the GP result pair across reclaim.
+                    self.emit_move(11, 0)?;
+                    if self.mode == ArmMode::Arm32 {
+                        self.emit_move(12, 1)?;
+                    }
+                    self.emit_reclaim_call_args(allocated)?;
+                    self.emit_move(0, 11)?;
+                    if self.mode == ArmMode::Arm32 {
+                        self.emit_move(1, 12)?;
+                    }
+                }
+                self.emit_fmov_gp_fp(dst, 0, 1)
+            }
+        }
+    }
+
+    /// Float VAL on a string expression: parses the hosted VAL
+    /// grammar (spaces, sign, digits/fraction/exponent; invalid
+    /// input yields 0) into FP `dst`.
+    fn emit_val_fp(&mut self, source: &Expr, dst: u32) -> Result<()> {
+        let is_allocated = self.is_allocated_string_expr(source);
+        let saved_cursor = self.temp_cursor;
+        let base = self.temp_base + self.temp_cursor;
+        let ptr_slot = base;
+        let len_slot = base + 1;
+        if is_allocated {
+            self.temp_cursor += 2;
+        }
+        self.emit_string_value_to(source, 1, 2)?; // ptr=1 len=2
+        if is_allocated {
+            self.emit_store(1, ptr_slot)?;
+            self.emit_store(2, len_slot)?;
+        }
+        let result = self.emit_val_fp_regs(dst);
+        if is_allocated {
+            // FP result survives GP-clobbering reclaim untouched.
+            self.emit_munmap_slots(ptr_slot, len_slot)?;
+        }
+        self.temp_cursor = saved_cursor;
+        result
+    }
+
+    /// VAL parse with ptr/len in r1/r2 -> FP dst.
+    /// Clobbers GP r0,r3-r12 and FP scratch regs except dst.
+    fn emit_val_fp_regs(&mut self, dst: u32) -> Result<()> {
+        let (t1, t2) = self.fp_scratches_except(dst)?;
+        // r3=cursor r4=end r6=char r7=digit r9=state(0 lead,1 int,2 frac)
+        // r10=frac count r11=exponent magnitude r0=sign(0/1) r5=exp sign(0/1)
+        // r1=exponent digits seen. Sign must not live in r12:
+        // emit_fp_load_const stages const addresses in r12.
+        self.emit_move(3, 1)?;
+        self.emit_move(4, 2)?;
+        self.emit_add_regs(4, 4, 3);
+        self.emit_fp_load_const(dst, 0.0)?;
+        self.emit_imm(9, 0)?;
+        self.emit_imm(10, 0)?;
+        self.emit_imm(11, 0)?;
+        self.emit_imm(0, 0)?;
+        self.emit_imm(1, 0)?;
+        self.emit_imm(5, 0)?;
+        let loop_label = self.new_label();
+        let scale_label = self.new_label();
+        let frac_done = self.new_label();
+        let exp_loop = self.new_label();
+        let exp_done = self.new_label();
+        let zero_result = self.new_label();
+        let done_all = self.new_label();
+        let load_char = |c: &mut Compiler| match c.mode {
+            ArmMode::Arm64 => c.emit_word(0x3940_0066, "ldrb w6, [x3]"),
+            ArmMode::Arm32 => c.emit_word(0xE5D3_6000, "ldrb r6, [r3]"),
+        };
+        self.place_label(loop_label);
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xA, scale_label); // ge => end of string
+        load_char(self);
+        // State 0: skip spaces/tabs, take optional sign (consuming it).
+        let state0_done = self.new_label();
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(1, state0_done); // ne
+        let skip_space = self.new_label();
+        let consume_sign = self.new_label();
+        self.emit_cmp_imm(6, 32);
+        self.emit_bcond_label(0, skip_space); // eq space
+        self.emit_cmp_imm(6, 9);
+        self.emit_bcond_label(0, skip_space); // eq tab
+        self.emit_cmp_imm(6, 10);
+        self.emit_bcond_label(0, skip_space); // eq LF
+        self.emit_cmp_imm(6, 13);
+        self.emit_bcond_label(0, skip_space); // eq CR
+        self.emit_cmp_imm(6, 45); // '-'
+        self.emit_bcond_label(0, consume_sign);
+        self.emit_cmp_imm(6, 43); // '+'
+        self.emit_bcond_label(0, consume_sign);
+        self.emit_imm(9, 1)?;
+        self.emit_branch(state0_done);
+        self.place_label(consume_sign);
+        self.emit_cmp_imm(6, 45);
+        let plus = self.new_label();
+        self.emit_bcond_label(1, plus); // ne => '+'
+        self.emit_imm(0, 1)?;
+        self.place_label(plus);
+        self.emit_imm(9, 1)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(loop_label);
+        self.place_label(skip_space);
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(loop_label);
+        self.place_label(state0_done);
+        // '.' -> fraction state (once).
+        let dot_done = self.new_label();
+        self.emit_cmp_imm(6, 46); // '.'
+        self.emit_bcond_label(1, dot_done); // ne
+        self.emit_cmp_imm(9, 2);
+        self.emit_bcond_label(0, dot_done); // eq => already fraction
+        self.emit_imm(9, 2)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(loop_label);
+        self.place_label(dot_done);
+        // Digits.
+        let digit_done = self.new_label();
+        self.emit_cmp_imm(6, 48);
+        self.emit_bcond_label(0xB, digit_done); // lt
+        self.emit_cmp_imm(6, 57);
+        self.emit_bcond_label(0xC, digit_done); // gt
+        self.emit_sub_imm(7, 6, 48)?;
+        self.emit_imm(8, 0)?;
+        self.emit_conv_int_to_fp(t2, 7, 8)?;
+        self.emit_fp_load_const(t1, 10.0)?;
+        self.emit_fp_binop(BinOp::Mul, dst, dst, t1)?;
+        self.emit_fp_binop(BinOp::Add, dst, dst, t2)?;
+        self.emit_cmp_imm(9, 2);
+        let not_frac = self.new_label();
+        self.emit_bcond_label(1, not_frac); // ne
+        self.emit_add_imm(10, 10, 1)?;
+        self.place_label(not_frac);
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(loop_label);
+        self.place_label(digit_done);
+        // Exponent marker (only after at least one digit-ish state)?
+        // Hosted VAL accepts "1e3" and also treats a bare "e" as end.
+        self.emit_cmp_imm(6, 101); // 'e'
+        let is_e = self.new_label();
+        self.emit_bcond_label(0, is_e);
+        self.emit_cmp_imm(6, 69); // 'E'
+        self.emit_bcond_label(0, is_e);
+        self.emit_branch(scale_label);
+        self.place_label(is_e);
+        self.emit_add_imm(3, 3, 1)?; // consume e/E
+                                     // Optional exponent sign.
+        let not_minus = self.new_label();
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xA, exp_loop); // ge => no sign char
+        load_char(self);
+        self.emit_cmp_imm(6, 45); // '-'
+        self.emit_bcond_label(1, not_minus); // ne
+        self.emit_imm(5, 1)?;
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(exp_loop);
+        self.place_label(not_minus);
+        self.emit_cmp_imm(6, 43); // '+'
+        self.emit_bcond_label(1, exp_loop); // ne => digit loop head
+        self.emit_add_imm(3, 3, 1)?; // consume '+'
+        self.place_label(exp_loop);
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xA, exp_done); // ge
+        load_char(self);
+        self.emit_cmp_imm(6, 48);
+        self.emit_bcond_label(0xB, exp_done); // lt
+        self.emit_cmp_imm(6, 57);
+        self.emit_bcond_label(0xC, exp_done); // gt
+        self.emit_sub_imm(7, 6, 48)?;
+        self.emit_imm(1, 1)?; // exponent digit seen
+        self.emit_imm(8, 10)?;
+        self.emit_binop(BinOp::Mul, 11, 8)?;
+        self.emit_add_regs(11, 11, 7);
+        // Cap the exponent so huge exponents (input "1e99999")
+        // cannot loop (or overflow r11) unboundedly; the finite
+        // check below maps the resulting overflow to 0.
+        let exp_cap_done = self.new_label();
+        self.emit_imm(8, 10000)?;
+        self.emit_cmp_reg(11, 8);
+        self.emit_bcond_label(0xD, exp_cap_done); // le
+        self.emit_imm(11, 10000)?;
+        self.place_label(exp_cap_done);
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(exp_loop);
+        self.place_label(exp_done);
+        // An exponent marker with no digits ("1e", "1e+") is not a
+        // valid number for the hosted whole-string VAL.
+        self.emit_cmp_imm(1, 0);
+        self.emit_bcond_label(0, zero_result); // eq => no exponent digits
+        self.place_label(scale_label);
+        // Whole-string validation (hosted VAL trims then parses):
+        // only whitespace may remain unconsumed, else result is 0.
+        let trail_loop = self.new_label();
+        let trail_skip = self.new_label();
+        let trail_ok = self.new_label();
+        self.place_label(trail_loop);
+        self.emit_cmp_reg(3, 4);
+        self.emit_bcond_label(0xA, trail_ok); // ge => end
+        load_char(self);
+        self.emit_cmp_imm(6, 32);
+        self.emit_bcond_label(0, trail_skip);
+        self.emit_cmp_imm(6, 9);
+        self.emit_bcond_label(0, trail_skip);
+        self.emit_cmp_imm(6, 10);
+        self.emit_bcond_label(0, trail_skip);
+        self.emit_cmp_imm(6, 13);
+        self.emit_bcond_label(0, trail_skip);
+        self.emit_branch(zero_result);
+        self.place_label(trail_skip);
+        self.emit_add_imm(3, 3, 1)?;
+        self.emit_branch(trail_loop);
+        self.place_label(trail_ok);
+        // acc /= 10^frac_digits
+        self.emit_fp_load_const(t1, 10.0)?;
+        let frac_loop = self.new_label();
+        self.place_label(frac_loop);
+        self.emit_cmp_imm(10, 0);
+        self.emit_bcond_label(0xD, frac_done); // le
+        self.emit_fp_binop(BinOp::Div, dst, dst, t1)?;
+        self.emit_sub_imm(10, 10, 1)?;
+        self.emit_branch(frac_loop);
+        self.place_label(frac_done);
+        // Apply exponent: multiply or divide by 10^|exp|.
+        let exp_apply_loop = self.new_label();
+        let exp_apply_done = self.new_label();
+        let exp_dec = self.new_label();
+        self.place_label(exp_apply_loop);
+        self.emit_cmp_imm(11, 0);
+        self.emit_bcond_label(0xD, exp_apply_done); // le
+        self.emit_cmp_imm(5, 0);
+        let exp_div = self.new_label();
+        self.emit_bcond_label(1, exp_div); // ne => negative exponent
+        self.emit_fp_binop(BinOp::Mul, dst, dst, t1)?;
+        self.emit_branch(exp_dec);
+        self.place_label(exp_div);
+        self.emit_fp_binop(BinOp::Div, dst, dst, t1)?;
+        self.place_label(exp_dec);
+        self.emit_sub_imm(11, 11, 1)?;
+        self.emit_branch(exp_apply_loop);
+        self.place_label(exp_apply_done);
+        let sign_done = self.new_label();
+        self.emit_cmp_imm(0, 0);
+        self.emit_bcond_label(0, sign_done); // eq => positive
+        self.emit_fp_unary(0, dst, dst)?;
+        self.place_label(sign_done);
+        // Hosted VAL maps non-finite results to 0.
+        self.emit_fp_load_const(t1, f64::INFINITY)?;
+        self.emit_fp_unary(1, t2, dst)?;
+        self.emit_fp_cmp(t2, t1);
+        self.emit_fp_bcond(BinOp::Ge, zero_result, true)?; // |x| >= inf
+        self.emit_fp_cmp(dst, dst);
+        self.emit_fp_bcond(BinOp::Ne, zero_result, true)?; // NaN
+        self.emit_branch(done_all);
+        self.place_label(zero_result);
+        self.emit_fp_load_const(dst, 0.0)?;
+        self.place_label(done_all);
+        Ok(())
+    }
+
     fn emit_expr(&mut self, expr: &Expr, reg: u32) -> Result<()> {
         if reg >= 8 {
             return Err(BasicError::new("ARM compiler: expression too deep"));
+        }
+        if self.is_float_expr(expr) {
+            // Float value in an integer context: evaluate in FP
+            // and truncate toward zero into the target register.
+            self.emit_expr_fp(expr, 0)?;
+            return self.emit_conv_fp_to_int(reg, 11, 0);
         }
         match expr {
             Expr::Number(n) => {
@@ -221,11 +1416,9 @@ impl Compiler {
                 }
                 let false_label = self.new_label();
                 let done = self.new_label();
-                self.emit_expr(left, 0)?;
                 if *op == BinOp::And {
-                    self.emit_cbz(0, false_label, false); // jump to false when left is 0
-                    self.emit_expr(right, 0)?;
-                    self.emit_cbz(0, false_label, false);
+                    self.branch_if(left, false_label, false)?;
+                    self.branch_if(right, false_label, false)?;
                     self.emit_imm(0, -1)?;
                     self.emit_branch(done);
                     self.place_label(false_label);
@@ -233,9 +1426,8 @@ impl Compiler {
                     self.place_label(done);
                 } else {
                     let true_label = self.new_label();
-                    self.emit_cbz(0, true_label, true); // jump to true when left is nonzero
-                    self.emit_expr(right, 0)?;
-                    self.emit_cbz(0, false_label, false);
+                    self.branch_if(left, true_label, true)?;
+                    self.branch_if(right, false_label, false)?;
                     self.place_label(true_label);
                     self.emit_imm(0, -1)?;
                     self.emit_branch(done);
@@ -591,7 +1783,8 @@ impl Compiler {
                 if args.len() > max {
                     return Err(BasicError::new("ARM compiler: too many call arguments"));
                 }
-                let allocated_inputs = self.emit_call_args(args)?;
+                let fn_params = self.fn_params.get(&key).cloned().unwrap_or_default();
+                let allocated_inputs = self.emit_call_args_mode(args, &fn_params)?;
                 self.emit_call(label);
                 if !allocated_inputs.is_empty() {
                     self.emit_move(11, 0)?; // preserve numeric FN result
@@ -878,6 +2071,38 @@ impl Compiler {
         Ok(())
     }
 
+    /// Loads a plain float array element into FP `dst`.
+    fn emit_array_load_fp(&mut self, name: &str, args: &[Expr], dst: u32) -> Result<()> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(BasicError::new(
+                "ARM compiler: 1-D/2-D array index required",
+            ));
+        }
+        let array = *self
+            .arrays
+            .get(&name.to_ascii_uppercase())
+            .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
+        self.emit_expr(&args[0], 0)?;
+        if args.len() == 2 {
+            self.emit_expr(&args[1], 1)?;
+            self.emit_imm(2, array.stride as i64)?;
+            self.emit_binop(BinOp::Mul, 0, 2)?;
+            self.emit_add_regs(0, 0, 1);
+        }
+        // 8-byte elements on both modes: three doublings.
+        for _ in 0..3 {
+            self.emit_add_regs(0, 0, 0);
+        }
+        self.emit_array_base(&array, 2)?;
+        self.emit_add_regs(2, 2, 0);
+        self.emit_load_base(9, 2)?;
+        if self.mode == ArmMode::Arm32 {
+            self.emit_add_imm(2, 2, 4)?;
+            self.emit_load_base(10, 2)?;
+        }
+        self.emit_fmov_gp_fp(dst, 9, 10)
+    }
+
     fn emit_array_element_address(
         &mut self,
         name: &str,
@@ -902,7 +2127,8 @@ impl Compiler {
             self.emit_add_regs(0, 0, 1);
         }
         let numeric_shifts = if self.mode == ArmMode::Arm64 { 3 } else { 2 };
-        let shifts = numeric_shifts + usize::from(key.ends_with('$'));
+        let shifts = numeric_shifts
+            + usize::from(key.ends_with('$') || (array.is_float && self.mode == ArmMode::Arm32));
         for _ in 0..shifts {
             self.emit_add_regs(0, 0, 0);
         }
@@ -1040,6 +2266,25 @@ impl Compiler {
             .arrays
             .get(&name.to_ascii_uppercase())
             .ok_or_else(|| BasicError::new("ARM compiler: array"))?;
+        if array.is_float {
+            // Address first (preserved in a temp slot across the
+            // FP evaluation), then store the f64 bit pair.
+            let base = self.temp_cursor;
+            let addr_slot = self.temp_base + base;
+            self.temp_cursor += 1;
+            self.emit_array_element_address(name, indices, 2)?;
+            self.emit_store(2, addr_slot)?;
+            self.emit_expr_fp(value, 0)?;
+            self.emit_fmov_fp_gp(9, 10, 0)?;
+            self.emit_load(2, addr_slot)?;
+            self.temp_cursor = base;
+            self.emit_store_base(9, 2)?;
+            if self.mode == ArmMode::Arm32 {
+                self.emit_add_imm(2, 2, 4)?;
+                self.emit_store_base(10, 2)?;
+            }
+            return Ok(());
+        }
         self.emit_expr(value, 0)?;
         self.emit_expr(&indices[0], 1)?;
         if indices.len() == 2 {
@@ -1112,13 +2357,38 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_call_args(&mut self, args: &[Expr]) -> Result<Vec<(usize, usize)>> {
+    /// Stages call arguments into argument registers by parameter
+    /// kind: $ params take a ptr+len pair, plain (float) params
+    /// take the f64 bit pattern (one GP register on Arm64, a pair
+    /// on Arm32), % params one integer register. Missing/short
+    /// param lists default to integer staging.
+    fn emit_call_args_mode(
+        &mut self,
+        args: &[Expr],
+        params: &[String],
+    ) -> Result<Vec<(usize, usize)>> {
+        let kind = |i: usize| -> u8 {
+            match params.get(i) {
+                Some(p) if p.ends_with('$') => 0,
+                Some(p) if p.ends_with('%') => 1,
+                Some(_) => 2,
+                None => 1,
+            }
+        };
+        let arm32 = self.mode == ArmMode::Arm32;
+        let width = |k: u8| -> u32 {
+            if k == 0 || (k == 2 && arm32) {
+                2
+            } else {
+                1
+            }
+        };
         let mut allocated_string_slots = Vec::new();
         let has_calls = args.iter().any(contains_call);
         let has_allocated_strings = args.iter().any(|arg| self.is_allocated_string_expr(arg));
         if has_calls || has_allocated_strings {
             let base = self.temp_cursor;
-            for arg in args {
+            for (i, arg) in args.iter().enumerate() {
                 if self.is_string_expr(arg) {
                     self.emit_string_value(arg)?; // ptr r1,len r2
                     let pslot = self.temp_base + self.temp_cursor;
@@ -1130,6 +2400,17 @@ impl Compiler {
                     if self.is_allocated_string_expr(arg) {
                         allocated_string_slots.push((pslot, lslot));
                     }
+                } else if kind(i) == 2 {
+                    self.emit_expr_fp(arg, 0)?;
+                    self.emit_fmov_fp_gp(0, 1, 0)?;
+                    let slot = self.temp_base + self.temp_cursor;
+                    self.temp_cursor += 1;
+                    self.emit_store(0, slot)?;
+                    if self.mode == ArmMode::Arm32 {
+                        let slot2 = self.temp_base + self.temp_cursor;
+                        self.temp_cursor += 1;
+                        self.emit_store(1, slot2)?;
+                    }
                 } else {
                     self.emit_expr(arg, 0)?;
                     let slot = self.temp_base + self.temp_cursor;
@@ -1139,7 +2420,7 @@ impl Compiler {
             }
             let mut reg = 0u32;
             let mut si = 0usize;
-            for arg in args {
+            for (i, arg) in args.iter().enumerate() {
                 if self.is_string_expr(arg) {
                     self.emit_load(reg, self.temp_base + base + si)?;
                     reg += 1;
@@ -1147,6 +2428,15 @@ impl Compiler {
                     self.emit_load(reg, self.temp_base + base + si)?;
                     reg += 1;
                     si += 1;
+                } else if kind(i) == 2 {
+                    self.emit_load(reg, self.temp_base + base + si)?;
+                    reg += 1;
+                    si += 1;
+                    if self.mode == ArmMode::Arm32 {
+                        self.emit_load(reg, self.temp_base + base + si)?;
+                        reg += 1;
+                        si += 1;
+                    }
                 } else {
                     self.emit_load(reg, self.temp_base + base + si)?;
                     reg += 1;
@@ -1156,10 +2446,14 @@ impl Compiler {
             self.temp_cursor = base;
         } else {
             let mut reg = 0u32;
-            for arg in args {
+            for (i, arg) in args.iter().enumerate() {
                 if self.is_string_expr(arg) {
                     self.emit_string_value_to(arg, reg, reg + 1)?;
                     reg += 2;
+                } else if kind(i) == 2 {
+                    self.emit_expr_fp(arg, 0)?;
+                    self.emit_fmov_fp_gp(reg, reg + 1, 0)?;
+                    reg += width(2);
                 } else {
                     self.emit_expr(arg, reg)?;
                     reg += 1;
@@ -1520,10 +2814,15 @@ impl Compiler {
                 if self.mode == ArmMode::Arm64 { 120 } else { 84 },
             ),
         };
-        for (slot_off, target_off) in self.data_addr_fixups.clone() {
+        for (slot_off, target_off, as_float) in self.data_addr_fixups.clone() {
             let va = elf_base + header_len + code_len as u64 + target_off as u64;
-            let bytes = va.to_le_bytes();
-            self.data[slot_off..slot_off + slot_size].copy_from_slice(&bytes[..slot_size]);
+            if as_float {
+                let bits = (va as f64).to_bits();
+                self.data[slot_off..slot_off + 8].copy_from_slice(&bits.to_le_bytes());
+            } else {
+                let bytes = va.to_le_bytes();
+                self.data[slot_off..slot_off + slot_size].copy_from_slice(&bytes[..slot_size]);
+            }
         }
         let data = std::mem::take(&mut self.data);
         self.bytes.extend(data);
@@ -1555,6 +2854,11 @@ impl Compiler {
                 }
                 expr if self.is_string_expr(expr) => {
                     self.emit_string_value(expr)?; // ptr in 1, len in 2
+                    self.emit_write()?;
+                }
+                expr if self.is_float_expr(expr) => {
+                    self.emit_expr_fp(expr, 0)?;
+                    self.emit_float_to_string()?;
                     self.emit_write()?;
                 }
                 expr => {
@@ -1981,6 +3285,497 @@ impl Compiler {
         Ok(())
     }
 
+    /// Arm32-only signed i64 (lo in r7, hi in r8) -> decimal text,
+    /// ptr in r1, len in r2 (like emit_int_to_string, whose input
+    /// is a single 32-bit register). Used by the float fast path,
+    /// where values up to 1e12 exceed i32. Magnitude is taken as
+    /// unsigned after negating the pair, so i64::MIN also works.
+    /// Clobbers GP r0, r3-r12.
+    fn emit_i64_to_string_arm32(&mut self) -> Result<()> {
+        debug_assert!(self.mode == ArmMode::Arm32);
+        let data_offset = self.data.len();
+        self.data.extend_from_slice(&[0; 40]);
+        let is_neg = self.new_label();
+        let digits = self.new_label();
+        let loop_div = self.new_label();
+        let has_digits = self.new_label();
+        let no_minus = self.new_label();
+        // r7=lo r8=hi r4=sign r5=cursor r6=end r12=10 (in loop)
+        self.emit_adr(6, data_offset + 40);
+        self.emit_move(5, 6)?;
+        self.emit_imm(4, 0)?;
+        self.emit_cmp_imm(8, 0);
+        self.emit_bcond_label(0xB, is_neg); // lt
+        self.emit_branch(digits);
+        self.place_label(is_neg);
+        self.emit_imm(4, 1)?;
+        self.emit_imm(10, 0)?;
+        self.emit_word(0xE050_0000 | (10 << 16) | (7 << 12) | 7, "subs r7, r10, r7");
+        self.emit_word(0xE0C0_0000 | (10 << 16) | (8 << 12) | 8, "sbc r8, r10, r8");
+        self.place_label(digits);
+        self.emit_cmp_imm(7, 0);
+        self.emit_bcond_label(1, loop_div); // ne
+        self.emit_cmp_imm(8, 0);
+        self.emit_bcond_label(1, loop_div); // ne
+        self.emit_cmp_reg(5, 6);
+        self.emit_bcond_label(1, has_digits); // ne => already have digits
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_imm(3, b'0' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.emit_branch(has_digits);
+        self.place_label(loop_div);
+        self.emit_imm(12, 10)?;
+        // Divide the 64-bit pair (r8:r7) by 10 in 16-bit limbs:
+        // q_hi = hi/10, then (rem_hi<<16 | lo>>16)/10, then
+        // (rem_mid<<16 | lo&0xFFFF)/10; the last remainder is the
+        // decimal digit.
+        self.emit_udiv(9, 8, 12); // q_hi
+        self.emit_msub(3, 9, 12, 8); // rem_hi
+        self.emit_word(
+            0xE1A0_0000 | (16 << 7) | (1 << 5) | (10 << 12) | 7,
+            "lsr r10, r7, #16",
+        );
+        self.emit_word(0xE1A0_0000 | (16 << 7) | (11 << 12) | 3, "lsl r11, r3, #16");
+        self.emit_word(
+            0xE180_0000 | (11 << 16) | (11 << 12) | 10,
+            "orr r11, r11, r10",
+        );
+        self.emit_udiv(10, 11, 12); // q_mid
+        self.emit_msub(3, 10, 12, 11); // rem_mid
+        self.emit_word(0xE1A0_0000 | (16 << 7) | (11 << 12) | 7, "lsl r11, r7, #16");
+        self.emit_word(
+            0xE1A0_0000 | (16 << 7) | (1 << 5) | (11 << 12) | 11,
+            "lsr r11, r11, #16",
+        );
+        self.emit_word(0xE1A0_0000 | (16 << 7) | (3 << 12) | 3, "lsl r3, r3, #16");
+        self.emit_word(
+            0xE180_0000 | (11 << 16) | (11 << 12) | 3,
+            "orr r11, r11, r3",
+        );
+        self.emit_udiv(0, 11, 12); // q_lo16
+        self.emit_msub(3, 0, 12, 11); // digit
+        self.emit_add_imm(3, 3, b'0' as u32)?;
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_strb_r(3, 5);
+        self.emit_word(
+            0xE1A0_0000 | (16 << 7) | (10 << 12) | 10,
+            "lsl r10, r10, #16",
+        );
+        self.emit_word(0xE180_0000 | (10 << 16) | (10 << 12), "orr r10, r10, r0");
+        self.emit_move(7, 10)?;
+        self.emit_move(8, 9)?;
+        self.emit_cmp_imm(7, 0);
+        self.emit_bcond_label(1, loop_div); // ne
+        self.emit_cmp_imm(8, 0);
+        self.emit_bcond_label(1, loop_div); // ne
+        self.place_label(has_digits);
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, no_minus); // eq
+        self.emit_sub_imm(5, 5, 1)?;
+        self.emit_imm(3, b'-' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.place_label(no_minus);
+        self.emit_sub_regs(2, 6, 5);
+        self.emit_move(1, 5)?;
+        Ok(())
+    }
+
+    fn emit_ldrb_r(&mut self, dst: u32, base: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x3940_0000 | (base << 5) | dst,
+                format!("ldrb w{}, [x{}]", dst, base),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE5D0_0000 | (base << 16) | (dst << 12),
+                format!("ldrb r{}, [r{}]", dst, base),
+            ),
+        }
+    }
+
+    fn emit_strb_r(&mut self, src: u32, base: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x3900_0000 | (base << 5) | src,
+                format!("strb w{}, [x{}]", src, base),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE5C0_0000 | (base << 16) | (src << 12),
+                format!("strb r{}, [r{}]", src, base),
+            ),
+        }
+    }
+
+    fn emit_udiv(&mut self, rd: u32, rn: u32, rm: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x9AC0_0800 | (rm << 16) | (rn << 5) | rd,
+                format!("udiv x{}, x{}, x{}", rd, rn, rm),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE730_F010 | (rd << 16) | (rm << 8) | rn,
+                format!("udiv r{}, r{}, r{}", rd, rn, rm),
+            ),
+        }
+    }
+
+    /// rd = ra - rn*rm (mls/msub).
+    fn emit_msub(&mut self, rd: u32, rn: u32, rm: u32, ra: u32) {
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0x9B00_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd,
+                format!("msub x{}, x{}, x{}, x{}", rd, rn, rm, ra),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE060_0090 | (rd << 16) | (ra << 12) | (rm << 8) | rn,
+                format!("mls r{}, r{}, r{}, r{}", rd, rn, rm, ra),
+            ),
+        }
+    }
+
+    /// Formats FP d0 as BBC G-format text (9 significant digits,
+    /// the hosted default precision; @% E/F modes ignored) into a
+    /// per-site buffer. Output: ptr in r1, len in r2 (like
+    /// emit_int_to_string). Clobbers GP r3-r12 and FP d1-d3.
+    fn emit_float_to_string(&mut self) -> Result<()> {
+        let buf_offset = self.data.len();
+        self.data.extend_from_slice(&[0; 64]);
+        // GP plan: r4=sign r5=cursor r6=base r7=e10 r8=counter
+        // r9=rounded value r10=digit base/scratch r11=digit cursor r12=10
+        let no_sign = self.new_label();
+        let nonzero = self.new_label();
+        let zero_write = self.new_label();
+        let loop_ge10 = self.new_label();
+        let check_lt1 = self.new_label();
+        let scaled_ready = self.new_label();
+        let loop8 = self.new_label();
+        let scaled_done = self.new_label();
+        let skip_adj = self.new_label();
+        let loop9 = self.new_label();
+        let digits_done = self.new_label();
+        let e_notation = self.new_label();
+        let frac_scan = self.new_label();
+        let frac_write = self.new_label();
+        let frac_out = self.new_label();
+        let e_frac_write = self.new_label();
+        let e_exp_write = self.new_label();
+        let exp_first_done = self.new_label();
+        let finish = self.new_label();
+
+        // Hosted fast path: integral values below 1e12 print as
+        // plain integers (also gives the common small cases free).
+        let float_path = self.new_label();
+        let int_done = self.new_label();
+        self.emit_fp_unary(1, 1, 0)?;
+        self.emit_fp_load_const(2, 1e12)?;
+        self.emit_fp_cmp(1, 2);
+        self.emit_fp_bcond(BinOp::Ge, float_path, true)?; // ge => float path
+        self.emit_conv_fp_to_int(9, 10, 0)?;
+        // Arm32 emit_conv_int_to_fp negates the pair in place, so
+        // stage the value before the round-trip: r0 for the Arm64
+        // i64 printer, and (r7, r8) for the Arm32 i64 printer
+        // (r0/r2/r3 shuffles in the conversion never touch r7/r8,
+        // and floats up to 1e12 exceed i32).
+        self.emit_move(0, 9)?;
+        self.emit_move(7, 9)?;
+        self.emit_move(8, 10)?;
+        self.emit_conv_int_to_fp(1, 9, 10)?;
+        self.emit_fp_cmp(0, 1);
+        self.emit_fp_bcond(BinOp::Ne, float_path, true)?; // ne => not integral
+        match self.mode {
+            ArmMode::Arm64 => self.emit_int_to_string()?,
+            ArmMode::Arm32 => self.emit_i64_to_string_arm32()?,
+        }
+        self.emit_branch(int_done);
+        self.place_label(float_path);
+        self.emit_adr(6, buf_offset);
+        self.emit_move(5, 6)?;
+        // d1 = |d0|; sign flag if d0 != d1
+        self.emit_fp_unary(1, 1, 0)?;
+        self.emit_fp_cmp(0, 1);
+        self.emit_imm(4, 0)?;
+        self.emit_fp_bcond(BinOp::Eq, no_sign, true)?;
+        self.emit_imm(4, 1)?;
+        self.place_label(no_sign);
+        // Zero?
+        self.emit_fp_load_const(2, 0.0)?;
+        self.emit_fp_cmp(1, 2);
+        self.emit_fp_bcond(BinOp::Ne, nonzero, true)?;
+        self.emit_cmp_imm(4, 0);
+        self.emit_bcond_label(0, zero_write);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(zero_write);
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_branch(finish);
+        self.place_label(nonzero);
+        // Normalize d1 into [1,10), tracking decimal exponent r7.
+        self.emit_imm(7, 0)?;
+        self.emit_fp_load_const(2, 10.0)?;
+        self.place_label(loop_ge10);
+        self.emit_fp_cmp(1, 2);
+        self.emit_fp_bcond(BinOp::Lt, check_lt1, true)?; // lt
+        self.emit_fp_binop(BinOp::Div, 1, 1, 2)?;
+        self.emit_add_imm(7, 7, 1)?;
+        self.emit_branch(loop_ge10);
+        self.place_label(check_lt1);
+        self.emit_fp_load_const(3, 1.0)?;
+        self.emit_fp_cmp(1, 3);
+        self.emit_fp_bcond(BinOp::Ge, scaled_ready, true)?; // ge
+        self.emit_fp_binop(BinOp::Mul, 1, 1, 2)?;
+        self.emit_sub_imm(7, 7, 1)?;
+        self.emit_branch(check_lt1);
+        self.place_label(scaled_ready);
+        // d1 *= 10^8 (nine significant digits)
+        self.emit_imm(8, 0)?;
+        self.place_label(loop8);
+        self.emit_cmp_imm(8, 8);
+        self.emit_bcond_label(0xA, scaled_done); // ge
+        self.emit_fp_binop(BinOp::Mul, 1, 1, 2)?;
+        self.emit_add_imm(8, 8, 1)?;
+        self.emit_branch(loop8);
+        self.place_label(scaled_done);
+        // r9 = trunc(d1 + 0.5), adjusted to stay below 10^9
+        self.emit_fp_load_const(3, 0.5)?;
+        self.emit_fp_binop(BinOp::Add, 1, 1, 3)?;
+        self.emit_conv_fp_to_int(9, 10, 1)?;
+        self.emit_imm(10, 1_000_000_000)?;
+        self.emit_cmp_reg(9, 10);
+        self.emit_bcond_label(0xB, skip_adj); // lt
+        self.emit_imm(10, 10)?;
+        self.emit_udiv(9, 9, 10);
+        self.emit_add_imm(7, 7, 1)?;
+        self.place_label(skip_adj);
+        // Extract 9 digits backward into buf+32..buf+41.
+        self.emit_adr(11, buf_offset + 40);
+        self.emit_imm(12, 10)?;
+        self.emit_imm(8, 0)?;
+        self.place_label(loop9);
+        self.emit_cmp_imm(8, 9);
+        self.emit_bcond_label(0xA, digits_done); // ge
+        self.emit_udiv(10, 9, 12);
+        self.emit_msub(3, 10, 12, 9);
+        self.emit_add_imm(3, 3, b'0' as u32)?;
+        self.emit_strb_r(3, 11);
+        self.emit_move(9, 10)?;
+        self.emit_sub_imm(11, 11, 1)?;
+        self.emit_add_imm(8, 8, 1)?;
+        self.emit_branch(loop9);
+        self.place_label(digits_done);
+        self.emit_adr(10, buf_offset + 32); // digit base
+                                            // Notation: E when e10 < -4 or e10 >= 9.
+        self.emit_imm(12, -4)?;
+        self.emit_cmp_reg(7, 12);
+        self.emit_bcond_label(0xB, e_notation); // lt
+        self.emit_imm(12, 9)?;
+        self.emit_cmp_reg(7, 12);
+        self.emit_bcond_label(0xA, e_notation); // ge
+                                                // Fixed notation: integer part has e10+1 digits (r8).
+        self.emit_add_imm(8, 7, 1)?;
+        self.emit_cmp_imm(4, 0);
+        let no_sign2 = self.new_label();
+        self.emit_bcond_label(0, no_sign2);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(no_sign2);
+        // int_digits (r8) <= 0: write "0." + leading zeros + digits.
+        let int_part = self.new_label();
+        self.emit_cmp_imm(8, 0);
+        self.emit_bcond_label(0xC, int_part); // gt => normal int part
+        self.emit_imm(9, b'0' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_imm(9, b'.' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xCB00_03E0 | (8 << 16) | 9, "neg x9, x8"),
+            ArmMode::Arm32 => self.emit_word(0xE260_0000 | (8 << 16) | (9 << 12), "rsb r9, r8, #0"),
+        }
+        let zero_loop = self.new_label();
+        let zeros_done = self.new_label();
+        self.place_label(zero_loop);
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(0xD, zeros_done); // le
+        self.emit_imm(7, b'0' as i64)?;
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_sub_imm(9, 9, 1)?;
+        self.emit_branch(zero_loop);
+        self.place_label(zeros_done);
+        self.emit_imm(9, 8)?;
+        let scan2 = self.new_label();
+        let write_all = self.new_label();
+        self.place_label(scan2);
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(0, write_all); // eq => digit 0 is last
+        self.emit_add_regs(11, 10, 9);
+        self.emit_ldrb_r(7, 11);
+        self.emit_cmp_imm(7, b'0' as u32);
+        self.emit_bcond_label(1, write_all); // ne
+        self.emit_sub_imm(9, 9, 1)?;
+        self.emit_branch(scan2);
+        self.place_label(write_all);
+        self.emit_imm(11, 0)?;
+        let write_all_loop = self.new_label();
+        self.place_label(write_all_loop);
+        self.emit_add_regs(7, 10, 11);
+        self.emit_ldrb_r(7, 7);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(11, 11, 1)?;
+        self.emit_cmp_reg(11, 9);
+        self.emit_bcond_label(0xD, write_all_loop); // le
+        self.emit_branch(finish);
+        self.place_label(int_part);
+        self.emit_imm(9, 0)?;
+        let int_loop = self.new_label();
+        self.place_label(int_loop);
+        self.emit_cmp_reg(9, 8);
+        self.emit_bcond_label(0xA, frac_scan); // ge
+        self.emit_add_regs(11, 10, 9);
+        self.emit_ldrb_r(7, 11);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(9, 9, 1)?;
+        self.emit_branch(int_loop);
+        self.place_label(frac_scan);
+        // r9 = last index to write (scan trailing zeros from digit 8)
+        self.emit_imm(9, 8)?;
+        let scan_loop = self.new_label();
+        self.place_label(scan_loop);
+        self.emit_cmp_reg(9, 8);
+        self.emit_bcond_label(0xB, finish); // lt => no fraction digits
+        self.emit_add_regs(11, 10, 9);
+        self.emit_ldrb_r(7, 11);
+        self.emit_cmp_imm(7, b'0' as u32);
+        self.emit_bcond_label(1, frac_write); // ne => nonzero digit
+        self.emit_sub_imm(9, 9, 1)?;
+        self.emit_branch(scan_loop);
+        self.place_label(frac_write);
+        self.emit_imm(7, b'.' as i64)?;
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_move(11, 8)?;
+        let frac_out_loop = self.new_label();
+        self.place_label(frac_out_loop);
+        self.emit_add_regs(7, 10, 11);
+        self.emit_ldrb_r(7, 7);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(11, 11, 1)?;
+        self.emit_cmp_reg(11, 9);
+        self.emit_bcond_label(0xD, frac_out_loop); // le
+        self.emit_branch(finish);
+        self.place_label(frac_out);
+        self.emit_branch(finish);
+        // E notation: d[.dddd]E<exp>, trailing zeros trimmed.
+        self.place_label(e_notation);
+        self.emit_cmp_imm(4, 0);
+        let no_sign3 = self.new_label();
+        self.emit_bcond_label(0, no_sign3);
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.place_label(no_sign3);
+        self.emit_ldrb_r(3, 10);
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_imm(9, 8)?;
+        let e_scan = self.new_label();
+        self.place_label(e_scan);
+        self.emit_cmp_imm(9, 1);
+        self.emit_bcond_label(0xB, e_exp_write); // lt => no fraction
+        self.emit_add_regs(11, 10, 9);
+        self.emit_ldrb_r(3, 11);
+        self.emit_cmp_imm(3, b'0' as u32);
+        let e_frac = self.new_label();
+        self.emit_bcond_label(1, e_frac); // ne
+        self.emit_sub_imm(9, 9, 1)?;
+        self.emit_branch(e_scan);
+        self.place_label(e_frac);
+        self.emit_imm(3, b'.' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_imm(11, 1)?;
+        let e_frac_loop = self.new_label();
+        self.place_label(e_frac_loop);
+        self.emit_add_regs(8, 10, 11);
+        self.emit_ldrb_r(3, 8);
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_add_imm(11, 11, 1)?;
+        self.emit_cmp_reg(11, 9);
+        self.emit_bcond_label(0xD, e_frac_loop); // le
+        self.emit_branch(e_exp_write);
+        self.place_label(e_frac_write);
+        self.place_label(e_exp_write);
+        self.emit_imm(3, b'E' as i64)?;
+        self.emit_strb_r(3, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_cmp_imm(7, 0);
+        let exp_pos = self.new_label();
+        self.emit_bcond_label(0xA, exp_pos); // ge
+        self.emit_imm(9, b'-' as i64)?;
+        self.emit_strb_r(9, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(0xCB00_03E0 | (7 << 16) | 7, "neg x7, x7".to_string()),
+            ArmMode::Arm32 => self.emit_word(
+                0xE260_0000 | (7 << 16) | (7 << 12),
+                "rsb r7, r7, #0".to_string(),
+            ),
+        }
+        self.place_label(exp_pos);
+        // Decimal exponent (r7 >= 0 now) via backward temp at buf+40.
+        self.emit_adr(11, buf_offset + 40);
+        self.emit_imm(12, 10)?;
+        self.emit_move(9, 7)?;
+        let exp_loop = self.new_label();
+        self.place_label(exp_loop);
+        self.emit_udiv(10, 9, 12);
+        self.emit_msub(3, 10, 12, 9);
+        self.emit_add_imm(3, 3, b'0' as u32)?;
+        self.emit_strb_r(3, 11);
+        self.emit_sub_imm(11, 11, 1)?;
+        self.emit_move(9, 10)?;
+        self.emit_cmp_imm(9, 0);
+        self.emit_bcond_label(1, exp_loop); // ne
+        self.place_label(exp_first_done);
+        // Cursor r11 now sits just before the first exponent digit;
+        // copy forward until buf+40.
+        self.emit_adr(12, buf_offset + 40);
+        let exp_copy = self.new_label();
+        self.place_label(exp_copy);
+        self.emit_cmp_reg(11, 12);
+        self.emit_bcond_label(0xA, finish); // ge
+        self.emit_add_imm(11, 11, 1)?;
+        self.emit_ldrb_r(7, 11);
+        self.emit_strb_r(7, 5);
+        self.emit_add_imm(5, 5, 1)?;
+        self.emit_branch(exp_copy);
+        self.place_label(finish);
+        // ptr = base (r1), len = cursor - base (r2)
+        match self.mode {
+            ArmMode::Arm64 => self.emit_word(
+                0xCB00_0000 | (6 << 16) | (5 << 5) | 2,
+                "sub x2, x5, x6".to_string(),
+            ),
+            ArmMode::Arm32 => self.emit_word(
+                0xE040_0000 | (5 << 16) | (2 << 12) | 6,
+                "sub r2, r5, r6".to_string(),
+            ),
+        }
+        self.emit_move(1, 6)?;
+        self.place_label(int_done);
+        let _ = frac_out;
+        Ok(())
+    }
+
     fn emit_cmp_imm(&mut self, reg: u32, imm: u32) {
         match self.mode {
             ArmMode::Arm64 => self.emit_word(
@@ -2315,11 +4110,19 @@ impl Compiler {
         if let Some(offset) = self.global_num_slots.get(&key).copied() {
             return Ok(offset);
         }
-        let slot_size = if self.mode == ArmMode::Arm64 { 8 } else { 4 };
-        let pad = (slot_size - (self.data.len() % slot_size)) % slot_size;
+        let cell = if key.ends_with('%') {
+            if self.mode == ArmMode::Arm64 {
+                8
+            } else {
+                4
+            }
+        } else {
+            8
+        };
+        let pad = (cell - (self.data.len() % cell)) % cell;
         self.data.extend_from_slice(&vec![0; pad]);
         let offset = self.data.len();
-        self.data.extend_from_slice(&vec![0; slot_size]);
+        self.data.extend_from_slice(&vec![0; cell]);
         self.global_num_slots.insert(key, offset);
         Ok(offset)
     }
@@ -2337,7 +4140,7 @@ impl Compiler {
         self.data.resize(offset + 65536, 0);
         self.asm_cave_offset = Some(offset);
         let slot = self.ensure_global_num_slot("P%")?;
-        self.data_addr_fixups.push((slot, offset));
+        self.data_addr_fixups.push((slot, offset, false));
         Ok(offset)
     }
 
@@ -3105,7 +4908,8 @@ impl Compiler {
                 if args.len() > max {
                     return Err(BasicError::new("ARM compiler: too many call arguments"));
                 }
-                let allocated_inputs = self.emit_call_args(args)?;
+                let fn_params = self.fn_params.get(&key).cloned().unwrap_or_default();
+                let allocated_inputs = self.emit_call_args_mode(args, &fn_params)?;
                 self.emit_call(label);
                 if !allocated_inputs.is_empty() {
                     // Preserve string FN result ptr/len across input reclamation.
@@ -3167,8 +4971,13 @@ impl Compiler {
                 Ok(())
             }
             Expr::Call(name, args) if name.eq_ignore_ascii_case("STR$") && args.len() == 1 => {
-                self.emit_expr(&args[0], 0)?;
-                self.emit_int_to_string()?; // ptr in 1, len in 2
+                if self.is_float_expr(&args[0]) {
+                    self.emit_expr_fp(&args[0], 0)?;
+                    self.emit_float_to_string()?;
+                } else {
+                    self.emit_expr(&args[0], 0)?;
+                    self.emit_int_to_string()?;
+                } // ptr in 1, len in 2
                 if ptr_reg != 1 {
                     self.emit_move(ptr_reg, 1)?;
                 }
@@ -3469,6 +5278,17 @@ impl Compiler {
             }
             return self.emit_string_order_compare_branch(op, left, right, label, branch_if_true);
         }
+        if self.is_float_expr(left) || self.is_float_expr(right) {
+            let tmp = self.fp_temp_alloc()?;
+            let result = self.emit_expr_fp(right, tmp).and_then(|()| {
+                self.emit_expr_fp(left, 0)?;
+                self.emit_fp_cmp(0, tmp);
+                self.emit_fp_bcond(op, label, branch_if_true)?;
+                Ok(())
+            });
+            self.fp_temp_free();
+            return result;
+        }
         self.emit_expr(left, 0)?;
         self.emit_expr(right, 1)?;
         match self.mode {
@@ -3536,6 +5356,18 @@ impl Compiler {
             ) {
                 return self.emit_compare_branch(*op, left, right, label, branch_if_true);
             }
+        }
+        if self.is_float_expr(expr) {
+            self.emit_expr_fp(expr, 0)?;
+            let zero = self.fp_scratches_except(0)?.0;
+            self.emit_fp_load_const(zero, 0.0)?;
+            self.emit_fp_cmp(0, zero);
+            self.emit_fp_bcond(
+                if branch_if_true { BinOp::Ne } else { BinOp::Eq },
+                label,
+                true,
+            )?;
+            return Ok(());
         }
         self.emit_expr(expr, 0)?;
         self.emit_cbz(0, label, branch_if_true);
@@ -3898,6 +5730,9 @@ impl Compiler {
         self.emit_imm(0, 0)?;
         self.emit_adr(1, 0);
         self.emit_imm(2, 0)?;
+        if self.current_fn_float && self.mode == ArmMode::Arm32 {
+            self.emit_imm(1, 0)?; // hi word of the f64 zero result pair
+        }
         self.emit_branch(label);
         Ok(())
     }
@@ -3924,6 +5759,14 @@ impl Compiler {
     }
 
     fn emit_store_var_num(&mut self, reg: u32, name: &str) -> Result<()> {
+        if self.mode == ArmMode::Arm32 && !name.ends_with('%') && !name.ends_with('$') {
+            // Plain (float) cell: store the sign-extended pair.
+            self.emit_word(
+                0xE1A0_0000 | (31 << 7) | (2 << 5) | (11 << 12) | reg,
+                format!("asr r11, r{}, #31", reg),
+            );
+            return self.emit_store_var_bits(reg, 11, name);
+        }
         let key = name.to_ascii_uppercase();
         if let Some(offset) = self.private_slots.get(&key).copied() {
             self.emit_store_private_num(reg, offset)
@@ -4480,7 +6323,6 @@ impl Compiler {
         let err_off = self.error_cell(0);
         let erl_off = self.error_cell(1);
         let report_off = self.error_cell(2);
-        let active_off = self.error_cell(4);
         match code {
             Some(expr) => self.emit_expr(expr, 0)?,
             None => self.emit_imm(0, 0)?,
@@ -4490,53 +6332,7 @@ impl Compiler {
         self.emit_store_private_num(0, erl_off)?;
         self.emit_string_value_to(message, 1, 2)?;
         self.emit_store_private_pair(1, 2, report_off)?;
-
-        if let Some(label) = self.return_label {
-            // Inside a PROC/FN the main-program handler cannot be jumped to
-            // (different frame): return defaults to the caller (see README
-            // limitations in commit history; handler runs only at top level).
-            self.emit_branch_default_return(label)?;
-            return Ok(());
-        }
-        if let Some(done) = self.done_label {
-            self.emit_load_private_num(0, active_off)?;
-            self.emit_cmp_imm(0, 0);
-            self.emit_bcond_label(1, done); // ne => already in a handler
-        }
-        self.emit_imm(0, 1)?;
-        self.emit_store_private_num(0, active_off)?;
-        if let Some(handler) = self.error_handler.take() {
-            for stmt in &handler {
-                match stmt {
-                    Stmt::ProcCall {
-                        name,
-                        args,
-                        ret_args,
-                    } => compile_native_proc_call(self, name, args, ret_args)?,
-                    Stmt::Return | Stmt::ReturnValue(_) => {
-                        if let Some(done) = self.done_label {
-                            self.emit_branch(done);
-                        }
-                    }
-                    Stmt::Exit(kind)
-                        if matches!(
-                            kind.to_ascii_uppercase().as_str(),
-                            "PROC" | "FN" | "PROC/FN"
-                        ) =>
-                    {
-                        if let Some(done) = self.done_label {
-                            self.emit_branch(done);
-                        }
-                    }
-                    _ => compile_native_stmt(self, stmt)?,
-                }
-            }
-            self.error_handler = Some(handler);
-        }
-        if let Some(done) = self.done_label {
-            self.emit_branch(done);
-        }
-        Ok(())
+        self.emit_error_tail()
     }
 
     fn ensure_rng_state(&mut self) -> usize {
@@ -4921,9 +6717,14 @@ impl Compiler {
                 self.emit_add_regs(1, 1, 10);
                 self.emit_load_data_field(2, 5, 3)?;
                 self.emit_store_string_var(name, 1, 2)?;
-            } else {
+            } else if name.ends_with('%') {
                 self.emit_load_data_field(0, 5, 1)?;
                 self.emit_store_var_num(0, name)?;
+            } else {
+                self.emit_load_data_field(0, 5, 1)?;
+                self.emit_conv_int_to_fp(0, 0, 1)?;
+                self.emit_fmov_fp_gp(0, 1, 0)?;
+                self.emit_store_var_bits(0, 1, name)?;
             }
             self.emit_branch(done_label);
             self.place_label(default_label);
@@ -5092,9 +6893,14 @@ impl Compiler {
             self.emit_move(2, 4)?; // len
             if is_str {
                 self.emit_store_string_var(name, 1, 2)?;
-            } else {
+            } else if name.ends_with('%') {
                 self.emit_val_regs(0)?;
+                self.emit_wrap_i32(0);
                 self.emit_store_var_num(0, name)?;
+            } else {
+                self.emit_val_fp_regs(0)?;
+                self.emit_fmov_fp_gp(0, 1, 0)?;
+                self.emit_store_var_bits(0, 1, name)?;
             }
         }
         Ok(())
@@ -5409,6 +7215,7 @@ fn compile_native_program_inner(
                 &mut next_slot,
                 &mut last_numeric,
                 &mut c_str_slots,
+                mode == ArmMode::Arm32,
             )?;
         }
         scan = skip_to.unwrap_or(scan + 1);
@@ -5452,6 +7259,12 @@ fn compile_native_program_inner(
         error_handler_prev: None,
         asm_cave_offset: None,
         data_addr_fixups: Vec::new(),
+        fp_consts: HashMap::new(),
+        fp_temp_cursor: 0,
+        float_fns: std::collections::HashSet::new(),
+        fn_params: HashMap::new(),
+        proc_params: HashMap::new(),
+        current_fn_float: false,
         current_line: 0,
         rng_state_offset: None,
         baremetal,
@@ -5477,6 +7290,26 @@ fn compile_native_program_inner(
         ArmMode::Arm32 => slot_count * 4,
     };
     if baremetal {
+        // Enable FP/SIMD at EL1 (CPACR FPEN / CP10+CP11 full access);
+        // Linux ELFs inherit this from the kernel at EL0.
+        match mode {
+            ArmMode::Arm64 => {
+                c.emit_word(0xD538_1041, "mrs x1, cpacr_el1");
+                c.emit_imm(0, 0x30_0000)?;
+                c.emit_word(0xAA00_0021, "orr x1, x1, x0");
+                c.emit_word(0xD518_1041, "msr cpacr_el1, x1");
+                c.emit_word(0xD503_3FDF, "isb");
+            }
+            ArmMode::Arm32 => {
+                c.emit_imm(0, 0xF0_0000)?;
+                c.emit_word(0xEE01_0F50, "mcr p15, 0, r0, c1, c0, 2");
+                c.emit_word(0xF57F_F06F, "isb");
+                // FPEXC.EN too (QEMU's A15 model requires it).
+                c.emit_imm(0, 0x4000_0000)?;
+                c.emit_word(0xEEE8_0A10, "vmsr fpexc, r0");
+                c.emit_word(0xF57F_F06F, "isb");
+            }
+        }
         // QEMU virt RAM is 128 MiB at 0x4000_0000; grow the stack from its top.
         match mode {
             ArmMode::Arm64 => {
@@ -5547,6 +7380,7 @@ fn compile_native_program_inner(
                             &mut fn_next_slot,
                             &mut fn_last,
                             &mut fn_str_slots,
+                            mode == ArmMode::Arm32,
                         )?;
                     }
                 }
@@ -5569,10 +7403,13 @@ fn compile_native_program_inner(
         str_keys.sort();
         str_keys.dedup();
         for key in &num_keys {
-            let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+            // Plain (float) globals are 8-byte cells on both modes;
+            // % globals keep the mode slot size.
+            let cell = if key.ends_with('%') { slot_size } else { 8 };
+            let pad = (cell - (c.data.len() % cell)) % cell;
             c.data.extend_from_slice(&vec![0; pad]);
             let offset = c.data.len();
-            c.data.extend_from_slice(&vec![0; slot_size]);
+            c.data.extend_from_slice(&vec![0; cell]);
             c.global_num_slots.insert(key.clone(), offset);
         }
         let mut str_offsets: Vec<usize> = Vec::new();
@@ -5722,8 +7559,15 @@ fn compile_native_program_inner(
                 let label = c.new_label();
                 if *is_fn {
                     c.functions.insert(name.to_ascii_uppercase(), label);
+                    c.fn_params
+                        .insert(name.to_ascii_uppercase(), params.clone());
+                    if !name.ends_with('%') && !name.ends_with('$') {
+                        c.float_fns.insert(name.to_ascii_uppercase());
+                    }
                 } else {
                     c.procedures.insert(name.to_ascii_uppercase(), label);
+                    c.proc_params
+                        .insert(name.to_ascii_uppercase(), params.clone());
                 }
                 let ret_params = if let Stmt::Def { ret_params, .. } = stmt {
                     ret_params.clone()
@@ -5794,8 +7638,18 @@ fn compile_native_program_inner(
             }
         }
     }
-    for (_is_fn, _name, label, start, end, params, ret_params) in definitions {
-        compile_native_function(&mut c, program, label, start, end, &params, &ret_params)?;
+    for (is_fn, name, label, start, end, params, ret_params) in definitions {
+        compile_native_function(
+            &mut c,
+            program,
+            label,
+            start,
+            end,
+            &params,
+            &ret_params,
+            &name,
+            is_fn,
+        )?;
     }
     c.patch_labels()?;
     c.patch_data()?;
@@ -5813,8 +7667,25 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
             indices,
             value,
         } if indices.is_empty() && !name.ends_with('$') => {
-            c.emit_expr(value, 0)?;
-            c.emit_store_var_num(0, name)?;
+            if name.ends_with('%') {
+                if c.is_float_expr(value) {
+                    // BBC % coercion: floor(x + 0.5), wrapped to i32.
+                    c.emit_expr_fp(value, 0)?;
+                    let half = c.fp_scratches_except(0)?.0;
+                    c.emit_fp_load_const(half, 0.5)?;
+                    c.emit_fp_binop(BinOp::Add, 0, 0, half)?;
+                    c.emit_fp_floor(0)?;
+                    c.emit_conv_fp_to_int(0, 1, 0)?;
+                } else {
+                    c.emit_expr(value, 0)?;
+                }
+                c.emit_wrap_i32(0);
+                c.emit_store_var_num(0, name)?;
+            } else {
+                c.emit_expr_fp(value, 0)?;
+                c.emit_fmov_fp_gp(0, 1, 0)?;
+                c.emit_store_var_bits(0, 1, name)?;
+            }
             Ok(())
         }
         Stmt::Assign {
@@ -6088,7 +7959,8 @@ fn compile_native_stmt(c: &mut Compiler, stmt: &Stmt) -> Result<()> {
                 let storage_offset = c.data.len();
                 c.data.resize(storage_offset + size as usize, 0);
                 let slot = c.ensure_global_num_slot(name)?;
-                c.data_addr_fixups.push((slot, storage_offset));
+                c.data_addr_fixups
+                    .push((slot, storage_offset, !name.ends_with('%')));
             }
             Ok(())
         }
@@ -6103,7 +7975,17 @@ fn collect_native_slots(
     next_slot: &mut usize,
     last_numeric: &mut Option<String>,
     str_slots: &mut HashMap<String, usize>,
+    arm32: bool,
 ) -> Result<()> {
+    // Plain (float) numeric variables occupy two 4-byte slots on
+    // Arm32 (one 8-byte slot on Arm64); % variables one slot.
+    let width = |key: &str| -> usize {
+        if arm32 && !key.ends_with('%') && !key.ends_with('$') {
+            2
+        } else {
+            1
+        }
+    };
     match stmt {
         Stmt::Assign {
             name,
@@ -6113,7 +7995,7 @@ fn collect_native_slots(
             let key = name.to_ascii_uppercase();
             if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key.clone()) {
                 e.insert(*next_slot);
-                *next_slot += 1;
+                *next_slot += width(&key);
             }
             *last_numeric = Some(key);
             if !matches!(
@@ -6135,7 +8017,7 @@ fn collect_native_slots(
             value,
         } if indices.is_empty() && name.ends_with('$') => {
             let key = name.to_ascii_uppercase();
-            if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key.clone()) {
                 let base = *next_slot;
                 e.insert(base);
                 *next_slot += 2; // ptr, len
@@ -6164,49 +8046,82 @@ fn collect_native_slots(
             ..
         } => {
             for nested in then_body.iter().chain(else_body.iter()) {
-                collect_native_slots(nested, slots, arrays, next_slot, last_numeric, str_slots)?;
+                collect_native_slots(
+                    nested,
+                    slots,
+                    arrays,
+                    next_slot,
+                    last_numeric,
+                    str_slots,
+                    arm32,
+                )?;
             }
         }
         Stmt::When { body, .. } | Stmt::Otherwise { body } => {
             for nested in body {
-                collect_native_slots(nested, slots, arrays, next_slot, last_numeric, str_slots)?;
+                collect_native_slots(
+                    nested,
+                    slots,
+                    arrays,
+                    next_slot,
+                    last_numeric,
+                    str_slots,
+                    arm32,
+                )?;
             }
         }
         Stmt::ElseWithIf(inner) => {
-            collect_native_slots(inner, slots, arrays, next_slot, last_numeric, str_slots)?;
+            collect_native_slots(
+                inner,
+                slots,
+                arrays,
+                next_slot,
+                last_numeric,
+                str_slots,
+                arm32,
+            )?;
         }
         Stmt::LineInput { targets, .. } => {
             for (name, _) in targets {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_slots.entry(key.clone())
+                    {
                         let base = *next_slot;
                         e.insert(base);
                         *next_slot += 2;
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    slots.entry(key.clone())
+                {
                     e.insert(*next_slot);
-                    *next_slot += 1;
+                    *next_slot += width(&key);
                 }
             }
         }
         Stmt::For { var, .. } => {
+            let key = var.to_ascii_uppercase();
             let next = *next_slot;
-            slots.entry(var.to_ascii_uppercase()).or_insert(next);
-            *next_slot += 1;
+            slots.entry(key.clone()).or_insert(next);
+            *next_slot += width(&key);
         }
         Stmt::Local(names) => {
             for name in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_slots.entry(key.clone())
+                    {
                         let base = *next_slot;
                         e.insert(base);
                         *next_slot += 2;
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    slots.entry(key.clone())
+                {
                     e.insert(*next_slot);
-                    *next_slot += 1;
+                    *next_slot += width(&key);
                 }
             }
         }
@@ -6214,14 +8129,18 @@ fn collect_native_slots(
             for (name, _) in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_slots.entry(key.clone())
+                    {
                         let base = *next_slot;
                         e.insert(base);
                         *next_slot += 2;
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    slots.entry(key.clone())
+                {
                     e.insert(*next_slot);
-                    *next_slot += 1;
+                    *next_slot += width(&key);
                 }
             }
         }
@@ -6229,14 +8148,18 @@ fn collect_native_slots(
             for name in names {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_slots.entry(key.clone())
+                    {
                         let base = *next_slot;
                         e.insert(base);
                         *next_slot += 2;
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    slots.entry(key.clone())
+                {
                     e.insert(*next_slot);
-                    *next_slot += 1;
+                    *next_slot += width(&key);
                 }
             }
         }
@@ -6244,14 +8167,18 @@ fn collect_native_slots(
             for name in [left, right] {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_slots.entry(key.clone())
+                    {
                         let base = *next_slot;
                         e.insert(base);
                         *next_slot += 2;
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    slots.entry(key.clone())
+                {
                     e.insert(*next_slot);
-                    *next_slot += 1;
+                    *next_slot += width(&key);
                 }
             }
         }
@@ -6259,14 +8186,18 @@ fn collect_native_slots(
             for (_, name, _) in items {
                 let key = name.to_ascii_uppercase();
                 if key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = str_slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_slots.entry(key.clone())
+                    {
                         let base = *next_slot;
                         e.insert(base);
                         *next_slot += 2;
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    slots.entry(key.clone())
+                {
                     e.insert(*next_slot);
-                    *next_slot += 1;
+                    *next_slot += width(&key);
                 }
             }
         }
@@ -6274,9 +8205,9 @@ fn collect_native_slots(
             for (name, _) in defs {
                 let key = name.to_ascii_uppercase();
                 if !key.ends_with('$') {
-                    if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = slots.entry(key.clone()) {
                         e.insert(*next_slot);
-                        *next_slot += 1;
+                        *next_slot += width(&key);
                     }
                 }
             }
@@ -6300,16 +8231,23 @@ fn collect_native_slots(
                 };
                 let key = name.to_ascii_uppercase();
                 let is_string = key.ends_with('$');
+                let is_float = !is_string && !key.ends_with('%');
+                let elem_slots = if is_string || (is_float && arm32) {
+                    2
+                } else {
+                    1
+                };
                 arrays.insert(
                     key,
                     ArraySlot {
                         base: *next_slot,
                         stride,
-                        len: size * if is_string { 2 } else { 1 },
+                        len: size * elem_slots,
                         data_offset: None,
+                        is_float,
                     },
                 );
-                *next_slot += size * if is_string { 2 } else { 1 };
+                *next_slot += size * elem_slots;
             }
         }
         _ => {}
@@ -6360,6 +8298,7 @@ fn compile_native_proc_call(
             "ARM compiler: unsupported PROC {name}"
         )));
     };
+    let proc_params = c.proc_params.get(&key).cloned().unwrap_or_default();
     let has_ret = ret_args.iter().any(|v| v.is_some());
     if has_ret {
         let mut call_args = args.to_vec();
@@ -6373,10 +8312,17 @@ fn compile_native_proc_call(
                 }
             }
         }
-        let allocated_inputs = c.emit_call_args(&call_args)?;
+        let allocated_inputs = c.emit_call_args_mode(&call_args, &proc_params)?;
         let mut extra = 0u32;
-        for a in &call_args {
-            extra += if c.is_string_expr(a) { 2 } else { 1 };
+        for (i, a) in call_args.iter().enumerate() {
+            let plain = proc_params
+                .get(i)
+                .is_some_and(|p| !p.ends_with('$') && !p.ends_with('%'));
+            extra += if c.is_string_expr(a) || (plain && c.mode == ArmMode::Arm32) {
+                2
+            } else {
+                1
+            };
         }
         for ret in ret_args.iter() {
             if ret.is_some() {
@@ -6411,7 +8357,7 @@ fn compile_native_proc_call(
         c.emit_call(label);
         c.emit_reclaim_call_args(allocated_inputs)?;
     } else {
-        let allocated_inputs = c.emit_call_args(args)?;
+        let allocated_inputs = c.emit_call_args_mode(args, &proc_params)?;
         c.emit_call(label);
         c.emit_reclaim_call_args(allocated_inputs)?;
     }
@@ -6617,6 +8563,9 @@ fn compile_native_range_with_exits(
                 Stmt::ReturnValue(expr) => {
                     if c.is_string_expr(expr) {
                         c.emit_string_value_to(expr, 1, 2)?;
+                    } else if c.current_fn_float {
+                        c.emit_expr_fp(expr, 0)?;
+                        c.emit_fmov_fp_gp(0, 1, 0)?;
                     } else {
                         c.emit_expr(expr, 0)?;
                     }
@@ -6679,6 +8628,34 @@ fn compile_native_for(
         Some(_) => return Err(BasicError::new("ARM compiler: FOR STEP must be constant")),
         None => 1.0,
     };
+    if !var.ends_with('%') {
+        // Float loop variable: FP start/check/increment.
+        c.emit_expr_fp(start, 0)?;
+        c.emit_fmov_fp_gp(0, 1, 0)?;
+        c.emit_store_var_bits(0, 1, var)?;
+        let check = c.new_label();
+        let done = c.new_label();
+        c.place_label(check);
+        let op = if step_value >= 0.0 {
+            BinOp::Gt
+        } else {
+            BinOp::Lt
+        };
+        let var_expr = Expr::Var(var.to_string());
+        c.emit_compare_branch(op, &var_expr, end, done, true)?;
+        let mut inner = exits;
+        inner.for_label = Some(done);
+        compile_native_range_with_exits(c, program, line_index + 1, next_index, inner)?;
+        c.emit_expr_fp(&var_expr, 0)?;
+        let tmp = c.fp_scratches_except(0)?.0;
+        c.emit_fp_load_const(tmp, step_value)?;
+        c.emit_fp_binop(BinOp::Add, 0, 0, tmp)?;
+        c.emit_fmov_fp_gp(0, 1, 0)?;
+        c.emit_store_var_bits(0, 1, var)?;
+        c.emit_branch(check);
+        c.place_label(done);
+        return Ok(done);
+    }
     c.emit_expr(start, 0)?;
     c.emit_store_var_num(0, var)?;
     let check = c.new_label();
@@ -6888,6 +8865,9 @@ fn compile_native_case_clause_body(
             Stmt::ReturnValue(expr) => {
                 if c.is_string_expr(expr) {
                     c.emit_string_value_to(expr, 1, 2)?;
+                } else if c.current_fn_float {
+                    c.emit_expr_fp(expr, 0)?;
+                    c.emit_fmov_fp_gp(0, 1, 0)?;
                 } else {
                     c.emit_expr(expr, 0)?;
                 }
@@ -7004,6 +8984,7 @@ fn emit_native_case_test(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_native_function(
     c: &mut Compiler,
     program: &Program,
@@ -7012,6 +8993,8 @@ fn compile_native_function(
     end: usize,
     params: &[String],
     ret_params: &[String],
+    name: &str,
+    is_fn: bool,
 ) -> Result<()> {
     let saved_slots = std::mem::take(&mut c.slots);
     let saved_str_slots = std::mem::take(&mut c.str_slots);
@@ -7022,6 +9005,8 @@ fn compile_native_function(
     let saved_done_label = c.done_label.take();
     let saved_error_handler = c.error_handler.take();
     let saved_arrays = std::mem::take(&mut c.arrays);
+    let saved_fn_float = c.current_fn_float;
+    c.current_fn_float = is_fn && !name.ends_with('%') && !name.ends_with('$');
     let mut slots = HashMap::new();
     let mut arrays = HashMap::new();
     let mut str_slots = HashMap::new();
@@ -7032,8 +9017,13 @@ fn compile_native_function(
             str_slots.insert(key, next_slot);
             next_slot += 2;
         } else {
+            let w = if c.mode == ArmMode::Arm32 && !key.ends_with('%') {
+                2
+            } else {
+                1
+            };
             slots.insert(key, next_slot);
-            next_slot += 1;
+            next_slot += w;
         }
     }
     let mut last = None;
@@ -7051,6 +9041,7 @@ fn compile_native_function(
                 &mut next_slot,
                 &mut last,
                 &mut str_slots,
+                c.mode == ArmMode::Arm32,
             )?;
         }
     }
@@ -7101,12 +9092,17 @@ fn compile_native_function(
         } else {
             let slot = *c.slots.get(&key).unwrap();
             c.emit_store(reg, slot)?;
-            reg += 1;
+            if c.mode == ArmMode::Arm32 && !key.ends_with('%') {
+                c.emit_store(reg + 1, slot + 1)?;
+                reg += 2;
+            } else {
+                reg += 1;
+            }
         }
     }
     // For RETURN params: caller passes addresses in regs after normal args.
     // Save those addresses into temp slots so we can write back on return.
-    let mut ret_ptr_slots: Vec<(usize, usize, bool)> = Vec::new(); // (param_slot, ptr_temp_slot, is_string)
+    let mut ret_ptr_slots: Vec<(usize, usize, bool, bool)> = Vec::new(); // (param_slot, ptr_temp_slot, is_string, is_plain_float)
     let mut extra_reg = reg;
     for param in params {
         let key = param.to_ascii_uppercase();
@@ -7120,7 +9116,8 @@ fn compile_native_function(
             } else {
                 *c.slots.get(&key).unwrap()
             };
-            ret_ptr_slots.push((param_slot, ptr_slot, is_str));
+            let is_plain = !is_str && !key.ends_with('%');
+            ret_ptr_slots.push((param_slot, ptr_slot, is_str, is_plain));
             extra_reg += 1;
         }
     }
@@ -7143,19 +9140,26 @@ fn compile_native_function(
         let key = name.to_ascii_uppercase();
         // Remove any shadowing frame slot reserved while scanning; private storage
         // replaces it. BASIC PRIVATE is localized to this definition.
-        let pad = (slot_size - (c.data.len() % slot_size)) % slot_size;
+        let cell = if key.ends_with('$') {
+            slot_size * 2
+        } else if key.ends_with('%') {
+            slot_size
+        } else {
+            8
+        };
+        let pad = (cell - (c.data.len() % cell)) % cell;
         c.data.extend_from_slice(&vec![0; pad]);
         let offset = c.data.len();
         if key.ends_with('$') {
             c.str_slots.remove(&key);
             if !c.private_str_slots.contains_key(&key) {
-                c.data.extend_from_slice(&vec![0; slot_size * 2]); // ptr + len
+                c.data.extend_from_slice(&vec![0; cell]); // ptr + len
                 c.private_str_slots.insert(key, offset);
             }
         } else {
             c.slots.remove(&key);
             if !c.private_slots.contains_key(&key) {
-                c.data.extend_from_slice(&vec![0; slot_size]);
+                c.data.extend_from_slice(&vec![0; cell]);
                 c.private_slots.insert(key, offset);
             }
         }
@@ -7227,6 +9231,9 @@ fn compile_native_function(
     if let Some(expr) = inline_expr {
         if c.is_string_expr(&expr) {
             c.emit_string_value_to(&expr, 1, 2)?;
+        } else if c.current_fn_float {
+            c.emit_expr_fp(&expr, 0)?;
+            c.emit_fmov_fp_gp(0, 1, 0)?;
         } else {
             c.emit_expr(&expr, 0)?;
         }
@@ -7242,9 +9249,12 @@ fn compile_native_function(
     c.emit_imm(0, 0)?;
     c.emit_adr(1, 0);
     c.emit_imm(2, 0)?;
+    if c.current_fn_float && c.mode == ArmMode::Arm32 {
+        c.emit_imm(1, 0)?; // hi word of the f64 zero result pair
+    }
     c.place_label(return_label);
     // write back RETURN params
-    for (param_slot, ptr_slot, is_str) in ret_ptr_slots {
+    for (param_slot, ptr_slot, is_str, is_plain) in ret_ptr_slots {
         c.emit_load(1, ptr_slot)?; // destination caller slot address
         if is_str {
             c.emit_load(0, param_slot)?; // ptr
@@ -7256,6 +9266,11 @@ fn compile_native_function(
         } else {
             c.emit_load(0, param_slot)?;
             c.emit_store_base(0, 1)?;
+            if is_plain && c.mode == ArmMode::Arm32 {
+                c.emit_load(0, param_slot + 1)?;
+                c.emit_add_imm(1, 1, 4)?;
+                c.emit_store_base(0, 1)?;
+            }
         }
     }
     match c.mode {
@@ -7275,6 +9290,7 @@ fn compile_native_function(
             c.emit_word(0xE8BD_8800, "pop {r11, pc}");
         }
     }
+    c.current_fn_float = saved_fn_float;
     c.return_label = saved_return;
     c.line_labels = saved_line_labels;
     c.done_label = saved_done_label;
