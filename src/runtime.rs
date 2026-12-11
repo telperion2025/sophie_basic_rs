@@ -5684,7 +5684,10 @@ impl<C: ConsoleIO> Session<C> {
             self.edit_command(text);
             return;
         }
-        if upper.starts_with("LOAD ") || upper.starts_with("SAVE ") || upper.starts_with("APPEND ")
+        if upper.starts_with("LOAD ")
+            || upper.starts_with("SAVE ")
+            || upper.starts_with("SAVEO ")
+            || upper.starts_with("APPEND ")
         {
             self.file_command(text);
             return;
@@ -6009,10 +6012,10 @@ impl<C: ConsoleIO> Session<C> {
             "APPEND" => {
                 self.load_path(fname, false);
             }
-            "SAVE" if self.save_path(fname).is_err() => {
+            "SAVE" | "SAVEO" if self.save_path(fname).is_err() => {
                 self.write_out("No such file\n");
             }
-            "SAVE" => {}
+            "SAVE" | "SAVEO" => {}
             _ => {}
         }
     }
@@ -6158,8 +6161,72 @@ impl<C: ConsoleIO> Session<C> {
                         self.write_out("\n");
                     }
                 }
+                "CHAIN" => {
+                    if self.load_path(arg, true) {
+                        self.write_out("\n");
+                        self.run_stored();
+                    }
+                }
+                "CHDIR" => match std::env::set_current_dir(arg) {
+                    Ok(()) => {
+                        if let Ok(dir) = std::env::current_dir() {
+                            self.write_out(&format!("Dir. {}\n", dir.display()));
+                        }
+                    }
+                    Err(_) => self.write_out("No such directory\n"),
+                },
+                "EXEC" => match std::fs::read_to_string(arg) {
+                    Ok(content) => {
+                        for line in content.lines() {
+                            self.enter_line(line);
+                        }
+                    }
+                    Err(_) => self.write_out("No such file\n"),
+                },
+                "RENUMBER" => {
+                    let a: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+                    let parsed = if a.is_empty() {
+                        Some((10u32, 10u32))
+                    } else {
+                        let parts: Vec<&str> = a.split(',').collect();
+                        let st = if parts.len() > 1 {
+                            parts[1].parse::<u32>().ok()
+                        } else {
+                            Some(10)
+                        };
+                        match (parts.first().and_then(|x| x.parse::<u32>().ok()), st) {
+                            (Some(st0), Some(st1)) if parts.len() <= 2 && st1 > 0 => {
+                                Some((st0, st1))
+                            }
+                            _ => None,
+                        }
+                    };
+                    match parsed {
+                        Some((start, step)) => {
+                            self.renumber(start, step);
+                            self.write_out("Renumbered\n");
+                        }
+                        None => self.write_out("Mistake\n"),
+                    }
+                }
+                "LVAR" => {
+                    let mut out = String::new();
+                    for name in self.rt.vars.keys() {
+                        out.push_str(name);
+                        out.push('\n');
+                    }
+                    self.write_out(&out);
+                }
+                "DELETE" => match std::fs::remove_file(arg) {
+                    Ok(()) => self.write_out("Deleted\n"),
+                    Err(_) => self.write_out("No such file\n"),
+                },
+                // No-ops in the Rust screen model: *FX takes no
+                // action in the reference either, and pointer
+                // visibility has no rendering counterpart here.
+                "FX" | "POINTER" => {}
                 "HELP" => {
-                    self.write_out("SOPHIE BASIC: *SAVE *LOAD *CAT *DIR *TYPE *HELP\n");
+                    self.write_out("SOPHIE BASIC v0.5: *SAVE *LOAD *CHAIN *CAT *DIR *CHDIR *TYPE *EXEC *DELETE *RENUMBER *LVAR *FX *POINTER *HELP *EDIT\n");
                 }
                 _ => self.write_out("Bad command\n"),
             }

@@ -364,6 +364,38 @@ fn repl_key_command() {
 
 #[cfg(feature = "std")]
 #[test]
+fn repl_star_commands() {
+    let dir = std::env::temp_dir().join(format!("sophie_star_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exec_path = dir.join("exec.bas");
+    std::fs::write(&exec_path, "PRINT 7\n").unwrap();
+    let save_path = dir.join("saved.bas");
+    let mut session = Session::with_input(Vec::new());
+    session.enter_line("10 X=1");
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("*FX");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("*POINTER OFF");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("*LVAR");
+    assert_eq!(session.take_output(), "X\n");
+    session.enter_line("*DELETE nosuchfile_xyz.txt");
+    assert_eq!(session.take_output(), "No such file\n");
+    session.enter_line("*RENUMBER");
+    assert_eq!(session.take_output(), "Renumbered\n");
+    session.enter_line(&format!("*EXEC {}", exec_path.display()));
+    assert_eq!(session.take_output(), "         7\n");
+    session.enter_line(&format!("SAVEO {}", save_path.display()));
+    assert_eq!(session.take_output(), "");
+    assert!(save_path.exists());
+    session.enter_line("*CHDIR /nonexistent_dir_xyz");
+    assert_eq!(session.take_output(), "No such directory\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "std")]
+#[test]
 fn repl_load_save_roundtrip() {
     let path = std::env::temp_dir().join(format!("sophie_repl_{}.bas", std::process::id()));
     let mut session = Session::with_input(Vec::new());
