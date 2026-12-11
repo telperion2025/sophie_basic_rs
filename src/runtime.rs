@@ -1121,6 +1121,14 @@ pub struct Runtime<'a, C = QueueConsole> {
     /// embedders/test harnesses that want a guardrail should set
     /// it via `with_step_limit`; hosted runs are unbounded.
     step_limit: Option<usize>,
+    /// REPL debug state (TRACE/STEP/BREAK), mirroring the Python
+    /// reference: trace prints "[line] " per executed line, step
+    /// prints and waits for a console line when the line changes,
+    /// breaks halt execution at the given line numbers.
+    trace_on: bool,
+    step_on: bool,
+    breaks: alloc::collections::BTreeSet<i64>,
+    step_last_line: Option<i64>,
     /// Nested user-call activations (PROC/FN/method/GOSUB). The
     /// interpreter is recursive over spans, so depth is capped to
     /// report a BASIC `No room` error instead of overflowing the
@@ -1241,6 +1249,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             hw_next: 0,
             steps: 0,
             step_limit: None,
+            trace_on: false,
+            step_on: false,
+            breaks: alloc::collections::BTreeSet::new(),
+            step_last_line: None,
             call_depth: 0,
             call_depth_limit: 512,
             functions: HashMap::new(),
@@ -1436,6 +1448,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         end_stmt: usize,
         stop_on_return: bool,
     ) -> Result<Flow> {
+        if self.call_depth == 0 && start_line == 0 && start_stmt == 0 {
+            self.step_last_line = None;
+        }
         let mut index = start_line;
         let mut stmt_from = start_stmt;
         'lines: while index < self.program().lines.len() {
@@ -1445,6 +1460,22 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let line = &self.program().lines[index];
             let number = line.number;
             let statements = line.statements.clone();
+            // Debug hooks (per executed line; the Python reference
+            // traces per IR op, so multi-statement lines print once
+            // here where they may print per statement there).
+            if self.step_on && self.step_last_line != Some(number as i64) {
+                self.step_last_line = Some(number as i64);
+                self.console.write(format!("[{number}] ").as_bytes());
+                let _ = self.console.read_line();
+            }
+            if self.breaks.contains(&(number as i64)) {
+                self.console
+                    .write(format!("\nBreak at line {number}\n").as_bytes());
+                return Ok(Flow::End);
+            }
+            if self.trace_on {
+                self.console.write(format!("[{number}] ").as_bytes());
+            }
             let mut si = stmt_from;
             while si < statements.len() {
                 if index == end_line && si >= end_stmt {
@@ -5322,7 +5353,7 @@ struct StoredLine {
     statements: Rc<Vec<Stmt>>,
 }
 
-const REPL_HELP: &str = "  AUTO [start[,step]]\n  RENUMBER [start[,step]]\n  LVAR\n  LIST [n|a-b|a-|-b]\n  LOAD/SAVE/APPEND file\n  NEW\n  OLD\n  RUN\n  QUIT\n";
+const REPL_HELP: &str = "  AUTO [start[,step]]\n  RENUMBER [start[,step]]\n  LVAR\n  LIST [n|a-b|a-|-b]\n  LOAD/SAVE/APPEND file\n  EDIT [n]\n  TRACE ON|OFF\n  STEP ON|OFF\n  BREAK/UNBREAK [n]\n  NEW\n  OLD\n  RUN\n  QUIT\n";
 
 /// Interactive session: a persistent interpreter plus a stored
 /// program edited line by line (mirrors the original's
@@ -5509,6 +5540,46 @@ impl<C: ConsoleIO> Session<C> {
             self.lvar_command();
             return;
         }
+        if upper == "TRACE" || upper.starts_with("TRACE ") {
+            let arg = text[5..].trim().to_ascii_uppercase();
+            let on = arg != "OFF" && arg != "0";
+            self.rt.trace_on = on;
+            self.write_out(if on { "TRACE ON\n" } else { "TRACE OFF\n" });
+            return;
+        }
+        if upper == "STEP" || upper.starts_with("STEP ") {
+            let arg = text[4..].trim().to_ascii_uppercase();
+            if matches!(arg.as_str(), "ON" | "OFF" | "1" | "0") {
+                let on = matches!(arg.as_str(), "ON" | "1");
+                self.rt.step_on = on;
+                self.rt.step_last_line = None;
+                self.write_out(if on { "STEP ON\n" } else { "STEP OFF\n" });
+            }
+            return;
+        }
+        if upper == "BREAK" || upper.starts_with("BREAK ") {
+            let arg = text[5..].trim();
+            if arg.is_empty() {
+                let list: Vec<String> = self.rt.breaks.iter().map(|n| n.to_string()).collect();
+                self.write_out(&format!("Breakpoints: {}\n", list.join(" ")));
+            } else if let Ok(n) = arg.parse::<i64>() {
+                self.rt.breaks.insert(n);
+            }
+            return;
+        }
+        if upper == "UNBREAK" || upper.starts_with("UNBREAK ") {
+            let arg = text[7..].trim();
+            if let Ok(n) = arg.parse::<i64>() {
+                self.rt.breaks.remove(&n);
+            } else {
+                self.rt.breaks.clear();
+            }
+            return;
+        }
+        if upper == "EDIT" || upper.starts_with("EDIT ") {
+            self.edit_command(text);
+            return;
+        }
         if upper.starts_with("LOAD ") || upper.starts_with("SAVE ") || upper.starts_with("APPEND ")
         {
             self.file_command(text);
@@ -5608,7 +5679,10 @@ impl<C: ConsoleIO> Session<C> {
 
     fn print_list(&mut self, lo: Option<u32>, hi: Option<u32>) {
         let mut out = String::new();
-        for (number, stored) in &self.lines {
+        let mut numbers: Vec<u32> = self.lines.keys().copied().collect();
+        numbers.sort_unstable();
+        for number in &numbers {
+            let stored = &self.lines[number];
             if lo.is_some_and(|lo| *number < lo) || hi.is_some_and(|hi| *number > hi) {
                 continue;
             }
@@ -5677,6 +5751,114 @@ impl<C: ConsoleIO> Session<C> {
         }
         self.lines = new_lines;
         self.rebuild_program();
+    }
+
+    /// Line-oriented EDIT session (mirrors the Python reference):
+    /// EDIT [n] lists line n (or the whole program), EDIT PROC|FN
+    /// [name] lists matching definitions, then prompts EDIT> for
+    /// F needle / R old>>new / L / D n / numbered replacements /
+    /// replacement text for the current line, until blank/Q.
+    fn edit_command(&mut self, text: &str) {
+        let rest = text[4..].trim();
+        let upper_rest = rest.to_ascii_uppercase();
+        let mut cur: Option<u32> = None;
+        if upper_rest.starts_with("PROC") || upper_rest.starts_with("FN") {
+            let mut parts = rest.split_whitespace();
+            let kind = parts.next().unwrap_or("").to_ascii_uppercase();
+            let name = parts.next().map(|s| s.to_string());
+            let mut nums: Vec<u32> = self.lines.keys().copied().collect();
+            nums.sort_unstable();
+            for n in nums {
+                let Some(stored) = self.lines.get(&n) else {
+                    continue;
+                };
+                let trimmed = stored.body.trim_start().to_ascii_uppercase();
+                let head = format!("DEF {kind}");
+                if !trimmed.starts_with(&head) {
+                    continue;
+                }
+                if let Some(name) = &name {
+                    let after = trimmed[head.len()..].trim_start();
+                    let word: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                        .collect();
+                    if !word.eq_ignore_ascii_case(name) {
+                        continue;
+                    }
+                }
+                let body = self.lines[&n].body.clone();
+                self.write_out(&format!("{n} {body}\n"));
+            }
+        } else if let Ok(n) = rest.parse::<u32>() {
+            cur = Some(n);
+            if let Some(stored) = self.lines.get(&n) {
+                let body = stored.body.clone();
+                self.write_out(&format!("{n} {body}\n"));
+            }
+        } else {
+            self.print_list(None, None);
+        }
+        loop {
+            self.write_out("EDIT> ");
+            let Some(line) = self.rt.console.read_line() else {
+                return;
+            };
+            let t = line.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("Q")
+                || t.eq_ignore_ascii_case("QUIT")
+                || t.eq_ignore_ascii_case("EXIT")
+            {
+                return;
+            }
+            let tu = t.to_ascii_uppercase();
+            if tu.starts_with("F ") {
+                let needle = t[2..].trim().to_ascii_uppercase();
+                let mut nums: Vec<u32> = self.lines.keys().copied().collect();
+                nums.sort_unstable();
+                for n in nums {
+                    let body = self.lines[&n].body.clone();
+                    if body.to_ascii_uppercase().contains(&needle) {
+                        self.write_out(&format!("{n} {body}\n"));
+                    }
+                }
+            } else if tu.starts_with("R ") && t.contains(">>") {
+                let (old, new) = t[2..].split_once(">>").unwrap_or(("", ""));
+                let mut count = 0usize;
+                let mut changed: Vec<(u32, String)> = Vec::new();
+                let mut nums: Vec<u32> = self.lines.keys().copied().collect();
+                nums.sort_unstable();
+                for n in nums {
+                    let body = self.lines[&n].body.clone();
+                    let c = if old.is_empty() {
+                        0
+                    } else {
+                        body.matches(old).count()
+                    };
+                    if c > 0 {
+                        count += c;
+                        changed.push((n, body.replace(old, new)));
+                    }
+                }
+                for (n, new_body) in changed {
+                    self.enter_numbered(n, &new_body);
+                }
+                self.write_out(&format!("{count} replacement(s)\n"));
+            } else if tu == "L" || tu == "LIST" {
+                self.print_list(None, None);
+            } else if tu.starts_with("D ") && t[2..].trim().parse::<u32>().is_ok() {
+                let n: u32 = t[2..].trim().parse().unwrap();
+                self.lines.remove(&n);
+                self.rebuild_program();
+            } else if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                self.enter_line(t);
+            } else if let Some(cur_line) = cur {
+                self.enter_line(&format!("{cur_line} {t}"));
+            } else {
+                self.write_out("Mistake\n");
+            }
+        }
     }
 
     fn lvar_command(&mut self) {

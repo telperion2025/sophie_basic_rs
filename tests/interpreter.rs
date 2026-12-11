@@ -301,6 +301,53 @@ fn repl_auto_and_renumber() {
     assert_eq!(session.take_output(), "ok\n");
 }
 
+#[test]
+fn repl_trace_step_break() {
+    let mut session = Session::with_input(vec![String::new(), String::new()]);
+    session.enter_line("10 PRINT \"A\"");
+    session.enter_line("20 PRINT \"B\"");
+    session.enter_line("TRACE");
+    assert_eq!(session.take_output(), "TRACE ON\n");
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "[10] A\n[20] B\n");
+    session.enter_line("TRACE OFF");
+    assert_eq!(session.take_output(), "TRACE OFF\n");
+    session.enter_line("BREAK 20");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("BREAK");
+    assert_eq!(session.take_output(), "Breakpoints: 20\n");
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "A\n\nBreak at line 20\n");
+    session.enter_line("UNBREAK 20");
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "A\nB\n");
+    session.enter_line("STEP ON");
+    assert_eq!(session.take_output(), "STEP ON\n");
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "[10] A\n[20] B\n");
+    session.enter_line("STEP OFF");
+    assert_eq!(session.take_output(), "STEP OFF\n");
+}
+
+#[test]
+fn repl_edit_session() {
+    let mut session = Session::with_input(vec![
+        "PRINT \"NEW\"".to_string(),
+        "L".to_string(),
+        "D 20".to_string(),
+        "Q".to_string(),
+    ]);
+    session.enter_line("10 PRINT \"HELLO\"");
+    session.enter_line("20 PRINT \"TWO\"");
+    session.enter_line("EDIT 10");
+    assert_eq!(
+        session.take_output(),
+        "10 PRINT \"HELLO\"\nEDIT> EDIT> 10 PRINT \"NEW\"\n20 PRINT \"TWO\"\nEDIT> EDIT> "
+    );
+    session.enter_line("RUN");
+    assert_eq!(session.take_output(), "NEW\n");
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn repl_load_save_roundtrip() {
