@@ -96,10 +96,9 @@ pub fn parse_program(source: &str) -> Result<Program> {
             map.insert(number, Rc::new(vec![Stmt::Nop]));
             continue;
         }
-        let stmts = if tokens
-            .first()
-            .is_some_and(|t| t.is_ident("IF") || t.is_ident("WHEN") || t.is_ident("OTHERWISE"))
-        {
+        let stmts = if tokens.first().is_some_and(|t| {
+            t.is_ident("IF") || t.is_ident("WHEN") || t.is_ident("OTHERWISE") || t.is_ident("DEF")
+        }) {
             vec![parse_statement(&tokens).map_err(|e| at_line(e, number))?]
         } else {
             let mut out = Vec::new();

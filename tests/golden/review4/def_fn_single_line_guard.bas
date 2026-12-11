@@ -1,0 +1,2 @@
+10 PRINT FNd(4):END
+20 DEF FNd(X)=X*2

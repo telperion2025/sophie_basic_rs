@@ -4013,6 +4013,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         rest_base: usize,
         for_stmt: usize,
     ) -> Result<Flow> {
+        // for_stmt is already a notional (flattened) index.
         let (next_line, next_stmt) = self.find_matching(line_index, for_stmt, "NEXT")?;
         let start_value = self.eval(start)?.as_num()?;
         let end_value = self.eval(end)?.as_num()?;
@@ -4039,15 +4040,23 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             // ELSE on its line segment: the pass is complete (BBC
             // skips to end of line, NEXT still runs). Shapes where
             // the ELSE belongs after NEXT error at find_matching.
+            let mut b2_line = line_index + 1;
+            let mut b2_stmt = 0;
             match self.exec_inline_block(rest, line_index, rest_base)? {
                 Flow::Next | Flow::Exit(ExitKind::Next) | Flow::Exit(ExitKind::Else) => {}
+                Flow::JumpTo(tl, ts) if (tl, ts) <= (next_line, next_stmt) => {
+                    // Inner dynamic loop finished at its NEXT; resume
+                    // this pass from its landing point.
+                    b2_line = tl;
+                    b2_stmt = ts;
+                }
                 Flow::Exit(ExitKind::For) => {
                     exited = true;
                     break 'dyn_for;
                 }
                 other => return Ok(other),
             }
-            match self.exec_span(line_index + 1, 0, next_line, next_stmt, true)? {
+            match self.exec_span(b2_line, b2_stmt, next_line, next_stmt, true)? {
                 Flow::Next | Flow::Exit(ExitKind::Else) => {}
                 Flow::Exit(ExitKind::For) => {
                     exited = true;
@@ -4079,12 +4088,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             if !self.eval(cond)?.truthy() {
                 break;
             }
+            let mut b2_line = line_index + 1;
+            let mut b2_stmt = 0;
             match self.exec_inline_block(rest, line_index, rest_base)? {
                 Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::JumpTo(tl, ts) if (tl, ts) <= (end_line, end_stmt) => {
+                    b2_line = tl;
+                    b2_stmt = ts;
+                }
                 Flow::Exit(ExitKind::While) => break 'dyn_while,
                 other => return Ok(other),
             }
-            match self.exec_span(line_index + 1, 0, end_line, end_stmt, true)? {
+            match self.exec_span(b2_line, b2_stmt, end_line, end_stmt, true)? {
                 Flow::Next | Flow::Exit(ExitKind::Else) => {}
                 Flow::Exit(ExitKind::While) => break 'dyn_while,
                 other => return Ok(other),
@@ -4109,12 +4124,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             _ => return Err(BasicError::new("Mistake")),
         };
         'dyn_repeat: loop {
+            let mut b2_line = line_index + 1;
+            let mut b2_stmt = 0;
             match self.exec_inline_block(rest, line_index, rest_base)? {
                 Flow::Next | Flow::Exit(ExitKind::Else) => {}
+                Flow::JumpTo(tl, ts) if (tl, ts) <= (until_line, until_stmt) => {
+                    b2_line = tl;
+                    b2_stmt = ts;
+                }
                 Flow::Exit(ExitKind::Repeat) => break 'dyn_repeat,
                 other => return Ok(other),
             }
-            match self.exec_span(line_index + 1, 0, until_line, until_stmt, true)? {
+            match self.exec_span(b2_line, b2_stmt, until_line, until_stmt, true)? {
                 Flow::Next | Flow::Exit(ExitKind::Else) => {}
                 Flow::Exit(ExitKind::Repeat) => break 'dyn_repeat,
                 other => return Ok(other),
@@ -4384,7 +4405,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn exec_while(&mut self, cond: &Expr, line_index: usize, while_stmt: usize) -> Result<Flow> {
-        let (end_line, end_stmt) = self.find_matching(line_index, while_stmt, "ENDWHILE")?;
+        let (end_line, end_stmt) = self.find_matching(
+            line_index,
+            self.notional_index(line_index, while_stmt),
+            "ENDWHILE",
+        )?;
         while self.eval(cond)?.truthy() {
             match self.exec_span(line_index, while_stmt + 1, end_line, end_stmt, true)? {
                 Flow::Next => {}
@@ -4396,7 +4421,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn exec_repeat(&mut self, line_index: usize, repeat_stmt: usize) -> Result<Flow> {
-        let (until_line, until_stmt) = self.find_matching(line_index, repeat_stmt, "UNTIL")?;
+        let (until_line, until_stmt) = self.find_matching(
+            line_index,
+            self.notional_index(line_index, repeat_stmt),
+            "UNTIL",
+        )?;
         let until_cond = match self.program().lines[until_line].statements.get(until_stmt) {
             Some(Stmt::Until(expr)) => expr.clone(),
             _ => return Err(BasicError::new("Mistake")),
@@ -4419,18 +4448,81 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// openers earlier on the same line belong to outer loops (two
     /// REPEATs on one line previously matched the inner loop to the
     /// outer UNTIL and hung).
+    /// Number of flattened statement events before top-level
+    /// statement `top_idx` on a line (an inline IF counts as one
+    /// event itself plus its branch statements, in order). This
+    /// is the index space find_matching scans in.
+    fn notional_index(&self, line_index: usize, top_idx: usize) -> usize {
+        fn count_events(stmt: &Stmt) -> usize {
+            1 + match stmt {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => then_body
+                    .iter()
+                    .chain(else_body.iter())
+                    .map(count_events)
+                    .sum::<usize>(),
+                _ => 0,
+            }
+        }
+        self.program().lines[line_index]
+            .statements
+            .iter()
+            .take(top_idx)
+            .map(count_events)
+            .sum()
+    }
+
+    /// Finds the closer matching the opener at flattened position
+    /// `start_stmt` (notional index within `start_line`, see
+    /// notional_index). The scan walks a flattened event stream
+    /// (descending into inline IF bodies) so loops opened inside
+    /// inline branches count toward depth. Returns the closer's
+    /// top-level (line, stmt) position; a closer nested inside an
+    /// inline IF returns the position just after that IF.
     fn find_matching(
         &self,
         start_line: usize,
         start_stmt: usize,
         closing: &str,
     ) -> Result<(usize, usize)> {
-        let mut depth = 0i32;
-        for (index, line) in self.program().lines.iter().enumerate().skip(start_line) {
-            for (stmt_idx, stmt) in line.statements.iter().enumerate() {
-                if index == start_line && stmt_idx <= start_stmt {
-                    continue;
-                }
+        #[derive(PartialEq)]
+        enum Walk {
+            Continue,
+            Matched,
+            MatchedNested,
+        }
+        fn count_events(stmt: &Stmt) -> usize {
+            1 + match stmt {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => then_body
+                    .iter()
+                    .chain(else_body.iter())
+                    .map(count_events)
+                    .sum::<usize>(),
+                _ => 0,
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            stmt: &Stmt,
+            closing: &str,
+            depth: &mut i32,
+            flat: &mut usize,
+            skip_until: Option<usize>,
+            nested: bool,
+            entry_depth: i32,
+            opener_in_body: bool,
+        ) -> Walk {
+            let my_flat = *flat;
+            *flat += 1;
+            let skipped = skip_until.is_some_and(|limit| my_flat <= limit);
+            if !skipped {
                 let (open, close) = match closing {
                     "NEXT" => (is_for(stmt), is_next(stmt)),
                     "ENDWHILE" => (is_while(stmt), is_endwhile(stmt)),
@@ -4438,7 +4530,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     _ => (false, false),
                 };
                 if open {
-                    depth += 1;
+                    *depth += 1;
+                    return Walk::Continue;
                 }
                 if close {
                     // NEXT var1,var2,... closes one loop per variable.
@@ -4446,10 +4539,86 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         Stmt::Next(vars) => vars.len().max(1) as i32,
                         _ => 1,
                     };
-                    depth -= closed;
-                    if depth < 0 {
-                        return Ok((index, stmt_idx));
+                    if nested && *depth <= entry_depth {
+                        // Closer for an opener outside this body:
+                        // ignore it unless the sought opener is in
+                        // this body, where it is the match.
+                        return if opener_in_body {
+                            *depth -= closed;
+                            Walk::MatchedNested
+                        } else {
+                            Walk::Continue
+                        };
                     }
+                    *depth -= closed;
+                    if *depth < 0 {
+                        return if nested {
+                            Walk::MatchedNested
+                        } else {
+                            Walk::Matched
+                        };
+                    }
+                    if nested && *depth < entry_depth {
+                        // Overshoot: also matched an opener outside
+                        // the body (multi-var NEXT).
+                        return Walk::MatchedNested;
+                    }
+                    return Walk::Continue;
+                }
+            }
+            if let Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } = stmt
+            {
+                let body_entry = *depth;
+                for sub in then_body.iter().chain(else_body.iter()) {
+                    match walk(
+                        sub,
+                        closing,
+                        depth,
+                        flat,
+                        skip_until,
+                        true,
+                        body_entry,
+                        opener_in_body,
+                    ) {
+                        Walk::Continue => {}
+                        _ => return Walk::MatchedNested,
+                    }
+                }
+            }
+            Walk::Continue
+        }
+        let mut depth = 0i32;
+        for (index, line) in self.program().lines.iter().enumerate().skip(start_line) {
+            let mut flat = 0usize;
+            let skip_until = if index == start_line {
+                Some(start_stmt)
+            } else {
+                None
+            };
+            for (stmt_idx, stmt) in line.statements.iter().enumerate() {
+                // Does the sought opener (at notional start_stmt)
+                // live inside this top-level statement's body?
+                let opener_here = index == start_line
+                    && flat <= start_stmt
+                    && start_stmt < flat + count_events(stmt);
+                let entry_depth = depth;
+                match walk(
+                    stmt,
+                    closing,
+                    &mut depth,
+                    &mut flat,
+                    skip_until,
+                    false,
+                    entry_depth,
+                    opener_here,
+                ) {
+                    Walk::Matched => return Ok((index, stmt_idx)),
+                    Walk::MatchedNested => return Ok((index, stmt_idx + 1)),
+                    Walk::Continue => {}
                 }
             }
         }

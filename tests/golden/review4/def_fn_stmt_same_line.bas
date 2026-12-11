@@ -1,0 +1,3 @@
+10 PRINT FNf(2):END
+20 DEF FNf(X):Y=X*3
+30 =Y
