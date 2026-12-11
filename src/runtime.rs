@@ -84,7 +84,7 @@ impl Array {
 struct FunctionDef {
     start: usize,
     end: usize,
-    params: Vec<String>,
+    params: Rc<Vec<Rc<str>>>,
     ret_params: Vec<String>,
     is_fn: bool,
     inline: Option<Expr>,
@@ -96,7 +96,7 @@ struct FunctionDef {
 /// (end_line,end_stmt) in the program, terminator excluded.
 #[derive(Debug, Clone)]
 struct MethodDef {
-    params: Vec<String>,
+    params: Rc<Vec<Rc<str>>>,
     is_fn: bool,
     start_line: usize,
     start_stmt: usize,
@@ -1135,7 +1135,7 @@ pub struct Runtime<'a, C = QueueConsole> {
     /// host stack; embedders on big-stack threads may raise it.
     call_depth: usize,
     call_depth_limit: usize,
-    functions: HashMap<String, FunctionDef>,
+    functions: HashMap<String, Rc<FunctionDef>>,
     data: Vec<(u32, Value)>,
     data_pos: usize,
     return_value: Option<Value>,
@@ -1174,7 +1174,9 @@ pub struct Runtime<'a, C = QueueConsole> {
     /// Param/LOCAL names per activation, shadowing member fields
     /// during unqualified variable resolution (parallel push/pop
     /// with the frames stack in the call paths).
-    local_shadow: Vec<Vec<String>>,
+    local_shadow: Vec<Rc<Vec<Rc<str>>>>,
+    saved_pool: Vec<Vec<(Rc<str>, Option<Value>)>>,
+    str_pool: Vec<String>,
     events: VecDeque<(i64, Option<Value>)>,
     last_event: Option<(i64, Option<Value>)>,
     on_event: HashMap<i64, EventHandler>,
@@ -1288,6 +1290,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             me_stack: Vec::new(),
             with_stack: Vec::new(),
             local_shadow: Vec::new(),
+            saved_pool: Vec::new(),
+            str_pool: Vec::new(),
             events: VecDeque::new(),
             last_event: None,
             on_event: HashMap::new(),
@@ -1349,15 +1353,15 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         };
                         self.functions.insert(
                             name.clone(),
-                            FunctionDef {
+                            Rc::new(FunctionDef {
                                 start: line_index,
                                 end,
-                                params: params.clone(),
+                                params: shared_params(params),
                                 ret_params: ret_params.clone(),
                                 is_fn: *is_fn,
                                 inline: inline.clone(),
                                 inline_stmts: body.clone(),
-                            },
+                            }),
                         );
                     }
                     Stmt::Data(values) => {
@@ -1683,7 +1687,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         } else {
                             vec![data.unwrap_or(Value::Num(0.0))]
                         };
-                        self.call_proc_values(&name, args)?;
+                        self.call_proc_values(&name, &args)?;
                         Ok(Flow::Next)
                     }
                     EventHandler::Gosub(target) => {
@@ -1728,7 +1732,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         } else {
                             Vec::new()
                         };
-                        self.call_method(obj, &member, args)?;
+                        self.call_method(obj, &member, &args)?;
                         Ok(Flow::Next)
                     }
                 }
@@ -1989,7 +1993,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     };
                     match prop_obj {
                         Some(obj) => {
-                            self.call_method(obj, &format!("{upper}#SET"), vec![value])?;
+                            self.call_method(obj, &format!("{upper}#SET"), &[value])?;
                         }
                         None => self.set_var(name, value)?,
                     }
@@ -2803,10 +2807,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             frame.extend(saved);
         }
         if let Some(top) = self.local_shadow.last_mut() {
+            let top = Rc::make_mut(top);
             for name in names {
                 let key = name.to_ascii_uppercase();
-                if key != "ERROR" && key != "DATA" && !top.contains(&key) {
-                    top.push(key);
+                if key != "ERROR" && key != "DATA" && !top.iter().any(|n| &**n == key.as_str()) {
+                    top.push(Rc::from(key.as_str()));
                 }
             }
         }
@@ -2876,12 +2881,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 .iter()
                 .any(|active| active == key)
         });
-        if let (Some(key), Some(names)) = (
-            self.call_stack.last().cloned(),
-            self.private_calls.last().cloned(),
-        ) {
-            if let Some(store) = self.private_store.get_mut(&key) {
-                for name in &names {
+        if let (Some(key), Some(names)) = (self.call_stack.last(), self.private_calls.last()) {
+            if let Some(store) = self.private_store.get_mut(key) {
+                for name in names.iter() {
                     if let Some(value) = self.vars.get(name).cloned() {
                         store.insert(name.clone(), value);
                     }
@@ -3038,8 +3040,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 return Ok(Flow::Next);
             }
         }
-        let lookup = name.to_ascii_uppercase().replace('.', "_");
-        if !self.functions.contains_key(&lookup) && !self.shadowed(&lookup) {
+        let lookup = fn_key_cow(name);
+        if !self.functions.contains_key(&*lookup) && !self.shadowed(&lookup) {
             // Unqualified call to a method of the current object
             // (including inherited methods, copied down at class
             // registration).
@@ -3047,19 +3049,19 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             if let Some(obj) = self.member_object() {
                 let callable = obj.obj_class().is_some_and(|class| {
                     self.classes.get(&class).is_some_and(|cls| {
-                        cls.props.contains(&lookup) || cls.methods.contains_key(&lookup)
+                        cls.props.contains(&*lookup) || cls.methods.contains_key(&*lookup)
                     })
                 });
                 if callable {
                     let values = self.eval_args(args)?;
-                    self.call_method(obj, &lookup, values)?;
+                    self.call_method(obj, &lookup, values.as_slice())?;
                     return Ok(Flow::Next);
                 }
             }
         }
         let def = self
             .functions
-            .get(&lookup)
+            .get(&*lookup)
             .cloned()
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
         if args.len() != def.params.len() {
@@ -3096,16 +3098,16 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 values.push(self.eval(arg)?);
             }
         }
-        self.run_proc_body(&def, &lookup, values, outputs)
+        self.run_proc_body(&def, &lookup, &values, outputs)
     }
 
     /// Calls a PROC by name with already-evaluated argument values
     /// (event handlers and other internal callers).
-    fn call_proc_values(&mut self, name: &str, values: Vec<Value>) -> Result<Flow> {
-        let lookup = name.to_ascii_uppercase().replace('.', "_");
+    fn call_proc_values(&mut self, name: &str, values: &[Value]) -> Result<Flow> {
+        let lookup = fn_key_cow(name);
         let def = self
             .functions
-            .get(&lookup)
+            .get(&*lookup)
             .cloned()
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
         if values.len() != def.params.len() {
@@ -3118,7 +3120,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         &mut self,
         def: &FunctionDef,
         lookup: &str,
-        values: Vec<Value>,
+        values: &[Value],
         outputs: Vec<(usize, String)>,
     ) -> Result<Flow> {
         self.enter_call()?;
@@ -3134,7 +3136,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         self.frames.push(Vec::new());
         self.error_saves.push(None);
         self.data_saves.push(None);
-        self.call_stack.push((false, lookup.to_string()));
+        {
+            let mut key_string = self.str_pool.pop().unwrap_or_default();
+            key_string.clear();
+            key_string.push_str(lookup);
+            self.call_stack.push((false, key_string));
+        }
         self.private_calls.push(Vec::new());
         let mut result: Result<Flow> = Ok(Flow::Next);
         for (idx, stmt) in def.inline_stmts.iter().enumerate() {
@@ -3160,7 +3167,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             out_values.push((caller.clone(), value));
         }
         self.restore_frame();
-        self.call_stack.pop();
+        if let Some((_, recycled)) = self.call_stack.pop() {
+            self.str_pool.push(recycled);
+        }
         self.local_shadow.pop();
         self.leave_call();
         self.restore_params(saved);
@@ -3175,10 +3184,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn call_fn(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
-        let lookup = name.to_ascii_uppercase().replace('.', "_");
+        let lookup = fn_key_cow(name);
         let def = self
             .functions
-            .get(&lookup)
+            .get(&*lookup)
             .cloned()
             .ok_or_else(|| BasicError::new(format!("No such FN/PROC {}", name)))?;
         if !def.is_fn {
@@ -3193,7 +3202,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
         };
         self.local_shadow.push(def.params.clone());
-        let saved = match self.bind_params(&def.params, values) {
+        let saved = match self.bind_params(&def.params, values.as_slice()) {
             Ok(saved) => saved,
             Err(error) => {
                 self.local_shadow.pop();
@@ -3204,7 +3213,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         self.frames.push(Vec::new());
         self.error_saves.push(None);
         self.data_saves.push(None);
-        self.call_stack.push((true, lookup.clone()));
+        {
+            let mut key_string = self.str_pool.pop().unwrap_or_default();
+            key_string.clear();
+            key_string.push_str(&lookup);
+            self.call_stack.push((true, key_string));
+        }
         self.private_calls.push(Vec::new());
         let result = if let Some(inline) = &def.inline {
             self.eval(inline)
@@ -3239,51 +3253,63 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
         };
         self.restore_frame();
-        self.call_stack.pop();
+        if let Some((_, recycled)) = self.call_stack.pop() {
+            self.str_pool.push(recycled);
+        }
         self.local_shadow.pop();
         self.leave_call();
         self.restore_params(saved);
         result
     }
 
-    fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>> {
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            values.push(self.eval(arg)?);
+    fn eval_args(&mut self, args: &[Expr]) -> Result<ArgValues> {
+        if args.len() <= 4 {
+            let mut buf: [Value; 4] = core::array::from_fn(|_| Value::Num(0.0));
+            for (index, arg) in args.iter().enumerate() {
+                buf[index] = self.eval(arg)?;
+            }
+            Ok(ArgValues::Small(buf, args.len()))
+        } else {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(self.eval(arg)?);
+            }
+            Ok(ArgValues::Heap(values))
         }
-        Ok(values)
     }
 
     fn bind_params(
         &mut self,
-        params: &[String],
-        values: Vec<Value>,
-    ) -> Result<Vec<(String, Option<Value>)>> {
+        params: &[Rc<str>],
+        values: &[Value],
+    ) -> Result<Vec<(Rc<str>, Option<Value>)>> {
         if params.len() != values.len() {
             return Err(BasicError::new("Mistake"));
         }
-        let mut saved = Vec::with_capacity(params.len());
-        for (param, value) in params.iter().zip(values) {
+        let mut saved = self.saved_pool.pop().unwrap_or_default();
+        saved.clear();
+        saved.reserve(params.len());
+        for (param, value) in params.iter().zip(values.iter()) {
             let old = var_get(&self.vars, param).cloned();
             saved.push((param.clone(), old));
-            self.set_var(param, value)?;
+            self.set_var(param, value.clone())?;
         }
         Ok(saved)
     }
 
-    fn restore_params(&mut self, saved: Vec<(String, Option<Value>)>) {
-        for (param, old) in saved.into_iter().rev() {
+    fn restore_params(&mut self, mut saved: Vec<(Rc<str>, Option<Value>)>) {
+        while let Some((param, old)) = saved.pop() {
             match old {
                 Some(value) => var_insert(&mut self.vars, &param, value),
                 None => {
-                    self.vars.remove(param.as_str());
-                    let upper = param.to_ascii_uppercase();
-                    if upper != param {
-                        self.vars.remove(&upper);
+                    self.vars.remove(&*param);
+                    if param.bytes().any(|b| b.is_ascii_lowercase()) {
+                        self.vars.remove(&param.to_ascii_uppercase());
                     }
                 }
             }
         }
+        self.saved_pool.push(saved);
     }
 
     fn find_class_end(&self, start: usize) -> usize {
@@ -3379,7 +3405,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                     cls.methods.insert(
                                         name.clone(),
                                         MethodDef {
-                                            params: Vec::new(),
+                                            params: Rc::new(Vec::new()),
                                             is_fn: true,
                                             start_line: gl,
                                             start_stmt: gs + 1,
@@ -3392,7 +3418,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                     cls.methods.insert(
                                         format!("{name}#SET"),
                                         MethodDef {
-                                            params,
+                                            params: shared_params(&params),
                                             is_fn: true,
                                             start_line: gl,
                                             start_stmt: gs + 1,
@@ -3416,7 +3442,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                     cls.methods.insert(
                                         key,
                                         MethodDef {
-                                            params,
+                                            params: shared_params(&params),
                                             is_fn,
                                             start_line: prop_start.0,
                                             start_stmt: prop_start.1 + 1,
@@ -3511,7 +3537,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                     cls.methods.insert(
                                         key.clone(),
                                         MethodDef {
-                                            params: params.clone(),
+                                            params: shared_params(params),
                                             is_fn: *is_fn,
                                             start_line: li,
                                             start_stmt: si + 1,
@@ -3598,7 +3624,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(())
     }
 
-    fn new_object(&mut self, cname: &str, args: Vec<Value>) -> Result<Value> {
+    fn new_object(&mut self, cname: &str, args: &[Value]) -> Result<Value> {
         self.ensure_classes()?;
         let key = cname.to_ascii_uppercase();
         let (fields, has_new) = {
@@ -3620,7 +3646,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(obj)
     }
 
-    fn call_method(&mut self, obj: Value, name: &str, args: Vec<Value>) -> Result<Value> {
+    fn call_method(&mut self, obj: Value, name: &str, args: &[Value]) -> Result<Value> {
         self.ensure_classes()?;
         let key = name.to_ascii_uppercase();
         let class_name = obj.obj_class().unwrap_or_default();
@@ -3646,8 +3672,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         self.frames.push(Vec::new());
         self.error_saves.push(None);
         self.data_saves.push(None);
-        self.call_stack
-            .push((def.is_fn, format!("{class_name}.{key}")));
+        {
+            let mut key_string = self.str_pool.pop().unwrap_or_default();
+            key_string.clear();
+            key_string.push_str(&class_name);
+            key_string.push('.');
+            key_string.push_str(&key);
+            self.call_stack.push((def.is_fn, key_string));
+        }
         self.private_calls.push(Vec::new());
         let with_base = self.with_stack.len();
         self.me_stack.push(obj.clone());
@@ -3693,7 +3725,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         self.on_error = saved_error_state.0;
         self.on_error_local = saved_error_state.1;
         self.on_error_prev = saved_error_state.2;
-        self.call_stack.pop();
+        if let Some((_, recycled)) = self.call_stack.pop() {
+            self.str_pool.push(recycled);
+        }
         self.local_shadow.pop();
         self.leave_call();
         self.restore_params(saved);
@@ -3721,7 +3755,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             .get(&class_name)
             .is_some_and(|cls| cls.props.contains(&member_upper));
         if is_prop {
-            self.call_method(obj, &format!("{member_upper}#SET"), vec![value])?;
+            self.call_method(obj, &format!("{member_upper}#SET"), &[value])?;
         } else {
             let has_field = match &obj {
                 Value::Obj(data) => data.borrow().fields.borrow().contains_key(&member_upper),
@@ -3754,7 +3788,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     fn shadowed(&self, key_upper: &str) -> bool {
         self.local_shadow
             .iter()
-            .any(|frame| frame.iter().any(|name| name == key_upper))
+            .any(|frame| frame.iter().any(|name| &**name == key_upper))
             || self
                 .private_calls
                 .iter()
@@ -3826,7 +3860,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             .get(&class_name)
             .is_some_and(|cls| cls.props.contains(&member));
         if is_prop {
-            return self.call_method(obj, &member, Vec::new());
+            return self.call_method(obj, &member, &[]);
         }
         let field = match &obj {
             Value::Obj(data) => data.borrow().fields.borrow().get(&member).cloned(),
@@ -3881,7 +3915,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             obj = self.read_member(obj, intermediate)?;
         }
         let values = self.eval_args(args)?;
-        self.call_method(obj, member, values)
+        self.call_method(obj, member, values.as_slice())
     }
 
     /// If `base` currently holds an object (or is SUPER/ME), returns
@@ -4267,7 +4301,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 })
                             });
                             if callable {
-                                return self.call_method(obj, &upper, Vec::new());
+                                return self.call_method(obj, &upper, &[]);
                             }
                         }
                     }
@@ -4276,7 +4310,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             Expr::New { class, args } => {
                 let values = self.eval_args(args)?;
-                self.new_object(class, values)
+                self.new_object(class, values.as_slice())
             }
             Expr::MemberAccess { base, member } => {
                 let obj = self.eval(base)?;
@@ -4285,7 +4319,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Expr::MemberCall { base, member, args } => {
                 let obj = self.eval(base)?;
                 let values = self.eval_args(args)?;
-                self.call_method(obj, member, values)
+                self.call_method(obj, member, values.as_slice())
             }
             Expr::Peek { width, addr } => {
                 let base = self.eval(addr)?.as_int()? as u16;
@@ -4544,13 +4578,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
-        let upper = name.to_ascii_uppercase();
+        let upper_cow = upper_cow(name);
+        let upper: &str = &upper_cow;
         if upper == "OPENOUT" || upper == "OPENIN" || upper == "OPENUP" {
             if args.len() != 1 {
                 return Err(BasicError::new("Mistake"));
             }
             let path = self.eval(&args[0])?.as_str();
-            let (handle, fail_msg) = match upper.as_str() {
+            let (handle, fail_msg) = match upper {
                 "OPENIN" => (self.files.open_read(&path), "No such file"),
                 "OPENUP" => (self.files.open_update(&path), "No such file"),
                 _ => (self.files.open_write(&path), "Cannot open file"),
@@ -4589,14 +4624,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let addr = self.eval(&args[0])?.as_int()?;
             return Ok(Value::Num(self.run_native_code(addr)? as f64));
         }
-        if matches!(upper.as_str(), "EOF#" | "PTR#" | "BGET#" | "EXT#") && args.len() == 1 {
+        if matches!(upper, "EOF#" | "PTR#" | "BGET#" | "EXT#") && args.len() == 1 {
             let handle = u32::try_from(self.eval(&args[0])?.as_int()?)
                 .map_err(|_| BasicError::new("Bad channel"))?;
             let map_err = |e: FileError| match e {
                 FileError::BadHandle => BasicError::new("Bad channel"),
                 FileError::Io | FileError::AccessDenied => BasicError::new("Bad number"),
             };
-            let value = match upper.as_str() {
+            let value = match upper {
                 "EOF#" => {
                     if self.files.is_eof(handle) {
                         -1.0
@@ -4658,8 +4693,17 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let expr = parse_expression(&text)?;
             return self.eval(&expr);
         }
-        let fn_name = upper.strip_prefix("FN").unwrap_or(&upper).replace('.', "_");
-        if self.functions.get(&fn_name).is_some_and(|def| def.is_fn) {
+        let fn_stripped = upper.strip_prefix("FN").unwrap_or(upper);
+        let fn_name: alloc::borrow::Cow<'_, str> = if fn_stripped.contains('.') {
+            alloc::borrow::Cow::Owned(fn_stripped.replace('.', "_"))
+        } else {
+            alloc::borrow::Cow::Borrowed(fn_stripped)
+        };
+        if self
+            .functions
+            .get(fn_name.as_ref())
+            .is_some_and(|def| def.is_fn)
+        {
             return self.call_fn(&fn_name, args);
         }
         if upper == "WAITNEXTEVENT" && args.is_empty() {
@@ -4673,16 +4717,16 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             return Ok(Value::Num(self.gfx.point(x, y) as f64));
         }
         // Unqualified method of the WITH/ME object.
-        if !self.shadowed(&upper) {
+        if !self.shadowed(upper) {
             if let Some(obj) = self.member_object() {
                 let callable = obj.obj_class().is_some_and(|class| {
                     self.classes.get(&class).is_some_and(|cls| {
-                        cls.props.contains(&upper) || cls.methods.contains_key(&upper)
+                        cls.props.contains(upper) || cls.methods.contains_key(upper)
                     })
                 });
                 if callable {
                     let values = self.eval_args(args)?;
-                    return self.call_method(obj, &upper, values);
+                    return self.call_method(obj, upper, values.as_slice());
                 }
             }
         }
@@ -4695,14 +4739,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if upper == "FALSE" && args.is_empty() {
             return Ok(Value::Num(0.0));
         }
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            values.push(self.eval(arg)?);
-        }
-        match upper.as_str() {
-            "ABS" => one_num(&values, f64::abs),
-            "DEG" => one_num(&values, f64::to_degrees),
-            "RAD" => one_num(&values, f64::to_radians),
+        let values = self.eval_args(args)?;
+        let values = values.as_slice();
+        match upper {
+            "ABS" => one_num(values, f64::abs),
+            "DEG" => one_num(values, f64::to_degrees),
+            "RAD" => one_num(values, f64::to_radians),
             // PRINT ~expr hex output marker (see parse_print_items).
             "HEXPRINT" => {
                 let n = values
@@ -4730,8 +4772,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 self.hw_handles.insert(handle, device);
                 Ok(Value::Num(handle as f64))
             }
-            "HW" => self.hw_command(&values),
-            "INT" => one_num(&values, floor_f64),
+            "HW" => self.hw_command(values),
+            "INT" => one_num(values, floor_f64),
             "SGN" => {
                 let n = values
                     .first()
@@ -4756,10 +4798,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     Ok(Value::Num(sqrt_f64(n)))
                 }
             }
-            "SIN" => one_num(&values, float_sin),
-            "COS" => one_num(&values, float_cos),
-            "TAN" => one_num(&values, float_tan),
-            "ATN" => one_num(&values, float_atan),
+            "SIN" => one_num(values, float_sin),
+            "COS" => one_num(values, float_cos),
+            "TAN" => one_num(values, float_tan),
+            "ATN" => one_num(values, float_atan),
             "ACS" | "ASN" => {
                 let n = values
                     .first()
@@ -4811,7 +4853,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 // BBC additive rule: floor(x + 0.5). (The original
                 // ignores any places argument; the native compiler
                 // keeps its own documented scaling behaviour.)
-                one_num(&values, |x| floor_f64(x + 0.5))
+                one_num(values, |x| floor_f64(x + 0.5))
             }
             "RND" => {
                 if values.is_empty() {
@@ -4838,11 +4880,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
             }
             "LEN" => {
-                let s = one_str(&values)?;
+                let s = one_str(values)?;
                 Ok(Value::Num(s.chars().count() as f64))
             }
             "LEFT$" => {
-                let s = one_str(&values)?;
+                let s = one_str(values)?;
                 let n = values
                     .get(1)
                     .ok_or_else(|| BasicError::new("Mistake"))?
@@ -4850,7 +4892,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Value::Str(s.chars().take(n.max(0) as usize).collect()))
             }
             "RIGHT$" => {
-                let s = one_str(&values)?;
+                let s = one_str(values)?;
                 let n = values
                     .get(1)
                     .ok_or_else(|| BasicError::new("Mistake"))?
@@ -4860,7 +4902,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Value::Str(chars[start..].iter().collect()))
             }
             "MID$" => {
-                let s = one_str(&values)?;
+                let s = one_str(values)?;
                 let start = values
                     .get(1)
                     .ok_or_else(|| BasicError::new("Mistake"))?
@@ -4885,7 +4927,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Value::Str(ch.to_string()))
             }
             "ASC" => {
-                let s = one_str(&values)?;
+                let s = one_str(values)?;
                 Ok(Value::Num(
                     s.chars().next().map(|c| c as u32).unwrap_or(0) as f64
                 ))
@@ -4905,7 +4947,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Value::Str(text))
             }
             "VAL" => {
-                let s = one_str(&values)?;
+                let s = one_str(values)?;
                 // Original semantics: whole-string float parse, 0 on
                 // any failure (including non-finite results).
                 let n = s
@@ -4917,7 +4959,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Value::Num(n))
             }
             "INSTR" => {
-                let haystack = one_str(&values)?;
+                let haystack = one_str(values)?;
                 let needle = values
                     .get(1)
                     .ok_or_else(|| BasicError::new("Mistake"))?
@@ -5180,6 +5222,49 @@ impl<'a> Runtime<'a, QueueConsole> {
     }
 }
 
+/// Shared parameter-name list for FunctionDef/MethodDef: built
+/// once at registration so calls clone Rc handles, not Strings.
+fn shared_params(params: &[String]) -> Rc<Vec<Rc<str>>> {
+    Rc::new(params.iter().map(|p| Rc::from(p.as_str())).collect())
+}
+
+/// Uppercase key without allocating when already uppercase.
+fn upper_cow(name: &str) -> alloc::borrow::Cow<'_, str> {
+    if name.bytes().all(|b| !b.is_ascii_lowercase()) {
+        alloc::borrow::Cow::Borrowed(name)
+    } else {
+        alloc::borrow::Cow::Owned(name.to_ascii_uppercase())
+    }
+}
+
+/// FN/PROC lookup key (uppercase, '.' -> '_') without allocating
+/// in the common already-normalised case.
+fn fn_key_cow(name: &str) -> alloc::borrow::Cow<'_, str> {
+    let upper = upper_cow(name);
+    match upper {
+        alloc::borrow::Cow::Borrowed(stripped) if !stripped.contains('.') => {
+            alloc::borrow::Cow::Borrowed(stripped)
+        }
+        cow => alloc::borrow::Cow::Owned(cow.replace('.', "_")),
+    }
+}
+
+/// Evaluated call arguments: inline storage for the common
+/// small-arity case (no heap allocation per call).
+enum ArgValues {
+    Small([Value; 4], usize),
+    Heap(Vec<Value>),
+}
+
+impl ArgValues {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            ArgValues::Small(buf, len) => &buf[..*len],
+            ArgValues::Heap(values) => values,
+        }
+    }
+}
+
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -5361,6 +5446,7 @@ const REPL_HELP: &str = "  AUTO [start[,step]]\n  RENUMBER [start[,step]]\n  LVA
 /// unnumbered lines are commands or immediate statements).
 pub struct Session<C: ConsoleIO = QueueConsole> {
     rt: Runtime<'static, C>,
+    keys: alloc::collections::BTreeMap<i64, String>,
     lines: HashMap<u32, StoredLine>,
     auto: Option<(u32, u32)>,
     old_program: Option<HashMap<u32, StoredLine>>,
@@ -5377,6 +5463,7 @@ impl<C: ConsoleIO> Session<C> {
                 }),
                 console,
             ),
+            keys: Default::default(),
             lines: HashMap::new(),
             auto: None,
             old_program: None,
@@ -5538,6 +5625,23 @@ impl<C: ConsoleIO> Session<C> {
         }
         if upper == "LVAR" {
             self.lvar_command();
+            return;
+        }
+        if upper == "KEY" || upper.starts_with("KEY ") {
+            let arg = text[3..].trim();
+            let mut entered = false;
+            if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = arg.parse::<i64>() {
+                    if let Some(cmd) = self.keys.get(&n).cloned() {
+                        entered = true;
+                        self.enter_line(&cmd);
+                    }
+                }
+            }
+            if !entered {
+                let list: Vec<String> = self.keys.keys().map(|k| k.to_string()).collect();
+                self.write_out(&format!("Keys: {}\n", list.join(" ")));
+            }
             return;
         }
         if upper == "TRACE" || upper.starts_with("TRACE ") {
@@ -6023,6 +6127,19 @@ impl<C: ConsoleIO> Session<C> {
                         self.write_out(&format!("{}\n", dir.display()));
                     }
                 }
+                "KEY" => match arg.split_once(',') {
+                    Some((n, text))
+                        if !n.trim().is_empty() && n.trim().bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        if let Ok(k) = n.trim().parse::<i64>() {
+                            self.keys.insert(k, text.trim().to_string());
+                        }
+                    }
+                    _ => {
+                        let list: Vec<String> = self.keys.keys().map(|k| k.to_string()).collect();
+                        self.write_out(&format!("Keys: {}\n", list.join(" ")));
+                    }
+                },
                 "TYPE" => match std::fs::read_to_string(arg) {
                     Ok(content) => self.write_out(&content),
                     Err(_) => self.write_out("No such file\n"),

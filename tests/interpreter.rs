@@ -350,6 +350,20 @@ fn repl_edit_session() {
 
 #[cfg(feature = "std")]
 #[test]
+fn repl_key_command() {
+    let mut session = Session::with_input(Vec::new());
+    session.enter_line("*KEY 1,PRINT 42");
+    assert_eq!(session.take_output(), "");
+    session.enter_line("KEY 1");
+    assert_eq!(session.take_output(), "        42\n");
+    session.enter_line("KEY");
+    assert_eq!(session.take_output(), "Keys: 1\n");
+    session.enter_line("KEY 9");
+    assert_eq!(session.take_output(), "Keys: 1\n");
+}
+
+#[cfg(feature = "std")]
+#[test]
 fn repl_load_save_roundtrip() {
     let path = std::env::temp_dir().join(format!("sophie_repl_{}.bas", std::process::id()));
     let mut session = Session::with_input(Vec::new());
