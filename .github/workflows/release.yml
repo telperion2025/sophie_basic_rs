@@ -1,0 +1,145 @@
+name: release
+
+# Desktop builds of the hosted interpreter.
+#
+# - Push a tag like v0.2.0 (it must match the version in Cargo.toml):
+#   builds every platform and creates a DRAFT GitHub release with the
+#   archives and SHA256SUMS attached. Publish it from the Releases page.
+# - Run manually (Actions tab > release > Run workflow): builds every
+#   platform and attaches the archives to the run as downloadable
+#   artifacts, without creating a release.
+# - Pull requests that change the release setup run the same builds as
+#   a manual run (artifacts only), so changes are tested before merging.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - tools/desktop_smoke.sh
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc builds on Ubuntu 22.04: they run on 22.04+, Debian 12
+          # and Raspberry Pi OS (bookworm), and can load the system's
+          # X11/Wayland libraries for the window, which a fully static
+          # binary cannot.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Work out the version
+        id: version
+        run: |
+          crate="$(cargo pkgid | sed 's/.*[#@]//')"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ "${GITHUB_REF_NAME}" != "v${crate}" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${crate}" >&2
+              exit 1
+            fi
+            echo "version=${crate}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${crate}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        env:
+          # Windows: link the C runtime statically, so the .exe runs
+          # without the Visual C++ Redistributable installed.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          IFS=',' read -ra targets <<< "${{ matrix.targets }}"
+          for t in "${targets[@]}"; do
+            cargo build --release --locked --target "$t"
+          done
+
+      - name: Collect binary
+        run: |
+          mkdir -p out
+          case "${{ matrix.name }}" in
+            macos-universal)
+              lipo -create -output out/sophie \
+                target/aarch64-apple-darwin/release/sophie \
+                target/x86_64-apple-darwin/release/sophie
+              lipo -info out/sophie ;;
+            windows-*)
+              cp "target/${{ matrix.targets }}/release/sophie.exe" out/ ;;
+            *)
+              cp "target/${{ matrix.targets }}/release/sophie" out/
+              file out/sophie ;;
+          esac
+
+      - name: Smoke test the packaged binary
+        run: tools/desktop_smoke.sh "out/sophie${{ runner.os == 'Windows' && '.exe' || '' }}"
+
+      - name: Package
+        id: package
+        run: |
+          stem="sophie-basic-${{ steps.version.outputs.version }}-${{ matrix.name }}"
+          mkdir -p "dist/$stem"
+          cp out/* README.md LICENSE "dist/$stem/"
+          cp -R examples lib "dist/$stem/"
+          rm -f "dist/$stem/examples/"*.rs "dist/$stem/examples/"*.ld
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "$stem.zip" "$stem" >/dev/null
+            echo "file=dist/$stem.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "$stem.tar.gz" "$stem"
+            echo "file=dist/$stem.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ steps.package.outputs.file }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft --generate-notes \
+            --title "SOPHIE BASIC ${GITHUB_REF_NAME}"

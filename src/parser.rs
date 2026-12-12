@@ -10,7 +10,7 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::ast::{BinOp, CaseTest, EventHandler, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, EventHandler, Expr, PrintItem, PrintSep, ScreenOp, Stmt, UnOp};
 use crate::error::{BasicError, Result};
 use crate::lexer::{lex_line, Token};
 
@@ -263,6 +263,39 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         }
         "MODE" => Ok(Stmt::Mode(parse_all_expr(&tokens[1..])?)),
         "CLG" => Ok(Stmt::Clg),
+        // Screen statements. `NAME = ...` stays an assignment so older
+        // programs that used these words as variables still parse.
+        "CLS" | "COLOUR" | "COLOR" | "TINT" | "SOUND" | "ENVELOPE" | "VOICE" | "FRAMEBEGIN"
+        | "FRAMEEND" | "WIDTH"
+            if !tokens.get(1).is_some_and(|t| t.is_sym('=')) =>
+        {
+            let op = match head.as_str() {
+                "CLS" => ScreenOp::Cls,
+                "COLOUR" | "COLOR" => ScreenOp::Colour,
+                "TINT" => ScreenOp::Tint,
+                "SOUND" => ScreenOp::Sound,
+                "ENVELOPE" | "VOICE" => ScreenOp::Envelope,
+                "FRAMEBEGIN" => ScreenOp::FrameBegin,
+                "WIDTH" => ScreenOp::Width,
+                _ => ScreenOp::FrameEnd,
+            };
+            let args = if tokens.len() > 1 {
+                parse_expr_list(&tokens[1..])?
+            } else {
+                Vec::new()
+            };
+            let arity_ok = match op {
+                ScreenOp::Cls | ScreenOp::FrameBegin | ScreenOp::FrameEnd => args.is_empty(),
+                ScreenOp::Colour | ScreenOp::Width => args.len() == 1,
+                ScreenOp::Line => args.len() == 4,
+                ScreenOp::Tint => args.len() == 4,
+                ScreenOp::Sound | ScreenOp::Envelope => !args.is_empty(),
+            };
+            if !arity_ok {
+                return Err(BasicError::new("Mistake"));
+            }
+            Ok(Stmt::Screen(op, args))
+        }
         "GCOL" => {
             let values = parse_expr_list(&tokens[1..])?;
             match values.len() {
@@ -418,6 +451,14 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
             } else {
                 parse_assignment(tokens)
             }
+        }
+        "LINE" if !tokens.get(1).is_some_and(|t| t.is_ident("INPUT")) => {
+            // LINE x1,y1,x2,y2 (graphics); LINE INPUT is below.
+            let args = parse_expr_list(&tokens[1..])?;
+            if args.len() != 4 {
+                return Err(BasicError::new("Mistake"));
+            }
+            Ok(Stmt::Screen(ScreenOp::Line, args))
         }
         "LINE" => parse_line_input(tokens),
         "CLOSE" => parse_close(&tokens[1..]),
@@ -2011,8 +2052,18 @@ impl<'a> Parser<'a> {
                     upper = format!("{}.{}", upper, member);
                 }
                 // Bare character-input builtins need no parentheses.
-                if matches!(upper.as_str(), "GET$" | "GET" | "INKEY$")
-                    && !self.peek().is_some_and(|t| t.is_sym('('))
+                if matches!(
+                    upper.as_str(),
+                    "GET$"
+                        | "GET"
+                        | "INKEY$"
+                        | "POS"
+                        | "VPOS"
+                        | "MOUSE"
+                        | "MOUSEX"
+                        | "MOUSEY"
+                        | "BUTTON"
+                ) && !self.peek().is_some_and(|t| t.is_sym('('))
                 {
                     return Ok(Expr::Call(upper, Vec::new()));
                 }

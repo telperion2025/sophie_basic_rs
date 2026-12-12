@@ -36,6 +36,44 @@ pub trait ConsoleIO {
     fn take_output(&mut self) -> String {
         String::new()
     }
+
+    // ---- Display consoles -------------------------------------------
+    //
+    // A display console shows the whole machine screen (text and
+    // graphics), like the desktop window or a framebuffer. The runtime
+    // keeps the screen model and sends finished frames to `present`;
+    // text written through `write` is already part of those frames, so
+    // display consoles may ignore it. Every method below has a default
+    // that keeps plain text consoles unchanged.
+
+    /// Whether this console displays rendered frames.
+    fn is_display(&self) -> bool {
+        false
+    }
+    /// Cheap poll, called often while a program runs: whether the
+    /// display would like a new frame now (for example once per
+    /// screen refresh).
+    fn frame_due(&mut self) -> bool {
+        false
+    }
+    /// Shows a frame: `width * height` pixels as 0x00RRGGBB, row-major,
+    /// top row first.
+    fn present(&mut self, _width: usize, _height: usize, _pixels: &[u32]) {}
+    /// Waits up to `centiseconds` for a key (`INKEY(n)`); `None` if none
+    /// arrived in time.
+    fn wait_char(&mut self, _centiseconds: u32) -> Option<char> {
+        self.poll_char()
+    }
+    /// Pointer position in frame pixels (top-left origin) and the
+    /// mouse button bitmask (1 left, 2 middle, 4 right).
+    fn mouse(&mut self) -> (i64, i64, i64) {
+        (0, 0, 0)
+    }
+    /// Whether the user asked to stop the running program (Escape).
+    /// Reading the flag clears it.
+    fn take_escape(&mut self) -> bool {
+        false
+    }
 }
 
 /// Why a file operation failed: unknown/wrong-mode handle vs. I/O error.

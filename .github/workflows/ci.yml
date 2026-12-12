@@ -24,3 +24,23 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-user qemu-system-arm
       - name: Smoke test emitted ARM ELFs
         run: REQUIRE_QEMU=1 ./tools/smoke_arm_elf.sh
+
+  # The hosted interpreter on each desktop OS: full test suite, then a
+  # smoke test of the release binary (CRLF programs, piped INPUT, file
+  # channels, USE, the interactive prompt).
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Smoke test release binary
+        run: tools/desktop_smoke.sh "target/release/sophie${{ runner.os == 'Windows' && '.exe' || '' }}"

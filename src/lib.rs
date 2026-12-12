@@ -5,17 +5,21 @@ extern crate alloc;
 pub mod ast;
 pub mod cpu;
 pub mod error;
+pub mod font8x8;
 pub mod framebuffer;
 pub mod lexer;
 pub mod parser;
 pub mod platform;
 pub mod runtime;
+pub mod screen;
 pub mod value;
 
 #[cfg(feature = "std")]
 pub mod arm;
 #[cfg(feature = "std")]
 pub mod library;
+#[cfg(feature = "window")]
+pub mod window;
 
 pub use error::{BasicError, Result};
 pub use parser::{parse_program, Program};
