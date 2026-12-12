@@ -166,3 +166,20 @@ fn screen_statements_on_text_consoles() {
     .unwrap();
     assert_eq!(output, "         42\n         3\n");
 }
+
+#[test]
+fn origin_adds_to_coordinates_like_the_user_manual() {
+    // ORIGIN moves (0,0): drawing and POINT both use the shifted
+    // coordinates, as in the user manual's examples and on the BBC Micro.
+    let output = run_source(
+        "10 MODE 1:ORIGIN 160,128\n\
+         20 MOVE -10,0:DRAW 10,0\n\
+         30 PLOT 69,0,0:PLOT 1,0,5\n\
+         40 PRINT POINT(0,0);POINT(0,5);POINT(-10,0);POINT(-11,0)\n\
+         50 ORIGIN 0,0:PRINT POINT(160,128);POINT(150,128);POINT(160,133)",
+        Vec::new(),
+    )
+    .unwrap();
+    // Pen 3 is drawn at absolute (150..170, 128) and up to (160, 133).
+    assert_eq!(output, "         3330\n         333\n");
+}

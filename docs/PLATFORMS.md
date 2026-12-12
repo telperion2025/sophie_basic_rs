@@ -152,9 +152,11 @@ appear as downloadable artifacts on that run.
   16-colour modes, colour numbers map to the reference's palette (1 blue,
   2 green, 3 cyan, 4 red, …), so the default text and graphics colour shows
   cyan in `MODE 1` and brown in `MODE 2`, where a BBC Micro shows white.
-- **`ORIGIN` subtracts from coordinates**, as the Python reference manual
-  specifies. (The BBC Micro adds, and one example in the Python user manual
-  assumes that.)
+- **`ORIGIN` adds to coordinates**, as the Python user manual's examples
+  and the BBC Micro do: after `ORIGIN 160,128`, `MOVE 0,0` is the screen
+  centre in `MODE 1`. `POINT` uses the same shifted coordinates. (The
+  Python reference manual, and one line of the user manual's graphics
+  reference, still say it subtracts; that text needs correcting.)
 - **The `CHAIN` statement isn't implemented yet.** It gives `Mistake`.
   `*CHAIN` at the prompt works.
 - **Input piped from another program is read in full before the program

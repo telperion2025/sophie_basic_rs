@@ -1701,8 +1701,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 )
             } else {
                 (
-                    (x - self.gfx.origin_x as f64) as i64,
-                    (y - self.gfx.origin_y as f64) as i64,
+                    (x + self.gfx.origin_x as f64) as i64,
+                    (y + self.gfx.origin_y as f64) as i64,
                 )
             };
             let visited = self.gfx.visited.clone();
@@ -1725,12 +1725,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let ty = (self.gfx.gy as f64 + y) as i64;
             self.gfx.draw_to(tx, ty, style);
         } else if k & 4 != 0 {
-            let tx = (x - self.gfx.origin_x as f64) as i64;
-            let ty = (y - self.gfx.origin_y as f64) as i64;
+            let tx = (x + self.gfx.origin_x as f64) as i64;
+            let ty = (y + self.gfx.origin_y as f64) as i64;
             self.gfx.move_to(tx, ty);
         } else {
-            let tx = (x - self.gfx.origin_x as f64) as i64;
-            let ty = (y - self.gfx.origin_y as f64) as i64;
+            let tx = (x + self.gfx.origin_x as f64) as i64;
+            let ty = (y + self.gfx.origin_y as f64) as i64;
             self.gfx.draw_to(tx, ty, style);
         }
     }
@@ -2272,8 +2272,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
                         let n: Vec<f64> =
                             values.iter().map(Value::as_num).collect::<Result<_>>()?;
-                        self.gfx.move_to((n[0] - ox) as i64, (n[1] - oy) as i64);
-                        self.gfx.draw_to((n[2] - ox) as i64, (n[3] - oy) as i64, 0);
+                        self.gfx.move_to((n[0] + ox) as i64, (n[1] + oy) as i64);
+                        self.gfx.draw_to((n[2] + ox) as i64, (n[3] + oy) as i64, 0);
                     }
                     ScreenOp::Width => {
                         let w = values[0].as_int()?;
@@ -2309,7 +2309,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let y = self.eval(y)?.as_num()?;
                 let (ox, oy) = (self.gfx.origin_x, self.gfx.origin_y);
                 self.gfx
-                    .move_to((x - ox as f64) as i64, (y - oy as f64) as i64);
+                    .move_to((x + ox as f64) as i64, (y + oy as f64) as i64);
                 Ok(Flow::Next)
             }
             Stmt::Draw { x, y } => {
@@ -2317,7 +2317,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let y = self.eval(y)?.as_num()?;
                 let (ox, oy) = (self.gfx.origin_x, self.gfx.origin_y);
                 self.gfx
-                    .draw_to((x - ox as f64) as i64, (y - oy as f64) as i64, 0);
+                    .draw_to((x + ox as f64) as i64, (y + oy as f64) as i64, 0);
                 Ok(Flow::Next)
             }
             Stmt::Plot { k, x, y } => {
@@ -2332,7 +2332,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let y = self.eval(y)?.as_num()?;
                 let (ox, oy) = (self.gfx.origin_x, self.gfx.origin_y);
                 self.gfx
-                    .fill((x - ox as f64) as i64, (y - oy as f64) as i64);
+                    .fill((x + ox as f64) as i64, (y + oy as f64) as i64);
                 Ok(Flow::Next)
             }
             Stmt::Circle { x, y, r } => {
@@ -2341,12 +2341,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let r = self.eval(r)?.as_num()?;
                 let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
                 let n = ((r.abs() as i64) * 4 + 8).max(8);
-                self.gfx.move_to((cx + r - ox) as i64, (cy - oy) as i64);
+                self.gfx.move_to((cx + r + ox) as i64, (cy + oy) as i64);
                 for i in 1..=n {
                     let angle = 2.0 * core::f64::consts::PI * i as f64 / n as f64;
                     self.gfx.draw_to(
-                        (cx + r * float_cos(angle) - ox) as i64,
-                        (cy + r * float_sin(angle) - oy) as i64,
+                        (cx + r * float_cos(angle) + ox) as i64,
+                        (cy + r * float_sin(angle) + oy) as i64,
                         0,
                     );
                 }
@@ -2359,12 +2359,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let b = self.eval(b)?.as_num()?;
                 let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
                 let n = (((a.abs() + b.abs()) as i64) * 4 + 8).max(8);
-                self.gfx.move_to((cx + a - ox) as i64, (cy - oy) as i64);
+                self.gfx.move_to((cx + a + ox) as i64, (cy + oy) as i64);
                 for i in 1..=n {
                     let angle = 2.0 * core::f64::consts::PI * i as f64 / n as f64;
                     self.gfx.draw_to(
-                        (cx + a * float_cos(angle) - ox) as i64,
-                        (cy + b * float_sin(angle) - oy) as i64,
+                        (cx + a * float_cos(angle) + ox) as i64,
+                        (cy + b * float_sin(angle) + oy) as i64,
                         0,
                     );
                 }
@@ -2382,9 +2382,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
                 if is_filled {
                     self.gfx
-                        .fill_rect((x - ox) as i64, (y - oy) as i64, w as i64, h as i64);
+                        .fill_rect((x + ox) as i64, (y + oy) as i64, w as i64, h as i64);
                 } else {
-                    let (x0, y0) = (x - ox, y - oy);
+                    let (x0, y0) = (x + ox, y + oy);
                     self.gfx.move_to(x0 as i64, y0 as i64);
                     self.gfx.draw_to((x0 + w) as i64, y0 as i64, 0);
                     self.gfx.draw_to((x0 + w) as i64, (y0 + h) as i64, 0);
@@ -5561,6 +5561,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         if upper == "POINT" && args.len() == 2 {
             let x = self.eval(&args[0])?.as_int()?;
             let y = self.eval(&args[1])?.as_int()?;
+            // Origin-relative, like drawing (as on the BBC Micro).
+            let (x, y) = (x + self.gfx.origin_x, y + self.gfx.origin_y);
             return Ok(Value::Num(self.gfx.point(x, y) as f64));
         }
         // Unqualified method of the WITH/ME object.
