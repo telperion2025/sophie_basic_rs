@@ -8,11 +8,17 @@ name: release
 # - Run manually (Actions tab > release > Run workflow): builds every
 #   platform and attaches the archives to the run as downloadable
 #   artifacts, without creating a release.
+# - Pull requests that change the release setup run the same builds as
+#   a manual run (artifacts only), so changes are tested before merging.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - tools/desktop_smoke.sh
 
 permissions:
   contents: read
