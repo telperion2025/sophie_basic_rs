@@ -1516,14 +1516,14 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     /// the DEF line returns a JumpTo past its NEXT; execution
     /// resumes there inside the body span.
     fn exec_def_body(&mut self, def: &FunctionDef) -> Result<Flow> {
-        let mut flow = match self.exec_inline_block(&def.inline_stmts, def.start, def.start_stmt + 1)
-        {
-            Ok(flow) => flow,
-            Err(error) => {
-                let number = self.program().line_number(def.start).unwrap_or(0);
-                self.dispatch_error(error, def.start, number)?
-            }
-        };
+        let mut flow =
+            match self.exec_inline_block(&def.inline_stmts, def.start, def.start_stmt + 1) {
+                Ok(flow) => flow,
+                Err(error) => {
+                    let number = self.program().line_number(def.start).unwrap_or(0);
+                    self.dispatch_error(error, def.start, number)?
+                }
+            };
         flow = match flow {
             Flow::Next => self.exec_lines(def.start + 1, def.end, true)?,
             Flow::JumpTo(tl, ts) => self.exec_span(tl, ts, def.end, usize::MAX, true)?,
