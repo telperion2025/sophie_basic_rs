@@ -137,7 +137,9 @@ impl ClassDef {
 ///
 /// On-screen pixels live in a dense array so a display can render the
 /// whole screen quickly; pixels plotted outside the screen are kept in a
-/// small sparse map so `POINT` reads them back exactly as before.
+/// small sparse map so `POINT` reads them back exactly as before. The
+/// dense array is only allocated on the first on-screen plot, so
+/// text-only programs on small boards (bare metal) pay nothing for it.
 #[derive(Debug, Clone)]
 struct GfxState {
     width: i64,
@@ -215,7 +217,7 @@ impl GfxState {
             origin_y: 0,
             gcol_v: 0,
             gcol_mode: 0,
-            pixels: vec![0; 640 * 256],
+            pixels: Vec::new(),
             offscreen: HashMap::new(),
             visited: Vec::new(),
             palette: HashMap::new(),
@@ -237,14 +239,16 @@ impl GfxState {
     }
 
     fn clear_pixels(&mut self) {
-        self.pixels.fill(0);
+        self.pixels = Vec::new();
         self.offscreen.clear();
         self.dirty = true;
     }
 
     fn get(&self, x: i64, y: i64) -> i64 {
         if 0 <= x && x < self.width && 0 <= y && y < self.height {
-            self.pixels[(y * self.width + x) as usize] as i64
+            self.pixels
+                .get((y * self.width + x) as usize)
+                .map_or(0, |&v| v as i64)
         } else {
             self.offscreen.get(&(x, y)).copied().unwrap_or(0)
         }
@@ -252,6 +256,9 @@ impl GfxState {
 
     fn set(&mut self, x: i64, y: i64, v: i64) {
         if 0 <= x && x < self.width && 0 <= y && y < self.height {
+            if self.pixels.is_empty() {
+                self.pixels = vec![0; (self.width * self.height) as usize];
+            }
             self.pixels[(y * self.width + x) as usize] = v as u32;
             self.dirty = true;
         } else {
@@ -297,7 +304,7 @@ impl GfxState {
         self.origin_y = 0;
         self.reset_pen();
         self.visited.clear();
-        self.pixels = vec![0; (width * height) as usize];
+        self.pixels = Vec::new();
         self.offscreen.clear();
         self.palette.clear();
         self.dirty = true;
@@ -1390,7 +1397,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             last_event: None,
             on_event: HashMap::new(),
             gfx: GfxState::new(),
-            text: crate::screen::TextScreen::new(80, 32, 1),
+            text: if display {
+                crate::screen::TextScreen::new(80, 32, 1)
+            } else {
+                crate::screen::TextScreen::cursor_only(80, 32, 1)
+            },
             display,
             frame_hold: false,
             frame: Vec::new(),

@@ -89,6 +89,9 @@ pub struct TextScreen {
     fg: u32,
     bg: u32,
     default_fg: u32,
+    /// The grid, allocated on the first character written: a program
+    /// that only prints to a serial line (bare metal) never pays for
+    /// it. Empty means all blank.
     cells: Vec<Cell>,
     /// Bytes still owed to a multi-byte control code (17 n, 31 x y).
     pending: Vec<u8>,
@@ -96,6 +99,10 @@ pub struct TextScreen {
     /// Inside a UTF-8 sequence: continuation bytes are skipped so a
     /// non-ASCII character occupies one cell (drawn as `?`).
     utf8_skip: usize,
+    /// Whether characters are stored at all. Only display consoles need
+    /// the grid's contents; other consoles (terminal, UART, tests) need
+    /// just the cursor for `POS`/`VPOS`, so they skip the grid.
+    keep_cells: bool,
     /// Set whenever the grid changes; cleared by the renderer's owner.
     pub dirty: bool,
 }
@@ -114,9 +121,18 @@ impl TextScreen {
             pending: Vec::new(),
             need: 0,
             utf8_skip: 0,
+            keep_cells: true,
             dirty: true,
         };
         screen.set_mode(cols, rows, default_fg);
+        screen
+    }
+
+    /// A text layer that tracks only the cursor (no character grid), for
+    /// consoles that do not display frames.
+    pub fn cursor_only(cols: usize, rows: usize, default_fg: u32) -> Self {
+        let mut screen = Self::new(cols, rows, default_fg);
+        screen.keep_cells = false;
         screen
     }
 
@@ -135,17 +151,27 @@ impl TextScreen {
 
     /// `CLS` / VDU 12: blank the grid and home the cursor.
     pub fn clear(&mut self) {
-        self.cells = vec![
-            Cell {
-                fg: self.fg,
-                bg: self.bg,
-                ..BLANK
-            };
-            self.cols * self.rows
-        ];
+        if self.bg == 0 || !self.keep_cells {
+            self.cells = Vec::new();
+        } else {
+            self.cells = vec![
+                Cell {
+                    fg: self.fg,
+                    bg: self.bg,
+                    ..BLANK
+                };
+                self.cols * self.rows
+            ];
+        }
         self.cx = 0;
         self.cy = 0;
         self.dirty = true;
+    }
+
+    fn ensure_cells(&mut self) {
+        if self.cells.is_empty() {
+            self.cells = vec![BLANK; self.cols * self.rows];
+        }
     }
 
     pub fn cols(&self) -> usize {
@@ -213,7 +239,9 @@ impl TextScreen {
     fn newline(&mut self) {
         self.cx = 0;
         self.cy += 1;
-        if self.cy >= self.rows {
+        if self.cy >= self.rows && self.cells.is_empty() {
+            self.cy = self.rows - 1;
+        } else if self.cy >= self.rows {
             self.cells.drain(0..self.cols);
             let blank = Cell {
                 fg: self.fg,
@@ -230,12 +258,15 @@ impl TextScreen {
         if self.cx >= self.cols {
             self.newline();
         }
-        let index = self.cy * self.cols + self.cx;
-        self.cells[index] = Cell {
-            ch,
-            fg: self.fg,
-            bg: self.bg,
-        };
+        if self.keep_cells {
+            self.ensure_cells();
+            let index = self.cy * self.cols + self.cx;
+            self.cells[index] = Cell {
+                ch,
+                fg: self.fg,
+                bg: self.bg,
+            };
+        }
         self.cx += 1;
         self.dirty = true;
     }
@@ -382,11 +413,20 @@ pub fn render(
     let fh = graphics.height * ys;
     frame.resize(fw * fh, 0);
 
-    // Graphics layer. Colour lookups are cached per run of equal pixels,
-    // which is most of any real picture.
+    // Graphics layer (an empty pixel slice means nothing drawn yet).
+    // Colour lookups are cached per run of equal pixels, which is most
+    // of any real picture.
+    if graphics.pixels.is_empty() {
+        frame.fill((graphics.rgb)(0));
+    }
     let mut last_logical = u32::MAX;
     let mut last_rgb = 0u32;
-    for my in 0..graphics.height {
+    let drawn_rows = if graphics.pixels.is_empty() {
+        0
+    } else {
+        graphics.height
+    };
+    for my in 0..drawn_rows {
         let row = &graphics.pixels[my * graphics.width..(my + 1) * graphics.width];
         let fy0 = (graphics.height - 1 - my) * ys;
         let line_start = fy0 * fw;
@@ -408,7 +448,8 @@ pub fn render(
     let cell_h = fh / text.rows;
     let gx = (cell_w / 8).max(1);
     let gy = (cell_h / 8).max(1);
-    for row in 0..text.rows {
+    let text_rows = if text.cells.is_empty() { 0 } else { text.rows };
+    for row in 0..text_rows {
         for col in 0..text.cols {
             let cell = text.cells[row * text.cols + col];
             if cell.ch == b' ' && cell.bg == 0 {
