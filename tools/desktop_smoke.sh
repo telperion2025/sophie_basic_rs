@@ -56,4 +56,11 @@ case "$repl" in
   *) echo "FAIL interactive prompt"; printf '%s\n' "$repl" | sed 's/^/  /'; fail=1 ;;
 esac
 
+# The screen renderer: run a graphics program headlessly and check the
+# PNG it saves (signature, then 640x512 in the IHDR chunk).
+printf '10 MODE 1:GCOL 0,2:CIRCLE 160,128,50:FILL 160,128\n20 COLOUR 1:PRINT "graphics"\n' >"$work/gfx.bas"
+"$bin" --screenshot "$work/gfx.png" "$work/gfx.bas" </dev/null
+header="$(od -An -tx1 -N24 "$work/gfx.png" | tr -d ' \n')"
+check "screenshot PNG" "89504e470d0a1a0a0000000d494844520000028000000200" "$header"
+
 exit "$fail"

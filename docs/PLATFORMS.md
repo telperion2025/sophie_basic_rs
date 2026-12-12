@@ -1,21 +1,68 @@
 # Platforms
 
-SOPHIE BASIC's hosted interpreter (`sophie`) is plain Rust with no outside
-libraries and no operating-system-specific code, so one source tree builds
-for every desktop system below.
+SOPHIE BASIC's hosted interpreter (`sophie`) is plain Rust with no
+operating-system-specific code, so one source tree builds for every desktop
+system below. Its one outside library is `minifb`, for the desktop window;
+bare-metal builds leave it out.
 
 ## Supported desktop platforms
 
 | Platform | Release archive | Notes |
 |---|---|---|
-| Linux x86_64 | `sophie-basic-VERSION-linux-x86_64.tar.gz` | Static (musl) binary: runs on any distribution, no dependencies |
-| Linux arm64 | `sophie-basic-VERSION-linux-arm64.tar.gz` | Static (musl) binary. Also covers 64-bit Raspberry Pi OS. |
+| Linux x86_64 | `sophie-basic-VERSION-linux-x86_64.tar.gz` | Needs glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+ and similar |
+| Linux arm64 | `sophie-basic-VERSION-linux-arm64.tar.gz` | The same requirement. Also covers 64-bit Raspberry Pi OS (bookworm). |
 | macOS | `sophie-basic-VERSION-macos-universal.tar.gz` | One binary for Apple Silicon and Intel Macs |
 | Windows x86_64 | `sophie-basic-VERSION-windows-x86_64.zip` | Doesn't need the Visual C++ runtime installed. Windows on ARM can run it under emulation. |
 
 Every archive contains the `sophie` binary, `README.md`, `LICENSE`, the
-example programs (`examples/`) and the BASIC library (`lib/`). Each release
-also has a `SHA256SUMS` file for checking downloads.
+example programs (`examples/`, including `graphics.bas`) and the BASIC
+library (`lib/`). Each release also has a `SHA256SUMS` file for checking
+downloads.
+
+## The SOPHIE window
+
+Started from a terminal on a computer with a display, `sophie` opens its own
+window, and the whole session happens there, as on a BBC Micro: the prompt,
+program text, `INPUT`, and graphics all share one screen.
+
+- **Graphics:** every `MODE` from 0 to 29, `GCOL`, `MOVE`, `DRAW`, `PLOT`
+  (including dotted lines and filled triangles), `LINE`, `CIRCLE`, `ELLIPSE`,
+  `RECTANGLE`, `FILL`, `ORIGIN`, `POINT`, `CLG`, and the palette (`VDU 19`,
+  `VDU 20`). The low-resolution modes are shown at the BBC Micro's shape,
+  with wide pixels in `MODE 2`.
+- **Text:** a real character screen with a cursor: `CLS`, `COLOUR n` (and
+  `COLOUR 128+n` for a background in modes of up to 16 colours),
+  `TAB(x,y)`, `POS`, `VPOS`, `WIDTH`, and the `VDU` cursor codes. The text
+  scrolls; graphics stay put, as in the Python reference.
+- **Keyboard:** `INPUT` and the prompt have a line editor (Backspace/Delete,
+  Enter). `GET`, `GET$`, `INKEY$`, and `INKEY(n)` waiting up to n
+  hundredths of a second. The cursor keys return the BBC Micro's codes 136
+  (left), 137 (right), 138 (down) and 139 (up).
+- **Escape** stops a running program with the `Escape` error, which
+  `ON ERROR` can catch, just as on the BBC Micro.
+- **Mouse:** `MOUSEX`, `MOUSEY` in machine pixels, `MOUSE` (buttons: 1 left,
+  2 middle, 4 right) and `BUTTON`.
+- **Smooth animation:** draw a frame between `FRAMEBEGIN` and `FRAMEEND`
+  and it appears all at once.
+- The window can be resized; the picture keeps its shape.
+- `SOUND`, `ENVELOPE` and `VOICE` are accepted but silent, and `TINT` is
+  recorded without changing colours, both as in the Python reference.
+
+Try `sophie examples/graphics.bas`.
+
+### Choosing window or terminal
+
+| Command | What happens |
+|---|---|
+| `sophie` / `sophie FILE.bas` from a terminal | The window opens. A file runs first, then the prompt appears in the window. |
+| `sophie --terminal ...` (or `--tty`) | Everything stays in the terminal, as before. |
+| Input or output piped (`... \| sophie`, scripts, CI) | Terminal, automatically, so scripts get plain text. |
+| No display (for example over SSH) | Terminal, automatically. `--window` turns this into an error instead. |
+| `sophie --screenshot OUT.png FILE.bas` | No window: runs the program and saves the final screen as a PNG. Useful for documentation and tests. A program that waits for the mouse never finishes in this mode. |
+
+Closing the window, or typing `QUIT`, ends the session.
+
+On Linux the window needs X11 or Wayland, which every desktop provides.
 
 Every push is tested on Linux, macOS and Windows: the full test suite, plus
 `tools/desktop_smoke.sh` on the release binary. That smoke test covers
@@ -101,9 +148,13 @@ appear as downloadable artifacts on that run.
 
 ## Known limitations of the desktop versions
 
-- **No graphics window.** Graphics commands (`MODE`, `DRAW`, `PLOT`, …) draw
-  into an internal picture that isn't shown on screen yet. Text programs work
-  fully.
+- **Colours follow the Python reference, not the BBC Micro.** In the 4- and
+  16-colour modes, colour numbers map to the reference's palette (1 blue,
+  2 green, 3 cyan, 4 red, …), so the default text and graphics colour shows
+  cyan in `MODE 1` and brown in `MODE 2`, where a BBC Micro shows white.
+- **`ORIGIN` subtracts from coordinates**, as the Python reference manual
+  specifies. (The BBC Micro adds, and one example in the Python user manual
+  assumes that.)
 - **The `CHAIN` statement isn't implemented yet.** It gives `Mistake`.
   `*CHAIN` at the prompt works.
 - **Input piped from another program is read in full before the program
@@ -112,13 +163,15 @@ appear as downloadable artifacts on that run.
   USB adapter only.
 - **32-bit Linux on ARM** (for example 32-bit Raspberry Pi OS) has no ready-built
   binary yet. Build from source there, or use 64-bit Raspberry Pi OS.
+- **The Linux binaries need glibc 2.35 or newer**, because the window loads
+  the system's display libraries. On older systems, build from source.
 
 ## Raspberry Pi
 
 There are two separate routes:
 
 - **As a program on Raspberry Pi OS (64-bit):** use the `linux-arm64`
-  archive.
+  archive. On the Pi desktop it opens the SOPHIE window, graphics included.
 - **Booting straight into BASIC, with no operating system:** this is the
   project's bare-metal goal. Step 1, for the Raspberry Pi 3A+, is tracked in
   issue #6.
@@ -158,8 +211,7 @@ Plan:
 
 - Code-sign and notarise the macOS binary, and code-sign the Windows
   `.exe`, so there are no security warnings.
-- A graphics window for the desktop versions, so graphics programs can be
-  seen.
+- Sound for `SOUND`/`ENVELOPE`.
 - Package-manager installs: Homebrew (macOS and Linux), winget or Scoop
   (Windows), and `.deb` packages.
 - Windows on ARM and 32-bit ARM Linux binaries.

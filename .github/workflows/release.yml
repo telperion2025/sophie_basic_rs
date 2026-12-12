@@ -29,12 +29,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # glibc builds on Ubuntu 22.04: they run on 22.04+, Debian 12
+          # and Raspberry Pi OS (bookworm), and can load the system's
+          # X11/Wayland libraries for the window, which a fully static
+          # binary cannot.
           - name: linux-x86_64
-            os: ubuntu-latest
-            targets: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
           - name: linux-arm64
-            os: ubuntu-24.04-arm
-            targets: aarch64-unknown-linux-musl
+            os: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
           - name: macos-universal
             os: macos-latest
             targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -64,10 +68,6 @@ jobs:
           else
             echo "version=${crate}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Install musl tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build
         env:

@@ -25,7 +25,7 @@ use std::{collections::BTreeSet, rc::Rc};
 type HashMap<K, V> = BTreeMap<K, V>;
 type HashSet<K> = BTreeSet<K>;
 
-use crate::ast::{BinOp, CaseTest, EventHandler, Expr, PrintItem, PrintSep, Stmt, UnOp};
+use crate::ast::{BinOp, CaseTest, EventHandler, Expr, PrintItem, PrintSep, ScreenOp, Stmt, UnOp};
 use crate::cpu::{
     assemble_6502, assemble_8086, assemble_arm, assemble_z80, Arm, Cpu, Mos6502, X86, Z80,
 };
@@ -133,43 +133,53 @@ impl ClassDef {
 }
 
 /// Screen-model graphics state (mirrors the original Screen pixel
-/// model: logical colour indices in a sparse pixel map).
+/// model: logical colour indices per machine pixel, bottom-left origin).
+///
+/// On-screen pixels live in a dense array so a display can render the
+/// whole screen quickly; pixels plotted outside the screen are kept in a
+/// small sparse map so `POINT` reads them back exactly as before.
 #[derive(Debug, Clone)]
 struct GfxState {
     width: i64,
     height: i64,
     ncolours: i64,
+    text_cols: i64,
+    text_rows: i64,
     gx: i64,
     gy: i64,
     origin_x: i64,
     origin_y: i64,
     gcol_v: i64,
     gcol_mode: i64,
-    pixels: HashMap<(i64, i64), i64>,
+    pixels: Vec<u32>,
+    offscreen: HashMap<(i64, i64), i64>,
     visited: Vec<(i64, i64)>,
     palette: HashMap<i64, i64>,
+    /// Set whenever the picture changes (read by display consoles).
+    dirty: bool,
 }
 
-/// (width, height, ncolours) per MODE, as in the original modes table.
-fn mode_dims(mode: i64) -> Option<(i64, i64, i64)> {
+/// (width, height, ncolours, text columns, text rows) per MODE, as in
+/// the original modes table (`sophie/modes.py`).
+fn mode_dims(mode: i64) -> Option<(i64, i64, i64, i64, i64)> {
     Some(match mode {
-        0 => (640, 256, 2),
-        1 => (320, 256, 4),
-        2 => (160, 256, 16),
-        3 => (160, 256, 2),
-        4 => (320, 256, 2),
-        5 => (160, 256, 4),
-        6 => (320, 200, 2),
-        20 => (960, 384, 16),
-        21 => (1280, 512, 16),
-        22 => (640, 512, 256),
-        23 => (960, 720, 256),
-        24 => (640, 512, 65536),
-        25 => (960, 720, 65536),
-        26 => (1024, 768, 65536),
-        27 => (640, 512, 16777216),
-        28 => (960, 720, 16777216),
-        29 => (1024, 768, 16777216),
+        0 => (640, 256, 2, 80, 32),
+        1 => (320, 256, 4, 40, 32),
+        2 => (160, 256, 16, 20, 32),
+        3 => (160, 256, 2, 40, 25),
+        4 => (320, 256, 2, 40, 32),
+        5 => (160, 256, 4, 20, 32),
+        6 => (320, 200, 2, 40, 25),
+        20 => (960, 384, 16, 120, 48),
+        21 => (1280, 512, 16, 160, 64),
+        22 => (640, 512, 256, 80, 48),
+        23 => (960, 720, 256, 120, 60),
+        24 => (640, 512, 65536, 80, 64),
+        25 => (960, 720, 65536, 120, 90),
+        26 => (1024, 768, 65536, 128, 96),
+        27 => (640, 512, 16777216, 80, 64),
+        28 => (960, 720, 16777216, 120, 90),
+        29 => (1024, 768, 16777216, 128, 96),
         _ => return None,
     })
 }
@@ -197,51 +207,105 @@ impl GfxState {
             width: 640,
             height: 256,
             ncolours: 2,
+            text_cols: 80,
+            text_rows: 32,
             gx: 0,
             gy: 0,
             origin_x: 0,
             origin_y: 0,
             gcol_v: 0,
             gcol_mode: 0,
-            pixels: HashMap::new(),
+            pixels: vec![0; 640 * 256],
+            offscreen: HashMap::new(),
             visited: Vec::new(),
             palette: HashMap::new(),
+            dirty: true,
         };
         gfx.reset_pen();
         gfx
     }
 
-    fn reset_pen(&mut self) {
-        // Graphics pen starts white: logical 15 in the 2/4/16-colour
-        // ranges, top index in the wider ranges.
+    /// The default (white) pen for the current mode: also the default
+    /// text colour.
+    fn default_pen(&self) -> i64 {
         let pen = if self.ncolours <= 16 {
             15
         } else {
             self.ncolours - 1
         };
-        self.gcol_v = fg_index(pen, self.ncolours);
+        fg_index(pen, self.ncolours)
+    }
+
+    fn clear_pixels(&mut self) {
+        self.pixels.fill(0);
+        self.offscreen.clear();
+        self.dirty = true;
+    }
+
+    fn get(&self, x: i64, y: i64) -> i64 {
+        if 0 <= x && x < self.width && 0 <= y && y < self.height {
+            self.pixels[(y * self.width + x) as usize] as i64
+        } else {
+            self.offscreen.get(&(x, y)).copied().unwrap_or(0)
+        }
+    }
+
+    fn set(&mut self, x: i64, y: i64, v: i64) {
+        if 0 <= x && x < self.width && 0 <= y && y < self.height {
+            self.pixels[(y * self.width + x) as usize] = v as u32;
+            self.dirty = true;
+        } else {
+            self.offscreen.insert((x, y), v);
+        }
+    }
+
+    /// Logical colour to 0xRRGGBB through the palette (`_color` and
+    /// `palette_entry` in the reference).
+    fn rgb(&self, logical: u32) -> u32 {
+        let ncolours = self.ncolours as u32;
+        if ncolours <= 2 {
+            return crate::screen::entry_rgb(logical, ncolours);
+        }
+        let mask = (self.ncolours - 1) as u32;
+        let idx = logical & mask;
+        let entry = match self.palette.get(&(idx as i64)) {
+            Some(&physical) => physical as u32 & mask,
+            None => idx,
+        };
+        crate::screen::entry_rgb(entry, ncolours)
+    }
+
+    fn reset_pen(&mut self) {
+        // Graphics pen starts white: logical 15 in the 2/4/16-colour
+        // ranges, top index in the wider ranges.
+        self.gcol_v = self.default_pen();
         self.gcol_mode = 0;
     }
 
     fn set_mode(&mut self, mode: i64) -> Result<()> {
-        let Some((width, height, ncolours)) = mode_dims(mode) else {
+        let Some((width, height, ncolours, cols, rows)) = mode_dims(mode) else {
             return Err(BasicError::new("Bad mode"));
         };
         self.width = width;
         self.height = height;
         self.ncolours = ncolours;
+        self.text_cols = cols;
+        self.text_rows = rows;
         self.gx = 0;
         self.gy = 0;
         self.origin_x = 0;
         self.origin_y = 0;
         self.reset_pen();
         self.visited.clear();
-        self.pixels.clear();
+        self.pixels = vec![0; (width * height) as usize];
+        self.offscreen.clear();
+        self.palette.clear();
+        self.dirty = true;
         Ok(())
     }
 
     fn plot_pixel(&mut self, x: i64, y: i64) {
-        let old = self.pixels.get(&(x, y)).copied().unwrap_or(0);
+        let old = self.get(x, y);
         let new = self.gcol_v;
         let v = match self.gcol_mode {
             1 => old | new,
@@ -250,7 +314,7 @@ impl GfxState {
             4 => (self.ncolours - 1) ^ old,
             _ => new,
         };
-        self.pixels.insert((x, y), v);
+        self.set(x, y, v);
     }
 
     fn move_to(&mut self, x: i64, y: i64) {
@@ -296,7 +360,7 @@ impl GfxState {
     }
 
     fn point(&self, x: i64, y: i64) -> i64 {
-        self.pixels.get(&(x, y)).copied().unwrap_or(0)
+        self.get(x, y)
     }
 
     fn fill(&mut self, x: i64, y: i64) {
@@ -345,7 +409,7 @@ impl GfxState {
             for xx in x0..x1 {
                 if self.gcol_mode == 0 {
                     let colour = self.gcol_v;
-                    self.pixels.insert((xx, yy), colour);
+                    self.set(xx, yy, colour);
                 } else {
                     self.plot_pixel(xx, yy);
                 }
@@ -1192,6 +1256,23 @@ pub struct Runtime<'a, C = QueueConsole> {
     last_event: Option<(i64, Option<Value>)>,
     on_event: HashMap<i64, EventHandler>,
     gfx: GfxState,
+    /// The text layer of the machine screen: character grid, cursor and
+    /// text colours. Every byte printed goes through it, so `POS`/`VPOS`
+    /// work on every console; display consoles also see it in frames.
+    text: crate::screen::TextScreen,
+    /// Whether the console shows rendered frames (`ConsoleIO::is_display`).
+    display: bool,
+    /// Between FRAMEBEGIN and FRAMEEND: frames are held back so an
+    /// animation step appears all at once.
+    frame_hold: bool,
+    /// Reused frame buffer for `present`.
+    frame: Vec<u32>,
+    /// `WIDTH n`: printed text starts a new line at column n (0: off).
+    print_width: usize,
+    /// Mouse buttons pressed since the last `MOUSE` read, and the most
+    /// recent button pressed (`BUTTON`).
+    mouse_latch: i64,
+    last_button: i64,
     /// The NOTHING singleton (shared Rc, so `x IS NOTHING` holds by
     /// identity after `x=NOTHING`).
     nothing: Value,
@@ -1250,6 +1331,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     fn with_program_ref(program: ProgramRef<'a>, console: C) -> Self {
+        let display = console.is_display();
         let mut runtime = Self {
             program,
             vars: HashMap::new(),
@@ -1308,6 +1390,13 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             last_event: None,
             on_event: HashMap::new(),
             gfx: GfxState::new(),
+            text: crate::screen::TextScreen::new(80, 32, 1),
+            display,
+            frame_hold: false,
+            frame: Vec::new(),
+            print_width: 0,
+            mouse_latch: 0,
+            last_button: 0,
             nothing: Value::Obj(Rc::new(RefCell::new(ObjData {
                 class: String::new(),
                 fields: Rc::new(RefCell::new(HashMap::new())),
@@ -1315,6 +1404,324 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         };
         runtime.collect_defs_and_data();
         runtime
+    }
+
+    // ---- Screen and display ------------------------------------------
+
+    /// Prints bytes: through the text layer (cursor, `POS`/`VPOS`) and
+    /// out to the console.
+    pub(crate) fn out(&mut self, bytes: &[u8]) {
+        if self.print_width == 0 {
+            self.text.write(bytes);
+            self.console.write(bytes);
+            return;
+        }
+        // WIDTH n: a new line before any character that would land at
+        // column n or beyond (the Python reference's rule).
+        let mut wrapped = Vec::with_capacity(bytes.len() + 8);
+        let mut col = self.text.pos();
+        for &b in bytes {
+            match b {
+                b'\n' | b'\r' => col = 0,
+                0x80..=0xBF => {}
+                32.. if b != 127 => {
+                    if col >= self.print_width {
+                        wrapped.push(b'\n');
+                        col = 0;
+                    }
+                    col += 1;
+                }
+                _ => {}
+            }
+            wrapped.push(b);
+        }
+        self.text.write(&wrapped);
+        self.console.write(&wrapped);
+    }
+
+    /// Renders the whole screen and hands it to a display console.
+    fn present_frame(&mut self, cursor: bool) {
+        let gfx = &self.gfx;
+        let rgb = |v: u32| gfx.rgb(v);
+        let view = crate::screen::GraphicsView {
+            width: gfx.width as usize,
+            height: gfx.height as usize,
+            pixels: &gfx.pixels,
+            rgb: &rgb,
+        };
+        let (w, h) = crate::screen::render(&view, &self.text, cursor, &mut self.frame);
+        self.console.present(w, h, &self.frame);
+        self.gfx.dirty = false;
+        self.text.dirty = false;
+    }
+
+    /// Shows the screen now on a display console (before waiting for
+    /// input, at the end of a run). `cursor` draws the text cursor.
+    pub(crate) fn show(&mut self, cursor: bool) {
+        if self.display {
+            self.present_frame(cursor);
+        }
+    }
+
+    /// Called regularly while a program runs: presents a frame when the
+    /// display wants one and something changed, and turns an Escape
+    /// key press into the BBC `Escape` error.
+    fn display_tick(&mut self) -> Result<()> {
+        if !self.display {
+            return Ok(());
+        }
+        if self.console.take_escape() {
+            return Err(BasicError::new("Escape"));
+        }
+        if !self.frame_hold && (self.gfx.dirty || self.text.dirty) && self.console.frame_due() {
+            self.present_frame(false);
+        }
+        Ok(())
+    }
+
+    /// Reads one line of input. On a display console this is an
+    /// on-screen line editor (echo, Backspace/Delete, Enter; Escape
+    /// raises the `Escape` error); other consoles read a line directly.
+    pub(crate) fn input_line(&mut self) -> Result<Option<String>> {
+        if !self.display {
+            return Ok(self.console.read_line());
+        }
+        let mut line = String::new();
+        loop {
+            self.present_frame(true);
+            let Some(c) = self.console.read_char() else {
+                return Ok(None);
+            };
+            if self.console.take_escape() || c == '\u{1b}' {
+                self.out(b"\n");
+                return Err(BasicError::new("Escape"));
+            }
+            match c {
+                '\r' | '\n' => {
+                    self.out(b"\n");
+                    self.present_frame(false);
+                    return Ok(Some(line));
+                }
+                '\u{8}' | '\u{7f}' => {
+                    if line.pop().is_some() {
+                        self.out(&[127]);
+                    }
+                }
+                c if (c as u32) >= 32 => {
+                    line.push(c);
+                    let mut buf = [0u8; 4];
+                    self.out(c.encode_utf8(&mut buf).as_bytes());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One key for `GET`/`GET$`, showing the screen first on a display.
+    fn get_key(&mut self) -> Result<Option<char>> {
+        if !self.display {
+            return Ok(self.console.read_char());
+        }
+        self.present_frame(true);
+        let c = self.console.read_char();
+        if self.console.take_escape() {
+            return Err(BasicError::new("Escape"));
+        }
+        Ok(c)
+    }
+
+    /// `INKEY(n)` for n >= 0 on a display: waits up to n centiseconds.
+    fn inkey_wait(&mut self, centiseconds: i64) -> Result<Option<char>> {
+        if centiseconds > 0 {
+            self.present_frame(false);
+        } else {
+            self.display_tick()?;
+        }
+        let c = self
+            .console
+            .wait_char(centiseconds.clamp(0, u32::MAX as i64) as u32);
+        if self.console.take_escape() {
+            return Err(BasicError::new("Escape"));
+        }
+        Ok(c)
+    }
+
+    /// Mouse position in machine pixels (bottom-left origin) and buttons.
+    fn mouse_state(&mut self) -> (i64, i64, i64) {
+        if !self.display {
+            return (0, 0, 0);
+        }
+        let (fx, fy, buttons) = self.console.mouse();
+        let (w, h) = (self.gfx.width, self.gfx.height);
+        let (xs, ys) = crate::screen::frame_scale(w as usize, h as usize);
+        let mx = (fx / xs as i64).clamp(0, w - 1);
+        let my = (h - 1 - fy / ys as i64).clamp(0, h - 1);
+        if buttons != 0 {
+            self.mouse_latch |= buttons;
+            self.last_button = if buttons & 1 != 0 {
+                1
+            } else if buttons & 4 != 0 {
+                2
+            } else {
+                3
+            };
+        }
+        (mx, my, buttons)
+    }
+
+    /// `MODE n` (and VDU 22): new graphics mode and a fresh text screen.
+    fn set_screen_mode(&mut self, mode: i64) -> Result<()> {
+        self.gfx.set_mode(mode)?;
+        let pen = self.gfx.default_pen() as u32;
+        self.text.set_mode(
+            self.gfx.text_cols as usize,
+            self.gfx.text_rows as usize,
+            pen,
+        );
+        Ok(())
+    }
+
+    /// The text column after printing `pending` from the cursor (for
+    /// `TAB(n)` and comma zones on a display, where the cursor really
+    /// moves).
+    fn column_after(&self, pending: &str) -> usize {
+        let cols = self.text.cols();
+        let mut col = self.text.pos();
+        let mut bytes = pending.bytes();
+        while let Some(b) = bytes.next() {
+            match b {
+                10 | 13 => col = 0,
+                8 => col = col.saturating_sub(1),
+                31 => {
+                    col = bytes.next().unwrap_or(0) as usize;
+                    bytes.next();
+                }
+                0x80..=0xBF => {}
+                0..=31 | 127 => {}
+                _ => {
+                    col += 1;
+                    if col > cols {
+                        col = 1;
+                    }
+                }
+            }
+        }
+        col
+    }
+
+    /// The VDU statement: the codes the Python reference implements.
+    /// 7 bell, 8 cursor left, 9 next text zone, 10/13 newline, 11 start
+    /// of line, 12 clear text, 16 clear graphics, 17 colour, 18 graphics
+    /// colour, 19 palette, 20 default palette and colours, 22 mode,
+    /// 25 plot, 29 graphics origin, 30 home, 31 move text cursor.
+    /// Other codes are ignored.
+    fn vdu(&mut self, values: &[i64]) -> Result<()> {
+        let mut i = 0usize;
+        let n = values.len();
+        while i < n {
+            let c = values[i] & 0xFF;
+            match c {
+                19 if i + 2 < n => {
+                    let mask = self.gfx.ncolours - 1;
+                    self.gfx
+                        .palette
+                        .insert(values[i + 1] & mask, values[i + 2] & mask);
+                    self.gfx.dirty = true;
+                    i += 2;
+                    for _ in 0..3 {
+                        if i + 1 < n {
+                            i += 1;
+                        }
+                    }
+                }
+                20 => {
+                    self.gfx.palette.clear();
+                    self.gfx.dirty = true;
+                    self.text.reset_colours();
+                }
+                17 if i + 1 < n => {
+                    self.text.set_colour(values[i + 1], self.gfx.ncolours);
+                    i += 1;
+                }
+                18 if i + 2 < n => {
+                    self.gfx.gcol_mode = values[i + 1];
+                    self.gfx.gcol_v = values[i + 2];
+                    i += 2;
+                }
+                22 if i + 1 < n => {
+                    self.set_screen_mode(values[i + 1])?;
+                    i += 1;
+                }
+                25 if i + 3 < n => {
+                    self.plot(values[i + 1], values[i + 2] as f64, values[i + 3] as f64);
+                    i += 3;
+                }
+                29 if i + 2 < n => {
+                    self.gfx.origin_x = values[i + 1];
+                    self.gfx.origin_y = values[i + 2];
+                    i += 2;
+                }
+                31 if i + 2 < n => {
+                    self.text.tab(values[i + 1], values[i + 2]);
+                    i += 2;
+                }
+                13 | 10 => self.out(b"\n"),
+                12 => self.text.clear(),
+                16 => self.gfx.clear_pixels(),
+                8 => self.text.write(&[8]),
+                9 => self.text.write(&[9]),
+                11 => self.text.write(&[13]),
+                30 => self.text.tab(0, 0),
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// `PLOT k,x,y` (also VDU 25): move/draw with line styles, relative
+    /// coordinates (k AND 8) and triangle fill (k = 80..87).
+    fn plot(&mut self, k: i64, x: f64, y: f64) {
+        if (80..=87).contains(&k) {
+            let (tx, ty) = if k & 8 != 0 {
+                (
+                    (self.gfx.gx as f64 + x) as i64,
+                    (self.gfx.gy as f64 + y) as i64,
+                )
+            } else {
+                (
+                    (x - self.gfx.origin_x as f64) as i64,
+                    (y - self.gfx.origin_y as f64) as i64,
+                )
+            };
+            let visited = self.gfx.visited.clone();
+            if visited.len() >= 2 {
+                let (a, b) = (visited[visited.len() - 2], visited[visited.len() - 1]);
+                self.gfx.triangle(a, b, (tx, ty));
+            }
+            self.gfx.move_to(tx, ty);
+            return;
+        }
+        let style = if k & 0x10 != 0 {
+            1
+        } else if k & 0x20 != 0 {
+            2
+        } else {
+            0
+        };
+        if k & 8 != 0 {
+            let tx = (self.gfx.gx as f64 + x) as i64;
+            let ty = (self.gfx.gy as f64 + y) as i64;
+            self.gfx.draw_to(tx, ty, style);
+        } else if k & 4 != 0 {
+            let tx = (x - self.gfx.origin_x as f64) as i64;
+            let ty = (y - self.gfx.origin_y as f64) as i64;
+            self.gfx.move_to(tx, ty);
+        } else {
+            let tx = (x - self.gfx.origin_x as f64) as i64;
+            let ty = (y - self.gfx.origin_y as f64) as i64;
+            self.gfx.draw_to(tx, ty, style);
+        }
     }
 
     /// Sets an optional statement-count cap (`Program step limit`
@@ -1579,8 +1986,8 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             // here where they may print per statement there).
             if self.step_on && self.step_last_line != Some(number as i64) {
                 self.step_last_line = Some(number as i64);
-                self.console.write(format!("[{number}] ").as_bytes());
-                let _ = self.console.read_line();
+                self.out(format!("[{number}] ").as_bytes());
+                let _ = self.input_line()?;
             }
             if self.breaks.contains(&(number as i64)) {
                 self.console
@@ -1588,7 +1995,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 return Ok(Flow::End);
             }
             if self.trace_on {
-                self.console.write(format!("[{number}] ").as_bytes());
+                self.out(format!("[{number}] ").as_bytes());
             }
             let mut si = stmt_from;
             while si < statements.len() {
@@ -1602,7 +2009,15 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                         return Err(BasicError::at("Program step limit", number));
                     }
                 }
-                let flow = match self.exec_stmt(stmt, index, si) {
+                // Display consoles: show progress and honour Escape
+                // every 256 statements (the check is one AND when idle).
+                let result = if self.display && self.steps & 0xFF == 0 {
+                    self.display_tick()
+                        .and_then(|()| self.exec_stmt(stmt, index, si))
+                } else {
+                    self.exec_stmt(stmt, index, si)
+                };
+                let flow = match result {
                     Ok(flow) => flow,
                     Err(error) => self.dispatch_error(error, index, number)?,
                 };
@@ -1811,11 +2226,59 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             }
             Stmt::Mode(expr) => {
                 let mode = self.eval(expr)?.as_int()?;
-                self.gfx.set_mode(mode)?;
+                self.set_screen_mode(mode)?;
                 Ok(Flow::Next)
             }
             Stmt::Clg => {
-                self.gfx.pixels.clear();
+                self.gfx.clear_pixels();
+                Ok(Flow::Next)
+            }
+            Stmt::Screen(op, args) => {
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval(arg)?);
+                }
+                match op {
+                    ScreenOp::Cls => self.text.clear(),
+                    ScreenOp::Colour => {
+                        let n = values[0].as_int()?;
+                        self.text.set_colour(n, self.gfx.ncolours);
+                    }
+                    ScreenOp::Tint => {
+                        // Recorded only, as in the Python reference.
+                        for value in &values {
+                            value.as_int()?;
+                        }
+                    }
+                    ScreenOp::Sound | ScreenOp::Envelope => {
+                        // Silent: the reference only plays sounds when
+                        // SOPHIE_SOUND=1, and stores the parameters.
+                        for value in &values {
+                            value.as_num()?;
+                        }
+                    }
+                    ScreenOp::Line => {
+                        let (ox, oy) = (self.gfx.origin_x as f64, self.gfx.origin_y as f64);
+                        let n: Vec<f64> =
+                            values.iter().map(Value::as_num).collect::<Result<_>>()?;
+                        self.gfx.move_to((n[0] - ox) as i64, (n[1] - oy) as i64);
+                        self.gfx.draw_to((n[2] - ox) as i64, (n[3] - oy) as i64, 0);
+                    }
+                    ScreenOp::Width => {
+                        let w = values[0].as_int()?;
+                        if w < 0 {
+                            return Err(BasicError::new("Mistake"));
+                        }
+                        self.print_width = w as usize;
+                    }
+                    ScreenOp::FrameBegin => self.frame_hold = true,
+                    ScreenOp::FrameEnd => {
+                        self.frame_hold = false;
+                        if self.display {
+                            self.present_frame(false);
+                        }
+                    }
+                }
                 Ok(Flow::Next)
             }
             Stmt::Gcol { mode, colour } => {
@@ -1850,46 +2313,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let k = self.eval(k)?.as_int()?;
                 let x = self.eval(x)?.as_num()?;
                 let y = self.eval(y)?.as_num()?;
-                if (80..=87).contains(&k) {
-                    let (tx, ty) = if k & 8 != 0 {
-                        (
-                            (self.gfx.gx as f64 + x) as i64,
-                            (self.gfx.gy as f64 + y) as i64,
-                        )
-                    } else {
-                        (
-                            (x - self.gfx.origin_x as f64) as i64,
-                            (y - self.gfx.origin_y as f64) as i64,
-                        )
-                    };
-                    let visited = self.gfx.visited.clone();
-                    if visited.len() >= 2 {
-                        let (a, b) = (visited[visited.len() - 2], visited[visited.len() - 1]);
-                        self.gfx.triangle(a, b, (tx, ty));
-                    }
-                    self.gfx.move_to(tx, ty);
-                    return Ok(Flow::Next);
-                }
-                let style = if k & 0x10 != 0 {
-                    1
-                } else if k & 0x20 != 0 {
-                    2
-                } else {
-                    0
-                };
-                if k & 8 != 0 {
-                    let tx = (self.gfx.gx as f64 + x) as i64;
-                    let ty = (self.gfx.gy as f64 + y) as i64;
-                    self.gfx.draw_to(tx, ty, style);
-                } else if k & 4 != 0 {
-                    let tx = (x - self.gfx.origin_x as f64) as i64;
-                    let ty = (y - self.gfx.origin_y as f64) as i64;
-                    self.gfx.move_to(tx, ty);
-                } else {
-                    let tx = (x - self.gfx.origin_x as f64) as i64;
-                    let ty = (y - self.gfx.origin_y as f64) as i64;
-                    self.gfx.draw_to(tx, ty, style);
-                }
+                self.plot(k, x, y);
                 Ok(Flow::Next)
             }
             Stmt::Fill { x, y } => {
@@ -1966,9 +2390,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 Ok(Flow::Next)
             }
             Stmt::Print { items, newline } => {
-                let text = self.render_print(items, *newline)?;
+                let text = self.render_print(items, *newline, true)?;
                 self.tab_row += text.matches('\n').count() as i64;
-                self.console.write(text.as_bytes());
+                self.out(text.as_bytes());
                 Ok(Flow::Next)
             }
             Stmt::PrintHash {
@@ -1977,7 +2401,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 newline,
             } => {
                 let channel = self.eval(channel)?.as_int()?;
-                let text = self.render_print(items, *newline)?;
+                let text = self.render_print(items, *newline, false)?;
                 let handle = u32::try_from(channel).map_err(|_| BasicError::new("Bad channel"))?;
                 self.files
                     .write(handle, text.as_bytes())
@@ -2350,11 +2774,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 let mut fields: VecDeque<String> = VecDeque::new();
                 for (prompt, name, indices) in items {
                     if let Some(prompt) = prompt {
-                        self.console.write(prompt.as_bytes());
+                        self.out(prompt.as_bytes());
                     }
                     if fields.is_empty() {
-                        self.console.write(b"? ");
-                        let line = self.console.read_line().unwrap_or_default();
+                        self.out(b"? ");
+                        let line = self.input_line()?.unwrap_or_default();
                         fields = line
                             .split(',')
                             .map(|field| field.trim().to_string())
@@ -2433,7 +2857,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                                 }
                             }
                         }
-                        None => self.console.read_line().unwrap_or_default(),
+                        None => self.input_line()?.unwrap_or_default(),
                     };
                     if channel.is_some() && !name.ends_with('$') {
                         return Err(BasicError::new("Type mismatch"));
@@ -2491,50 +2915,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 for expr in codes {
                     values.push(self.eval(expr)?.as_int()?);
                 }
-                let mut i = 0usize;
-                while i < values.len() {
-                    let c = values[i] & 0xFF;
-                    match c {
-                        19 if i + 2 < values.len() => {
-                            let logical = values[i + 1];
-                            let physical = values[i + 2];
-                            self.gfx.palette.insert(logical, physical);
-                            i += 2;
-                            for _ in 0..3 {
-                                if i + 1 < values.len() {
-                                    i += 1;
-                                }
-                            }
-                        }
-                        17 if i + 1 < values.len() => {
-                            i += 1;
-                        }
-                        18 if i + 2 < values.len() => {
-                            self.gfx.gcol_mode = values[i + 1];
-                            self.gfx.gcol_v = values[i + 2];
-                            i += 2;
-                        }
-                        22 if i + 1 < values.len() => {
-                            i += 1;
-                        }
-                        25 if i + 3 < values.len() => {
-                            i += 3;
-                        }
-                        29 if i + 2 < values.len() => {
-                            self.gfx.origin_x = values[i + 1];
-                            self.gfx.origin_y = values[i + 2];
-                            i += 2;
-                        }
-                        31 if i + 2 < values.len() => {
-                            i += 2;
-                        }
-                        13 | 10 => {
-                            self.console.write(b"\n");
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
+                self.vdu(&values)?;
                 Ok(Flow::Next)
             }
             Stmt::HwCall(args) => {
@@ -2631,7 +3012,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                             Some(AsmCpu::Arm(_)) => "ARMv3",
                             None => "none",
                         };
-                        self.console.write(format!("CPU {current}\n").as_bytes());
+                        self.out(format!("CPU {current}\n").as_bytes());
                     }
                     Some(n) if n == "?" || n == "LIST" => {
                         self.console
@@ -4203,6 +4584,9 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                     ));
                 }
             }
+            if self.display && self.steps & 0xFF == 0 {
+                self.display_tick()?;
+            }
             match &stmts[pos] {
                 Stmt::For {
                     var,
@@ -5023,21 +5407,18 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         }
         if upper == "GET$" {
             return Ok(Value::Str(
-                self.console
-                    .read_char()
-                    .map(|c| c.to_string())
-                    .unwrap_or_default(),
+                self.get_key()?.map(|c| c.to_string()).unwrap_or_default(),
             ));
         }
         if upper == "GET" {
             return Ok(Value::Num(
-                self.console
-                    .read_char()
-                    .map(|c| c as i64 as f64)
-                    .unwrap_or(-1.0),
+                self.get_key()?.map(|c| c as i64 as f64).unwrap_or(-1.0),
             ));
         }
         if upper == "INKEY$" {
+            if self.display {
+                self.display_tick()?;
+            }
             return Ok(Value::Str(
                 self.console
                     .poll_char()
@@ -5046,7 +5427,34 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             ));
         }
         if upper == "INKEY" {
+            // INKEY(n), n >= 0: wait up to n centiseconds for a key and
+            // return its code, or -1. Text consoles keep the reference's
+            // 0 (they cannot wait for single keys).
+            if self.display && args.len() == 1 {
+                let n = self.eval(&args[0])?.as_int()?;
+                if n >= 0 {
+                    let key = self.inkey_wait(n)?;
+                    return Ok(Value::Num(key.map(|c| c as i64 as f64).unwrap_or(-1.0)));
+                }
+            }
             return Ok(Value::Num(0.0));
+        }
+        match upper {
+            "POS" if args.is_empty() => return Ok(Value::Num(self.text.pos() as f64)),
+            "VPOS" if args.is_empty() => return Ok(Value::Num(self.text.vpos() as f64)),
+            "MOUSEX" if args.is_empty() => return Ok(Value::Num(self.mouse_state().0 as f64)),
+            "MOUSEY" if args.is_empty() => return Ok(Value::Num(self.mouse_state().1 as f64)),
+            "MOUSE" if args.is_empty() => {
+                // Buttons held now, plus any pressed since the last read.
+                let (_, _, held) = self.mouse_state();
+                let latched = core::mem::take(&mut self.mouse_latch);
+                return Ok(Value::Num((held | latched) as f64));
+            }
+            "BUTTON" if args.is_empty() => {
+                self.mouse_state();
+                return Ok(Value::Num(self.last_button as f64));
+            }
+            _ => {}
         }
         if upper == "USR" && args.len() == 1 {
             let addr = self.eval(&args[0])?.as_int()?;
@@ -5569,8 +5977,29 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         coerce_for_name(name, value).unwrap_or_else(|_| Value::default_for_name(name))
     }
 
-    fn render_tab(&mut self, text: &mut String, args: &[Expr]) -> Result<()> {
+    fn render_tab(&mut self, text: &mut String, args: &[Expr], display: bool) -> Result<()> {
         let target_col = self.eval(&args[0])?.as_int()?.max(0) as usize;
+        if display {
+            // The cursor really moves on a display: TAB(x,y) prints what
+            // came before it, then moves the cursor; TAB(n) pads from the
+            // true cursor column (a new line first if already past it,
+            // as on the BBC Micro).
+            if args.len() == 2 {
+                let row = self.eval(&args[1])?.as_int()?;
+                let before = core::mem::take(text);
+                self.out(before.as_bytes());
+                self.text.tab(target_col as i64, row);
+                return Ok(());
+            }
+            let cur_col = self.column_after(text);
+            if target_col > cur_col {
+                text.push_str(&" ".repeat(target_col - cur_col));
+            } else if target_col < cur_col {
+                text.push('\n');
+                text.push_str(&" ".repeat(target_col));
+            }
+            return Ok(());
+        }
         if args.len() == 2 {
             let target_row = self.eval(&args[1])?.as_int()?.max(0);
             let cur_row = self.tab_row + text.matches('\n').count() as i64;
@@ -5593,12 +6022,25 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         Ok(())
     }
 
-    fn render_print(&mut self, items: &[PrintItem], newline: bool) -> Result<String> {
+    /// Builds the text of a PRINT. `to_screen` is false for `PRINT#`.
+    fn render_print(
+        &mut self,
+        items: &[PrintItem],
+        newline: bool,
+        to_screen: bool,
+    ) -> Result<String> {
+        let display = self.display && to_screen;
         let mut text = String::new();
         for (index, item) in items.iter().enumerate() {
+            // On a display the cursor moves as each item prints, so
+            // POS/VPOS inside a PRINT see the text before them.
+            if display && !text.is_empty() {
+                let before = core::mem::take(&mut text);
+                self.out(before.as_bytes());
+            }
             if let Expr::Call(name, args) = &item.expr {
                 if name.eq_ignore_ascii_case("TAB") && (args.len() == 1 || args.len() == 2) {
-                    self.render_tab(&mut text, args)?;
+                    self.render_tab(&mut text, args, display)?;
                     continue;
                 }
             }
@@ -5620,7 +6062,11 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 text.push_str(&raw);
             }
             if item.sep == PrintSep::Comma {
-                let column = text.rsplit('\n').next().unwrap_or("").chars().count();
+                let column = if display {
+                    self.column_after(&text)
+                } else {
+                    text.rsplit('\n').next().unwrap_or("").chars().count()
+                };
                 text.push_str(&" ".repeat(8 - (column % 8)));
             }
         }
@@ -5932,11 +6378,29 @@ impl<C: ConsoleIO> Session<C> {
     /// Reads the next console input line (the REPL command loop
     /// and BASIC INPUT share the same console).
     pub fn read_line(&mut self) -> Option<String> {
-        self.rt.console.read_line()
+        match self.rt.input_line() {
+            Ok(line) => line,
+            // Escape at the prompt just abandons the line.
+            Err(_) => {
+                self.rt.out(b"\nEscape\n");
+                Some(String::new())
+            }
+        }
+    }
+
+    /// Prints text through the screen (the REPL prompt, messages).
+    pub fn emit(&mut self, text: &str) {
+        self.rt.out(text.as_bytes());
+    }
+
+    /// Shows the current screen on a display console (after a command
+    /// finishes, before waiting at the prompt).
+    pub fn refresh(&mut self) {
+        self.rt.show(false);
     }
 
     fn write_out(&mut self, text: &str) {
-        self.rt.console.write(text.as_bytes());
+        self.rt.out(text.as_bytes());
     }
 
     fn print_error(&mut self, message: &str) {
@@ -6349,7 +6813,7 @@ impl<C: ConsoleIO> Session<C> {
         }
         loop {
             self.write_out("EDIT> ");
-            let Some(line) = self.rt.console.read_line() else {
+            let Some(line) = self.read_line() else {
                 return;
             };
             let t = line.trim();
@@ -6683,6 +7147,71 @@ impl<C: ConsoleIO> Session<C> {
         if self.lines.is_empty() {
             return;
         }
+        if let Err(message) = self.run_current() {
+            self.print_error(&message);
+        }
+    }
+
+    /// Loads a program file the way `sophie FILE.bas` does (numbered or
+    /// unnumbered lines, `USE`/`LIBRARY` merged) and runs it in this
+    /// session. A fully numbered program also stays in memory for
+    /// `LIST`, `RUN` and `SAVE`. Errors are reported on screen with
+    /// their line number.
+    #[cfg(feature = "std")]
+    pub fn run_file(&mut self, path: &str) {
+        let file = std::path::Path::new(path);
+        let source = match std::fs::read_to_string(file) {
+            Ok(source) => source,
+            Err(error) => {
+                self.print_error(&format!("Cannot load {path}: {error}"));
+                return;
+            }
+        };
+        let base = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let loaded = crate::parser::parse_program(&source)
+            .and_then(|program| crate::library::merge_library_program(program, base))
+            .and_then(|program| crate::library::merge_use_program(program, base));
+        let program = match loaded {
+            Ok(program) => program,
+            Err(error) => {
+                self.print_error(&error.to_string());
+                return;
+            }
+        };
+        let numbered = source.lines().all(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with(|c: char| c.is_ascii_digit())
+        });
+        self.lines.clear();
+        self.rt.reset_state();
+        if numbered {
+            for raw_line in source.lines() {
+                if !self.enter_file_line(raw_line) {
+                    break;
+                }
+            }
+        }
+        self.rt.program = ProgramRef::Owned(Rc::new(program));
+        self.rt.reset_program_state();
+        let error = self.run_current_detailed();
+        if let Some(message) = error {
+            self.print_error(&message);
+        }
+    }
+
+    /// Runs the current program; errors carry their line number.
+    #[cfg(feature = "std")]
+    fn run_current_detailed(&mut self) -> Option<String> {
+        self.run_current_with(true).err()
+    }
+
+    /// Runs the current program; errors are reported without a line
+    /// number, as the REPL always has.
+    fn run_current(&mut self) -> core::result::Result<(), String> {
+        self.run_current_with(false)
+    }
+
+    fn run_current_with(&mut self, with_line: bool) -> core::result::Result<(), String> {
         let rt = &mut self.rt;
         rt.vars.clear();
         rt.arrays.clear();
@@ -6704,13 +7233,12 @@ impl<C: ConsoleIO> Session<C> {
         let end = rt.program().lines.len();
         let result = rt.exec_lines(0, end, false);
         match result {
-            Ok(Flow::End | Flow::Next | Flow::JumpTo(..)) => {}
-            Ok(Flow::Goto(line)) => self.print_error(&format!("No such line {line}")),
-            Ok(Flow::Exit(kind)) => {
-                self.print_error(&format!("EXIT {} outside loop", kind.as_str()))
-            }
-            Ok(Flow::Return) => self.print_error("Not in a PROC/FN"),
-            Err(error) => self.print_error(&error.message),
+            Ok(Flow::End | Flow::Next | Flow::JumpTo(..)) => Ok(()),
+            Ok(Flow::Goto(line)) => Err(format!("No such line {line}")),
+            Ok(Flow::Exit(kind)) => Err(format!("EXIT {} outside loop", kind.as_str())),
+            Ok(Flow::Return) => Err("Not in a PROC/FN".to_string()),
+            Err(error) if with_line => Err(error.to_string()),
+            Err(error) => Err(error.message),
         }
     }
 
