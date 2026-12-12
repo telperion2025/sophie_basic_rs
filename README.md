@@ -66,6 +66,15 @@ Not yet implemented:
 - REPL
 - `no_std` / baremetal platform layer
 
+## Install
+
+Ready-built versions for **Linux** (x86_64 and arm64), **macOS** (Apple
+Silicon and Intel) and **Windows** (x86_64) are on the
+[Releases](https://github.com/telperion2025/sophie_basic_rs/releases) page. Download the archive for your system,
+unpack it, and run `sophie` (`sophie.exe` on Windows) from a terminal.
+See [docs/PLATFORMS.md](docs/PLATFORMS.md) for per-system notes, building
+from source, making a release, and the plan for BSD.
+
 ## Run
 
 ```sh
