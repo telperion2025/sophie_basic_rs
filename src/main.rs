@@ -1,13 +1,22 @@
 use std::collections::VecDeque;
 use std::env;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 
 use sophie_basic::arm::{compile_numeric, ArmMode};
 use sophie_basic::parser::parse_expression;
 use sophie_basic::platform::ConsoleIO;
 use sophie_basic::runtime::Session;
-use sophie_basic::{run_file_capturing, run_source, VERSION};
+use sophie_basic::{run_source, VERSION};
+
+/// Nested-call depth for desktop runs. Every interpreter here runs on a
+/// 512 MB stack; a release build needs at most ~5.5 KB per level, so
+/// 10,000 levels use ~55 MB. Debug builds need ~60x more per level.
+const DESKTOP_CALL_DEPTH: usize = if cfg!(debug_assertions) {
+    1_000
+} else {
+    10_000
+};
 
 const SMOKE: &str = r#"
 10 REM SOPHIE BASIC Rust smoke test
@@ -198,27 +207,26 @@ fn main() {
         return;
     };
 
-    let input = if io::stdin().is_terminal() {
-        Vec::new()
-    } else {
-        let mut text = String::new();
-        if let Err(error) = io::stdin().read_to_string(&mut text) {
-            eprintln!("cannot read input: {error}");
-            std::process::exit(1);
-        }
-        text.lines().map(str::to_string).collect()
-    };
-
     // The interpreter executes spans recursively, so deep (but
     // legal) BASIC call nesting needs more host stack than the
     // main thread carries by default - especially in debug builds.
     // Run on a big-stack worker; the runtime's own depth cap turns
     // excess nesting into a BASIC `No room` error before this ends.
+    // Output streams to stdout as the program prints; INPUT reads a
+    // line from stdin only when the program asks for it.
     let file = file.to_string();
     let (output, error) = match std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
-        .spawn(move || run_file_capturing(&file, input))
-    {
+        .spawn(move || {
+            sophie_basic::runtime::run_file_with_console_depth(
+                &file,
+                StdinConsole {
+                    chars: VecDeque::new(),
+                    interactive: io::stdin().is_terminal(),
+                },
+                DESKTOP_CALL_DEPTH,
+            )
+        }) {
         Ok(handle) => handle.join().unwrap_or_else(|_| {
             (
                 String::new(),
@@ -239,10 +247,14 @@ fn main() {
     }
 }
 
-/// Console for the interactive REPL: writes go straight to stdout,
-/// lines are read from stdin (shared with BASIC INPUT).
+/// Console for the terminal: writes go straight to stdout, lines are
+/// read from stdin when asked for (REPL commands and BASIC INPUT).
 struct StdinConsole {
     chars: VecDeque<char>,
+    /// stdin is a keyboard: `INKEY$` cannot wait for single keys there
+    /// (standard Rust has no raw mode), so it reports no key instead of
+    /// blocking. Piped input is read as data.
+    interactive: bool,
 }
 
 impl ConsoleIO for StdinConsole {
@@ -270,8 +282,9 @@ impl ConsoleIO for StdinConsole {
     }
 
     fn poll_char(&mut self) -> Option<char> {
-        // No non-blocking stdin on std alone; INKEY$ falls back to
-        // the blocking read on this console.
+        if self.interactive && self.chars.is_empty() {
+            return None;
+        }
         self.read_char()
     }
 }
@@ -282,7 +295,9 @@ fn run_repl() {
     println!("Type HELP for commands.\n");
     let mut session = Session::new(StdinConsole {
         chars: VecDeque::new(),
+        interactive: io::stdin().is_terminal(),
     });
+    session.set_call_depth_limit(DESKTOP_CALL_DEPTH);
     loop {
         print!("{}", session.prompt());
         let _ = io::stdout().flush();
@@ -316,6 +331,7 @@ fn window_wanted() -> bool {
 #[cfg(feature = "window")]
 fn window_session(console: sophie_basic::window::WindowConsole, file: Option<String>) {
     let mut session = Session::new(console);
+    session.set_call_depth_limit(DESKTOP_CALL_DEPTH);
     session.emit(&format!(
         "SOPHIE BASIC Rust v{VERSION} (BAOBAB)\n\nType HELP for commands.\n\n"
     ));
@@ -339,17 +355,29 @@ fn window_session(console: sophie_basic::window::WindowConsole, file: Option<Str
 type CapturedFrame = Arc<Mutex<(usize, usize, Vec<u32>)>>;
 
 /// A display console with no window: keeps the last frame for
-/// `--screenshot`, and reads keys and lines from piped input.
+/// `--screenshot`, and reads keys and lines from piped input when the
+/// program asks (a keyboard is never read: there is no window).
 struct CaptureConsole {
     frame: CapturedFrame,
-    lines: VecDeque<String>,
+    piped: bool,
     chars: VecDeque<char>,
 }
 
 impl CaptureConsole {
+    fn next_line(&mut self) -> Option<String> {
+        if !self.piped {
+            return None;
+        }
+        let mut line = String::new();
+        match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_string()),
+        }
+    }
+
     fn next_char(&mut self) -> Option<char> {
         if self.chars.is_empty() {
-            let line = self.lines.pop_front()?;
+            let line = self.next_line()?;
             self.chars.extend(line.chars());
             self.chars.push_back('\r');
         }
@@ -361,7 +389,7 @@ impl ConsoleIO for CaptureConsole {
     fn write(&mut self, _bytes: &[u8]) {}
 
     fn read_line(&mut self) -> Option<String> {
-        self.lines.pop_front()
+        self.next_line()
     }
 
     fn read_char(&mut self) -> Option<char> {
@@ -384,16 +412,10 @@ impl ConsoleIO for CaptureConsole {
 /// Runs `file` headlessly with display semantics and writes the final
 /// screen to `out` as a PNG. Returns the process exit status.
 fn run_screenshot(file: &str, out: &str) -> i32 {
-    let mut lines = VecDeque::new();
-    if !io::stdin().is_terminal() {
-        let mut text = String::new();
-        let _ = io::stdin().read_to_string(&mut text);
-        lines.extend(text.lines().map(str::to_string));
-    }
     let frame: CapturedFrame = Arc::new(Mutex::new((0, 0, Vec::new())));
     let console = CaptureConsole {
         frame: Arc::clone(&frame),
-        lines,
+        piped: !io::stdin().is_terminal(),
         chars: VecDeque::new(),
     };
     let file = file.to_string();
@@ -401,6 +423,7 @@ fn run_screenshot(file: &str, out: &str) -> i32 {
         .stack_size(512 * 1024 * 1024)
         .spawn(move || {
             let mut session = Session::new(console);
+            session.set_call_depth_limit(DESKTOP_CALL_DEPTH);
             session.run_file(&file);
             session.refresh();
         });
@@ -476,31 +499,29 @@ fn write_png(path: &str, width: usize, height: usize, pixels: &[u32]) -> io::Res
 }
 
 fn print_help() {
-    println!(
-        "SOPHIE BASIC Rust {VERSION}\n\
-         \n\
-         usage: sophie [--terminal|--window] [FILE.bas]\n\
-         \n\
-         sophie                interactive prompt\n\
-         sophie FILE.bas       run a program, then the prompt\n\
-         \n\
-         From a terminal with a display, SOPHIE opens its own window\n\
-         (text and graphics, like a BBC Micro screen). --terminal (or\n\
-         --tty) keeps everything in the terminal instead; piped input\n\
-         always uses the terminal. --window insists on a window.\n\
-         \n\
-         sophie --screenshot OUT.png FILE.bas\n\
-                               run without a window and save the final\n\
-                               screen as a PNG\n\
-         sophie --test         built-in self-test\n\
-         \n\
-         \n\
-         native ARM codegen: sophie --emit-arm32|--emit-arm64 \"2+3*4\"\n\
-         native ARM program: sophie --compile-arm32|--compile-arm64 FILE.bas\n\
-         native ARM ELF: sophie --elf-arm32|--elf-arm64 FILE.bas OUT\n\
-         baremetal ARM ELF (QEMU virt): sophie --elf-arm32-bare|--elf-arm64-bare FILE.bas OUT\n\
-         hosted std-first core: line-numbered programs, PRINT/INPUT,\n\
-         variables, arrays, expressions, IF, FOR/NEXT, WHILE/ENDWHILE,\n\
-         REPEAT/UNTIL, GOTO and GOSUB/RETURN."
-    );
+    const HELP: &str = r#"usage: sophie [options] [FILE.bas]
+
+  sophie                    interactive prompt
+  sophie FILE.bas           run a program, then the prompt
+
+From a terminal with a display, SOPHIE opens its own window (text and
+graphics on one screen, like a BBC Micro). Piped input or output, or no
+display, keeps everything in the terminal.
+
+  --terminal, --tty         use the terminal, never a window
+  --window                  insist on a window (error if none can open)
+  --screenshot OUT.png FILE.bas
+                            run without a window; save the final screen
+  --test                    built-in self-test
+  --help                    this text
+
+Native ARM compiler:
+  --emit-arm32|--emit-arm64 "2+3*4"          show the code for an expression
+  --compile-arm32|--compile-arm64 FILE.bas   assembly for a program
+  --elf-arm32|--elf-arm64 FILE.bas OUT       Linux ARM executable
+  --elf-arm32-bare|--elf-arm64-bare FILE.bas OUT
+                                             bare-metal image (QEMU virt)
+
+Documentation: README.md and docs/PLATFORMS.md"#;
+    println!("SOPHIE BASIC Rust {VERSION}\n\n{HELP}");
 }

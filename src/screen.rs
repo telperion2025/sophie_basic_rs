@@ -16,15 +16,31 @@ use alloc::vec::Vec;
 
 use crate::font8x8::glyph;
 
-/// The 16-entry physical palette used by the 4- and 16-colour modes,
-/// exactly as in the Python reference (`sophie/modes.py`, `PALETTE`).
-pub const PALETTE16: [u32; 16] = [
-    0x000000, 0x0000FF, 0x00FF00, 0x00FFFF, 0xFF0000, 0xFF00FF, 0xFFFF00, 0xFFFFFF, 0x808080,
-    0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0x804000,
+/// The BBC Micro's physical colours, used by every mode of 16 colours
+/// or fewer: 0 black, 1 red, 2 green, 3 yellow, 4 blue, 5 magenta,
+/// 6 cyan, 7 white. On the BBC Micro 8-15 flash between two colours;
+/// SOPHIE shows them steadily in their first colour, so 8-15 look like
+/// 0-7 (and the default pen, logical 15, is white).
+pub const BBC_COLOURS: [u32; 16] = [
+    0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF, 0x000000,
+    0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
 ];
 
+/// The physical colour a logical colour shows by default in a mode of
+/// 16 colours or fewer, as on the BBC Micro: 2 colours black/white,
+/// 4 colours black/red/yellow/white, 16 colours one-to-one.
+pub fn default_physical(logical: u32, ncolours: u32) -> u32 {
+    match ncolours {
+        2 => [0, 7][(logical & 1) as usize],
+        4 => [0, 1, 3, 7][(logical & 3) as usize],
+        _ => logical & 15,
+    }
+}
+
 /// Maps an already palette-resolved colour entry to 0xRRGGBB for a mode
-/// with `ncolours` colours (the Python reference's `_color`).
+/// with `ncolours` colours. For modes of 16 colours or fewer the entry
+/// is a BBC physical colour (0-15); above that it is 3-3-2, 5-6-5 or
+/// 8-8-8 RGB, as in the Python reference.
 pub fn entry_rgb(entry: u32, ncolours: u32) -> u32 {
     if ncolours > 65536 {
         entry & 0xFF_FFFF
@@ -40,12 +56,8 @@ pub fn entry_rgb(entry: u32, ncolours: u32) -> u32 {
         let g = ((n >> 2) & 7) * 255 / 7;
         let b = (n & 3) * 255 / 3;
         (r << 16) | (g << 8) | b
-    } else if ncolours > 2 {
-        PALETTE16[(entry & 15) as usize]
-    } else if entry != 0 {
-        0xFFFFFF
     } else {
-        0x000000
+        BBC_COLOURS[(entry & 15) as usize]
     }
 }
 
@@ -535,7 +547,7 @@ mod tests {
     #[test]
     fn renders_text_over_graphics() {
         let pixels = vec![0u32; 640 * 256];
-        let rgb = |v: u32| entry_rgb(v, 2);
+        let rgb = |v: u32| entry_rgb(default_physical(v, 2), 2);
         let view = GraphicsView {
             width: 640,
             height: 256,

@@ -132,6 +132,10 @@ impl ClassDef {
     }
 }
 
+/// The default nested-call depth cap (`No room` beyond it): safe on
+/// small stacks (bare metal, default threads). The desktop CLI raises it.
+pub const DEFAULT_CALL_DEPTH: usize = 512;
+
 /// Screen-model graphics state (mirrors the original Screen pixel
 /// model: logical colour indices per machine pixel, bottom-left origin).
 ///
@@ -157,6 +161,9 @@ struct GfxState {
     offscreen: HashMap<(i64, i64), i64>,
     visited: Vec<(i64, i64)>,
     palette: HashMap<i64, i64>,
+    /// `VDU 19,l,16,r,g,b`: logical colours set to an exact RGB colour
+    /// (modes of 16 colours or fewer).
+    palette_rgb: HashMap<i64, u32>,
     /// Set whenever the picture changes (read by display consoles).
     dirty: bool,
 }
@@ -221,6 +228,7 @@ impl GfxState {
             offscreen: HashMap::new(),
             visited: Vec::new(),
             palette: HashMap::new(),
+            palette_rgb: HashMap::new(),
             dirty: true,
         };
         gfx.reset_pen();
@@ -266,15 +274,24 @@ impl GfxState {
         }
     }
 
-    /// Logical colour to 0xRRGGBB through the palette (`_color` and
-    /// `palette_entry` in the reference).
+    /// Logical colour to 0xRRGGBB through the palette. Modes of 16
+    /// colours or fewer use the BBC Micro's physical colours and default
+    /// palettes (`VDU 19` remaps them); wider modes use their RGB
+    /// encodings, as in the Python reference.
     fn rgb(&self, logical: u32) -> u32 {
         let ncolours = self.ncolours as u32;
-        if ncolours <= 2 {
-            return crate::screen::entry_rgb(logical, ncolours);
-        }
-        let mask = (self.ncolours - 1) as u32;
+        let mask = ncolours - 1;
         let idx = logical & mask;
+        if ncolours <= 16 {
+            if let Some(&rgb) = self.palette_rgb.get(&(idx as i64)) {
+                return rgb;
+            }
+            let physical = match self.palette.get(&(idx as i64)) {
+                Some(&physical) => physical as u32 & 15,
+                None => crate::screen::default_physical(idx, ncolours),
+            };
+            return crate::screen::BBC_COLOURS[physical as usize];
+        }
         let entry = match self.palette.get(&(idx as i64)) {
             Some(&physical) => physical as u32 & mask,
             None => idx,
@@ -307,6 +324,7 @@ impl GfxState {
         self.pixels = Vec::new();
         self.offscreen.clear();
         self.palette.clear();
+        self.palette_rgb.clear();
         self.dirty = true;
         Ok(())
     }
@@ -1276,6 +1294,9 @@ pub struct Runtime<'a, C = QueueConsole> {
     frame: Vec<u32>,
     /// `WIDTH n`: printed text starts a new line at column n (0: off).
     print_width: usize,
+    /// Set by `CHAIN`: the file to load and run once this program has
+    /// stopped (the statement ends the run like `END`).
+    pending_chain: Option<String>,
     /// Mouse buttons pressed since the last `MOUSE` read, and the most
     /// recent button pressed (`BUTTON`).
     mouse_latch: i64,
@@ -1357,7 +1378,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             breaks: alloc::collections::BTreeSet::new(),
             step_last_line: None,
             call_depth: 0,
-            call_depth_limit: 512,
+            call_depth_limit: DEFAULT_CALL_DEPTH,
             functions: HashMap::new(),
             data: Vec::new(),
             data_pos: 0,
@@ -1406,6 +1427,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             frame_hold: false,
             frame: Vec::new(),
             print_width: 0,
+            pending_chain: None,
             mouse_latch: 0,
             last_button: 0,
             nothing: Value::Obj(Rc::new(RefCell::new(ObjData {
@@ -1633,10 +1655,27 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             let c = values[i] & 0xFF;
             match c {
                 19 if i + 2 < n => {
+                    // VDU 19,logical,physical[,r,g,b]. In modes of 16
+                    // colours or fewer, physical is a BBC colour 0-15, or
+                    // 16 to use the exact r,g,b that follow (BBC Master /
+                    // RISC OS). Wider modes map logical to another entry.
                     let mask = self.gfx.ncolours - 1;
-                    self.gfx
-                        .palette
-                        .insert(values[i + 1] & mask, values[i + 2] & mask);
+                    let logical = values[i + 1] & mask;
+                    let physical = values[i + 2];
+                    if self.gfx.ncolours <= 16 {
+                        if physical == 16 && i + 5 < n {
+                            let rgb = ((values[i + 3] & 255) << 16)
+                                | ((values[i + 4] & 255) << 8)
+                                | (values[i + 5] & 255);
+                            self.gfx.palette_rgb.insert(logical, rgb as u32);
+                            self.gfx.palette.remove(&logical);
+                        } else {
+                            self.gfx.palette.insert(logical, physical & 15);
+                            self.gfx.palette_rgb.remove(&logical);
+                        }
+                    } else {
+                        self.gfx.palette.insert(logical, physical & mask);
+                    }
                     self.gfx.dirty = true;
                     i += 2;
                     for _ in 0..3 {
@@ -1647,6 +1686,7 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 }
                 20 => {
                     self.gfx.palette.clear();
+                    self.gfx.palette_rgb.clear();
                     self.gfx.dirty = true;
                     self.text.reset_colours();
                 }
@@ -1745,7 +1785,10 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
     }
 
     /// Sets the nested user-call depth cap reported as `No room`
-    /// (default 512).
+    /// (default [`DEFAULT_CALL_DEPTH`]). Calls nest on the host stack:
+    /// a release build needs up to about 5.5 KB per level (calls inside
+    /// FOR/IF/WHILE blocks; ~2.5-3.7 KB otherwise), a debug build up to
+    /// ~300 KB. Raise the cap only on a correspondingly large stack.
     pub fn with_call_depth_limit(mut self, limit: usize) -> Self {
         self.call_depth_limit = limit;
         self
@@ -1840,29 +1883,79 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
         result.map(|()| output)
     }
 
+    /// Clears the variables for a `CHAIN`ed program, keeping the
+    /// resident integers A%-Z% (@% lives elsewhere and is kept too).
+    #[cfg(feature = "std")]
+    fn reset_for_chain(&mut self) {
+        let resident = self.resident_integers();
+        self.reset_state();
+        self.vars.extend(resident);
+    }
+
+    /// The resident integer variables A%-Z% and their values.
+    fn resident_integers(&self) -> Vec<(String, Value)> {
+        self.vars
+            .iter()
+            .filter(|(name, _)| {
+                let b = name.as_bytes();
+                b.len() == 2 && b[0].is_ascii_uppercase() && b[1] == b'%'
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    /// If the program that just stopped ran `CHAIN`, loads the next one
+    /// in its place (variables reset except A%-Z%). Returns whether
+    /// there is a program to run, or the load error.
+    fn load_chained(&mut self) -> Result<bool> {
+        let Some(path) = self.pending_chain.take() else {
+            return Ok(false);
+        };
+        #[cfg(feature = "std")]
+        {
+            let program = load_program_file(&path)?;
+            self.program = ProgramRef::Owned(Rc::new(program));
+            self.reset_for_chain();
+            self.reset_program_state();
+            Ok(true)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            Err(BasicError::new("CHAIN needs a filing system"))
+        }
+    }
+
     /// Runs the program and returns (captured output, outcome), so
     /// output produced before an error is not lost (the original
     /// interpreter renders errors onto the same screen as output).
+    /// `CHAIN` runs the next program in the same runtime.
     pub fn run_capturing(mut self) -> (String, Result<()>) {
+        loop {
+            let result = self.run_once();
+            match result {
+                Ok(()) => match self.load_chained() {
+                    Ok(true) => continue,
+                    Ok(false) => return (self.console.into_output(), Ok(())),
+                    Err(error) => return (self.console.into_output(), Err(error)),
+                },
+                Err(error) => return (self.console.into_output(), Err(error)),
+            }
+        }
+    }
+
+    fn run_once(&mut self) -> Result<()> {
         if self.program().lines.is_empty() {
-            return (self.console.into_output(), Ok(()));
+            return Ok(());
         }
         match self.exec_lines(0, self.program().lines.len(), false) {
-            Ok(Flow::End | Flow::Next | Flow::Return | Flow::JumpTo(_, _)) => {
-                (self.console.into_output(), Ok(()))
-            }
-            Ok(Flow::Goto(line)) => (
-                self.console.into_output(),
-                Err(BasicError::at(format!("No such line {}", line), line)),
-            ),
-            Ok(Flow::Exit(kind)) => (
-                self.console.into_output(),
-                Err(BasicError::new(format!(
-                    "EXIT {} outside loop",
-                    kind.as_str()
-                ))),
-            ),
-            Err(error) => (self.console.into_output(), Err(error)),
+            Ok(Flow::End | Flow::Next | Flow::Return | Flow::JumpTo(_, _)) => Ok(()),
+            Ok(Flow::Goto(line)) => Err(BasicError::at(format!("No such line {}", line), line)),
+            Ok(Flow::Exit(kind)) => Err(BasicError::new(format!(
+                "EXIT {} outside loop",
+                kind.as_str()
+            ))),
+            Err(error) => Err(error),
         }
     }
 
@@ -2243,6 +2336,17 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
             Stmt::Clg => {
                 self.gfx.clear_pixels();
                 Ok(Flow::Next)
+            }
+            Stmt::Chain(expr) => {
+                let path = match self.eval(expr)? {
+                    Value::Str(path) => path.to_string(),
+                    _ => return Err(BasicError::new("Type mismatch")),
+                };
+                if !cfg!(feature = "std") {
+                    return Err(BasicError::new("CHAIN needs a filing system"));
+                }
+                self.pending_chain = Some(path);
+                Ok(Flow::End)
             }
             Stmt::Screen(op, args) => {
                 let mut values = Vec::with_capacity(args.len());
@@ -6052,6 +6156,12 @@ impl<'a, C: ConsoleIO> Runtime<'a, C> {
                 self.out(before.as_bytes());
             }
             if let Expr::Call(name, args) = &item.expr {
+                if name.eq_ignore_ascii_case("SPC") && args.len() == 1 {
+                    // SPC(n): n spaces (PRINT only).
+                    let n = self.eval(&args[0])?.as_int()?.clamp(0, 255) as usize;
+                    text.push_str(&" ".repeat(n));
+                    continue;
+                }
                 if name.eq_ignore_ascii_case("TAB") && (args.len() == 1 || args.len() == 2) {
                     self.render_tab(&mut text, args, display)?;
                     continue;
@@ -6399,6 +6509,12 @@ impl<C: ConsoleIO> Session<C> {
                 Some(String::new())
             }
         }
+    }
+
+    /// Sets the nested-call depth cap for programs run in this session
+    /// (see [`Runtime::with_call_depth_limit`]).
+    pub fn set_call_depth_limit(&mut self, limit: usize) {
+        self.rt.call_depth_limit = limit;
     }
 
     /// Prints text through the screen (the REPL prompt, messages).
@@ -7180,23 +7296,32 @@ impl<C: ConsoleIO> Session<C> {
                 return;
             }
         };
-        let base = file.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let loaded = crate::parser::parse_program(&source)
-            .and_then(|program| crate::library::merge_library_program(program, base))
-            .and_then(|program| crate::library::merge_use_program(program, base));
-        let program = match loaded {
+        let _ = file;
+        let program = match load_program_file(path) {
             Ok(program) => program,
             Err(error) => {
                 self.print_error(&error.to_string());
                 return;
             }
         };
+        self.rt.reset_state();
+        self.install_program(&source, program);
+        let error = self.run_current_detailed();
+        if let Some(message) = error {
+            self.print_error(&message);
+        }
+    }
+
+    /// Makes `program` (loaded from `source`) the current program. A
+    /// fully numbered program also goes into the line store, so `LIST`,
+    /// `RUN` and `SAVE` work on it afterwards.
+    #[cfg(feature = "std")]
+    fn install_program(&mut self, source: &str, program: Program) {
         let numbered = source.lines().all(|line| {
             let line = line.trim();
             line.is_empty() || line.starts_with(|c: char| c.is_ascii_digit())
         });
         self.lines.clear();
-        self.rt.reset_state();
         if numbered {
             for raw_line in source.lines() {
                 if !self.enter_file_line(raw_line) {
@@ -7206,9 +7331,29 @@ impl<C: ConsoleIO> Session<C> {
         }
         self.rt.program = ProgramRef::Owned(Rc::new(program));
         self.rt.reset_program_state();
-        let error = self.run_current_detailed();
-        if let Some(message) = error {
-            self.print_error(&message);
+    }
+
+    /// After a run: if the program ran `CHAIN`, loads the next program
+    /// (variables reset except A%-Z%) and returns true to run it.
+    fn take_chain(&mut self) -> core::result::Result<bool, String> {
+        let Some(path) = self.rt.pending_chain.take() else {
+            return Ok(false);
+        };
+        #[cfg(feature = "std")]
+        {
+            let source = std::fs::read_to_string(&path)
+                .map_err(|error| format!("Cannot load {path:?}: {error}"))?;
+            let program = load_program_file(&path).map_err(|error| error.to_string())?;
+            let resident = self.rt.resident_integers();
+            self.install_program(&source, program);
+            self.rt.reset_state();
+            self.rt.vars.extend(resident);
+            Ok(true)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            Err("CHAIN needs a filing system".to_string())
         }
     }
 
@@ -7218,6 +7363,14 @@ impl<C: ConsoleIO> Session<C> {
         self.run_current_with(true).err()
     }
 
+    /// Runs any further programs the last one `CHAIN`ed to.
+    fn run_current_chained(&mut self) -> core::result::Result<(), String> {
+        while self.take_chain()? {
+            self.run_current_once(false, true)?;
+        }
+        Ok(())
+    }
+
     /// Runs the current program; errors are reported without a line
     /// number, as the REPL always has.
     fn run_current(&mut self) -> core::result::Result<(), String> {
@@ -7225,8 +7378,32 @@ impl<C: ConsoleIO> Session<C> {
     }
 
     fn run_current_with(&mut self, with_line: bool) -> core::result::Result<(), String> {
+        let mut keep_resident = false;
+        loop {
+            self.run_current_once(with_line, keep_resident)?;
+            if !self.take_chain()? {
+                return Ok(());
+            }
+            keep_resident = true;
+        }
+    }
+
+    /// Runs the current program from a fresh variable space (RUN clears
+    /// every variable, as in the Python reference). A `CHAIN`ed program
+    /// keeps the resident integers A%-Z%, as on the BBC Micro.
+    fn run_current_once(
+        &mut self,
+        with_line: bool,
+        keep_resident: bool,
+    ) -> core::result::Result<(), String> {
+        let resident = if keep_resident {
+            self.rt.resident_integers()
+        } else {
+            Vec::new()
+        };
         let rt = &mut self.rt;
         rt.vars.clear();
+        rt.vars.extend(resident);
         rt.arrays.clear();
         rt.frames.clear();
         rt.private_store.clear();
@@ -7306,6 +7483,20 @@ impl<C: ConsoleIO> Session<C> {
             }
             Ok(Flow::Return) => self.print_error("Not in a PROC/FN"),
             Err(error) => self.print_error(&error.message),
+        }
+        // `CHAIN "file"` typed at the prompt: load and run the program
+        // (the Python reference's CHAIN command), keeping A%-Z%.
+        match self.take_chain() {
+            Ok(true) => {
+                let result = self
+                    .run_current_once(false, true)
+                    .and_then(|()| self.run_current_chained());
+                if let Err(message) = result {
+                    self.print_error(&message);
+                }
+            }
+            Ok(false) => {}
+            Err(message) => self.print_error(&message),
         }
     }
 }
@@ -7416,23 +7607,44 @@ pub fn run_file_with_input(path: &str, input: Vec<String>) -> Result<String> {
 /// before an error alongside it (empty output on load/parse errors).
 #[cfg(feature = "std")]
 pub fn run_file_capturing(path: &str, input: Vec<String>) -> (String, Option<BasicError>) {
+    run_file_with_console(path, QueueConsole::new(input))
+}
+
+/// Loads a program file as `sophie FILE.bas` does: numbered or
+/// unnumbered lines, with `LIBRARY` and `USE` files merged from the
+/// file's folder.
+#[cfg(feature = "std")]
+pub(crate) fn load_program_file(path: &str) -> Result<Program> {
     let path = std::path::Path::new(path);
-    let source = match std::fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(error) => {
-            return (
-                String::new(),
-                Some(BasicError::new(format!("Cannot load {path:?}: {error}"))),
-            )
-        }
-    };
+    let source = std::fs::read_to_string(path)
+        .map_err(|error| BasicError::new(format!("Cannot load {path:?}: {error}")))?;
     let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let loaded = crate::parser::parse_program(&source)
+    crate::parser::parse_program(&source)
         .and_then(|program| crate::library::merge_library_program(program, base))
-        .and_then(|program| crate::library::merge_use_program(program, base));
-    match loaded {
+        .and_then(|program| crate::library::merge_use_program(program, base))
+}
+
+/// Runs a program file on any console (`CHAIN` included) and returns
+/// (output the console captured, error). Consoles that write straight
+/// to a device, such as a terminal, return their output as they go.
+#[cfg(feature = "std")]
+pub fn run_file_with_console<C: ConsoleIO>(path: &str, console: C) -> (String, Option<BasicError>) {
+    run_file_with_console_depth(path, console, DEFAULT_CALL_DEPTH)
+}
+
+/// As [`run_file_with_console`], with a nested-call depth cap (`No room`
+/// beyond it). Raise it only when running on a large stack.
+#[cfg(feature = "std")]
+pub fn run_file_with_console_depth<C: ConsoleIO>(
+    path: &str,
+    console: C,
+    call_depth_limit: usize,
+) -> (String, Option<BasicError>) {
+    match load_program_file(path) {
         Ok(program) => {
-            let (output, result) = Runtime::new(&program, input).run_capturing();
+            let (output, result) = Runtime::with_owned_program(Rc::new(program), console)
+                .with_call_depth_limit(call_depth_limit)
+                .run_capturing();
             (output, result.err())
         }
         Err(error) => (String::new(), Some(error)),

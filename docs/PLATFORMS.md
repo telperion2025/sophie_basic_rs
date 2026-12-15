@@ -146,21 +146,28 @@ To test the builds without making a release, run the `release` workflow by
 hand (**Actions**, then **release**, then **Run workflow**). The archives
 appear as downloadable artifacts on that run.
 
-## Known limitations of the desktop versions
+## Behaviour notes and known limitations
 
-- **Colours follow the Python reference, not the BBC Micro.** In the 4- and
-  16-colour modes, colour numbers map to the reference's palette (1 blue,
-  2 green, 3 cyan, 4 red, …), so the default text and graphics colour shows
-  cyan in `MODE 1` and brown in `MODE 2`, where a BBC Micro shows white.
+- **Colours are the BBC Micro's** in modes of 16 colours or fewer: 0 black,
+  1 red, 2 green, 3 yellow, 4 blue, 5 magenta, 6 cyan, 7 white, with the
+  BBC's default palettes (`MODE 1`: black, red, yellow, white). Colours
+  8–15 flash on a BBC Micro; SOPHIE shows them steadily in their first
+  colour. `VDU 19,l,p` sets a logical colour to physical colour p, and
+  `VDU 19,l,16,r,g,b` to an exact colour. The default pen is white in every
+  mode.
 - **`ORIGIN` adds to coordinates**, as the Python user manual's examples
   and the BBC Micro do: after `ORIGIN 160,128`, `MOVE 0,0` is the screen
   centre in `MODE 1`. `POINT` uses the same shifted coordinates. (The
   Python reference manual, and one line of the user manual's graphics
   reference, still say it subtracts; that text needs correcting.)
-- **The `CHAIN` statement isn't implemented yet.** It gives `Mistake`.
-  `*CHAIN` at the prompt works.
-- **Input piped from another program is read in full before the program
-  starts.** Running at a terminal isn't affected.
+- **`CHAIN "file"`**, in a program or at the prompt, loads and runs another
+  program, keeping the resident integers `A%`–`Z%`, as on the BBC Micro.
+- **Piped input is read a line at a time**, when the program asks for it,
+  and output appears as it is printed. At a terminal, `INKEY$` cannot wait
+  for single keys (standard Rust has no raw keyboard mode), so it reports
+  no key there; in the window it works fully.
+- **Recursion:** up to 10,000 nested `PROC`/`FN`/`GOSUB` calls; beyond that
+  a program gets the catchable `No room` error.
 - **Hardware access** (`HWOPEN`) supports the `fake` back end and an FT232H
   USB adapter only.
 - **32-bit Linux on ARM** (for example 32-bit Raspberry Pi OS) has no ready-built

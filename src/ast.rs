@@ -312,6 +312,9 @@ pub enum Stmt {
     // ---- Graphics (hosted screen model)
     Mode(Expr),
     Clg,
+    /// `CHAIN "file"`: end this program, then load and run another,
+    /// keeping the resident integers A%-Z% (and @%).
+    Chain(Expr),
     /// Text-screen and display statements that take a plain list of
     /// expressions: CLS, COLOUR, TINT, SOUND, ENVELOPE, VOICE,
     /// FRAMEBEGIN, FRAMEEND, LINE (graphics), WIDTH.
