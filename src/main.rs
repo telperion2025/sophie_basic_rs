@@ -27,7 +27,12 @@ const SMOKE: &str = r#"
 "#;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    // Older macOS versions pass `-psn_...` to apps started from Finder.
+    let args: Vec<String> = env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with("-psn_"))
+        .collect();
+    let mac_app = launched_as_mac_app();
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("SOPHIE BASIC Rust {}", VERSION);
         return;
@@ -171,12 +176,22 @@ fn main() {
     }
 
     let force_terminal = args.iter().any(|arg| arg == "--terminal" || arg == "--tty");
-    let force_window = args.iter().any(|arg| arg == "--window");
+    // An app started from Finder or the Dock has no terminal: it always
+    // uses the window, and starts in Documents (Finder starts apps in /).
+    let force_window = args.iter().any(|arg| arg == "--window") || mac_app;
+    let mut folder_note = None;
+    if mac_app && !force_terminal {
+        if let Some(folder) = app_start_folder() {
+            if env::set_current_dir(&folder).is_ok() {
+                folder_note = Some(folder.display().to_string());
+            }
+        }
+    }
     #[cfg(feature = "window")]
     if !force_terminal && (force_window || window_wanted()) {
         let job_file = file.clone();
         match sophie_basic::window::run("SOPHIE BASIC", move |console| {
-            window_session(console, job_file)
+            window_session(console, job_file, folder_note)
         }) {
             Ok(()) => std::process::exit(0),
             Err(error) if force_window => {
@@ -311,6 +326,30 @@ fn run_repl() {
     }
 }
 
+/// Whether this process is a macOS app started from Finder or the Dock:
+/// the executable sits in `NAME.app/Contents/MacOS/`.
+fn launched_as_mac_app() -> bool {
+    cfg!(target_os = "macos")
+        && env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.ends_with("Contents/MacOS")))
+            .unwrap_or(false)
+}
+
+/// Where an app launch starts: the user's Documents folder, or their
+/// home folder if there is no Documents folder. `None` keeps the
+/// current folder (for example when started with `open` from a shell
+/// in a project folder).
+fn app_start_folder() -> Option<std::path::PathBuf> {
+    let current = env::current_dir().ok()?;
+    if current != std::path::Path::new("/") {
+        return None;
+    }
+    let home = std::path::PathBuf::from(env::var_os("HOME")?);
+    let documents = home.join("Documents");
+    Some(if documents.is_dir() { documents } else { home })
+}
+
 /// Whether to open a window: started from a terminal (not piped, so
 /// scripts and tests keep plain text output) with a display available.
 #[cfg(feature = "window")]
@@ -329,12 +368,22 @@ fn window_wanted() -> bool {
 /// The whole session in the window: optionally run a file, then the
 /// prompt, all on the machine screen.
 #[cfg(feature = "window")]
-fn window_session(console: sophie_basic::window::WindowConsole, file: Option<String>) {
+fn window_session(
+    console: sophie_basic::window::WindowConsole,
+    file: Option<String>,
+    folder_note: Option<String>,
+) {
     let mut session = Session::new(console);
     session.set_call_depth_limit(DESKTOP_CALL_DEPTH);
     session.emit(&format!(
-        "SOPHIE BASIC Rust v{VERSION} (BAOBAB)\n\nType HELP for commands.\n\n"
+        "SOPHIE BASIC Rust v{VERSION} (BAOBAB)\n\nType HELP for commands.\n"
     ));
+    if let Some(folder) = folder_note {
+        session.emit(&format!(
+            "Folder: {folder}\n(*CHDIR \"path\" to change, *CAT to list)\n"
+        ));
+    }
+    session.emit("\n");
     if let Some(file) = file {
         session.run_file(&file);
     }

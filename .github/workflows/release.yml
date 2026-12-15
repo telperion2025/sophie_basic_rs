@@ -19,6 +19,8 @@ on:
     paths:
       - .github/workflows/release.yml
       - tools/desktop_smoke.sh
+      - tools/make_macos_app.sh
+      - packaging/**
 
 permissions:
   contents: read
@@ -116,10 +118,35 @@ jobs:
             echo "file=dist/$stem.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Build the Mac app and disk image
+        if: matrix.name == 'macos-universal'
+        run: |
+          tools/make_macos_app.sh out/sophie "${{ steps.version.outputs.version }}" dist
+          app="dist/SOPHIE BASIC.app"
+          # The binary inside the bundle works...
+          "$app/Contents/MacOS/sophie" --test
+          # ...and the app starts from a Finder-style launch (`open`, no
+          # terminal) and keeps running with its window.
+          open "$app"
+          sleep 8
+          pgrep -f "SOPHIE BASIC.app/Contents/MacOS/sophie"
+          screencapture -x dist/app-launch.png || true
+          pkill -f "SOPHIE BASIC.app/Contents/MacOS/sophie" || true
+
+      - name: Screenshot of the launched app
+        if: matrix.name == 'macos-universal'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-launch-screenshot
+          path: dist/app-launch.png
+          if-no-files-found: warn
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ steps.package.outputs.file }}
+          path: |
+            ${{ steps.package.outputs.file }}
+            dist/*.dmg
           if-no-files-found: error
 
   release:
@@ -134,7 +161,9 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: |
+          rm -f dist/*.png  # the CI launch screenshot is not a download
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
