@@ -58,13 +58,25 @@ Not yet implemented:
 - native `ON ERROR LOCAL` scoping (hosted LOCAL handlers, `LOCAL ERROR`, and `RESTORE ERROR` are implemented; the native compiler treats LOCAL handlers as global)
 - full `USE` global-state isolation (library globals currently share the caller's namespace)
 - `PROPERTY`/`CLASS`/OOP
-- events, graphics, sound
+- sound (`SOUND`/`ENVELOPE`/`VOICE` are accepted but silent; graphics and the desktop window are in [docs/PLATFORMS.md](docs/PLATFORMS.md))
 - full native ARM ABI: string params/ops, more output-parameter forms
 - CPU cabinet / emulation backends beyond the retained 6502/Z80/8086/ARMv1-3 subset cores
 - inline assembler beyond the 6502/Z80/8086/ARM subsets (`ASM`/`CPU`/`?&`/`!&` hosted support exists for those CPUs; native-ARM `CALL`/`USR` take a runtime address and branch to it with genuine machine code)
 - hardware bridge for the device libraries (`HW(...)` calls evaluate to 0; the pure-BASIC `sophiemaths`/`sophiedata` libraries in `lib/` run in full)
 - REPL
 - `no_std` / baremetal platform layer
+
+## Install
+
+Ready-built versions for **Linux** (x86_64 and arm64), **macOS** (Apple
+Silicon and Intel) and **Windows** (x86_64) are on the
+[Releases](https://github.com/telperion2025/sophie_basic_rs/releases) page. Download the archive for your system,
+unpack it, and run `sophie` (`sophie.exe` on Windows) from a terminal. It
+opens the SOPHIE window, with text and graphics on one screen as on a BBC
+Micro; `sophie --terminal` keeps everything in the terminal instead. Try
+`sophie examples/graphics.bas`.
+See [docs/PLATFORMS.md](docs/PLATFORMS.md) for per-system notes, building
+from source, making a release, and the plan for BSD.
 
 ## Run
 

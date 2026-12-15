@@ -312,6 +312,10 @@ pub enum Stmt {
     // ---- Graphics (hosted screen model)
     Mode(Expr),
     Clg,
+    /// Text-screen and display statements that take a plain list of
+    /// expressions: CLS, COLOUR, TINT, SOUND, ENVELOPE, VOICE,
+    /// FRAMEBEGIN, FRAMEEND, LINE (graphics), WIDTH.
+    Screen(ScreenOp, Vec<Expr>),
     Gcol {
         /// Set when the two-argument `GCOL mode,colour` form is used.
         mode: Option<Box<Expr>>,
@@ -357,6 +361,28 @@ pub enum Stmt {
         y: Expr,
     },
     Nop,
+}
+
+/// The statements carried by [`Stmt::Screen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenOp {
+    /// `CLS`: clear the text screen.
+    Cls,
+    /// `COLOUR n` / `COLOR n`: text colour (128+n: background).
+    Colour,
+    /// `TINT n,r,g,b`: recorded only, as in the Python reference.
+    Tint,
+    /// `SOUND ch,amp,pitch,dur`: accepted, silent (the reference's default).
+    Sound,
+    /// `ENVELOPE ...` / `VOICE ...`: parameters accepted and ignored.
+    Envelope,
+    /// `FRAMEBEGIN` / `FRAMEEND`: hold display updates, then show them at once.
+    FrameBegin,
+    FrameEnd,
+    /// `LINE x1,y1,x2,y2`: a graphics line.
+    Line,
+    /// `WIDTH n`: start a new line after n characters (0: no limit).
+    Width,
 }
 
 #[derive(Debug, Clone, PartialEq)]

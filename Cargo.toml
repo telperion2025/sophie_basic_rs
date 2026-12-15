@@ -8,8 +8,10 @@ readme = "README.md"
 repository = "https://github.com/telperion2025/sophie_basic_rs"
 
 [features]
-default = ["std"]
+default = ["std", "window"]
 std = []
+# The desktop window (Linux, macOS, Windows). Off for no_std/bare-metal builds.
+window = ["std", "dep:minifb"]
 
 [lib]
 name = "sophie_basic"
@@ -23,3 +25,7 @@ required-features = ["std"]
 [profile.release]
 lto = true
 codegen-units = 1
+
+[dependencies]
+# Desktop window (optional; see the `window` feature).
+minifb = { version = "0.29", optional = true }

@@ -1,0 +1,4 @@
+# Keep BASIC sources, expected outputs and scripts LF-only on every
+# platform. Without this, Git on Windows (core.autocrlf=true) checks
+# out the golden test files with CRLF endings.
+* text=auto eol=lf
