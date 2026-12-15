@@ -133,13 +133,15 @@ fn frame_has_graphics_and_text() {
         (shared.frame.0, shared.frame.1)
     };
     assert_eq!((w, h), (640, 512));
-    // Machine (0,0) is the bottom-left frame corner; colour 2 is green.
-    assert_eq!(pixel(&d, 0, 511), 0x00FF00);
-    assert_eq!(pixel(&d, 19, 492), 0x00FF00);
+    // Machine (0,0) is the bottom-left frame corner; in MODE 1 colour 2
+    // is yellow, as on the BBC Micro.
+    assert_eq!(pixel(&d, 0, 511), 0xFFFF00);
+    assert_eq!(pixel(&d, 19, 492), 0xFFFF00);
     assert_eq!(pixel(&d, 20, 491), 0x000000);
-    // 'A' in colour 1 (blue) at the top-left: glyph row 1 is 0x1E, so
-    // machine pixel 1 of row 1 is set; each is 2x2 frame pixels in MODE 1.
-    assert_eq!(pixel(&d, 2, 2), 0x0000FF);
+    // 'A' in colour 1 (red, as on the BBC Micro) at the top-left: glyph
+    // row 1 is 0x1E, so machine pixel 1 of row 1 is set; each is 2x2
+    // frame pixels in MODE 1.
+    assert_eq!(pixel(&d, 2, 2), 0xFF0000);
     assert_eq!(pixel(&d, 0, 2), 0x000000);
 }
 
@@ -151,8 +153,9 @@ fn palette_and_mode_change_frame() {
     );
     let shared = d.0.borrow();
     assert_eq!((shared.frame.0, shared.frame.1), (640, 512));
-    // MODE 2 pixels are 4x2 frame pixels; logical 1 now shows palette entry 4 (red).
-    assert_eq!(shared.frame.2[511 * 640], 0xFF0000);
+    // MODE 2 pixels are 4x2 frame pixels; logical 1 now shows physical
+    // colour 4 (blue).
+    assert_eq!(shared.frame.2[511 * 640], 0x0000FF);
 }
 
 #[test]
@@ -182,4 +185,33 @@ fn origin_adds_to_coordinates_like_the_user_manual() {
     .unwrap();
     // Pen 3 is drawn at absolute (150..170, 128) and up to (160, 133).
     assert_eq!(output, "         3330\n         333\n");
+}
+
+#[test]
+fn bbc_micro_colours() {
+    // MODE 1: default pen (logical 3) is white; 1 red, 2 yellow.
+    // MODE 2: 0-7 are the BBC colours and the default pen is white.
+    // VDU 19 with physical 16 sets an exact colour.
+    let d = run(
+        "10 MODE 1:MOVE 0,0:DRAW 0,0\n\
+         20 GCOL 0,1:MOVE 1,0:DRAW 1,0:GCOL 0,2:MOVE 2,0:DRAW 2,0",
+        "",
+    );
+    assert_eq!(pixel(&d, 0, 511), 0xFFFFFF);
+    assert_eq!(pixel(&d, 2, 511), 0xFF0000);
+    assert_eq!(pixel(&d, 4, 511), 0xFFFF00);
+    let d = run(
+        "10 MODE 2:FOR C=0 TO 7:GCOL 0,C:MOVE C,0:DRAW C,0:NEXT\n\
+         20 GCOL 0,15:MOVE 8,0:DRAW 8,0\n\
+         30 VDU 19,9,16,18,52,86:GCOL 0,9:MOVE 9,0:DRAW 9,0",
+        "",
+    );
+    let expected = [
+        0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
+    ];
+    for (c, rgb) in expected.iter().enumerate() {
+        assert_eq!(pixel(&d, c * 4, 511), *rgb, "colour {c}");
+    }
+    assert_eq!(pixel(&d, 32, 511), 0xFFFFFF);
+    assert_eq!(pixel(&d, 36, 511), 0x123456);
 }

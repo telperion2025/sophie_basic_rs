@@ -263,6 +263,9 @@ fn parse_statement(tokens: &[Token]) -> Result<Stmt> {
         }
         "MODE" => Ok(Stmt::Mode(parse_all_expr(&tokens[1..])?)),
         "CLG" => Ok(Stmt::Clg),
+        "CHAIN" if tokens.len() > 1 && !tokens[1].is_sym('=') => {
+            Ok(Stmt::Chain(parse_all_expr(&tokens[1..])?))
+        }
         // Screen statements. `NAME = ...` stays an assignment so older
         // programs that used these words as variables still parse.
         "CLS" | "COLOUR" | "COLOR" | "TINT" | "SOUND" | "ENVELOPE" | "VOICE" | "FRAMEBEGIN"

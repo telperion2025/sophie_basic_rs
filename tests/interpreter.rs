@@ -1191,3 +1191,45 @@ fn array_element_swap_numeric_and_string() {
     // Conditional numeric + string ordering: output contains numeric 2,1 then Y,X.
     assert!(out.replace(' ', "").contains("21YX"), "{out:?}");
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn call_depth_is_configurable() {
+    use sophie_basic::runtime::{run_file_with_console_depth, QueueConsole};
+    let dir = std::env::temp_dir().join(format!("sophie_depth_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("deep.bas");
+    std::fs::write(
+        &file,
+        "10 PRINT FNd(600)\n20 END\n30 DEF FNd(N)\n40 IF N=0 THEN =0\n50 =1+FNd(N-1)\n",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    // 600 levels need a raised cap; the default (512) reports No room.
+    let worker = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn({
+            let path = path.to_string();
+            move || {
+                let (_, error) =
+                    run_file_with_console_depth(&path, QueueConsole::new(Vec::new()), 512);
+                assert_eq!(error.unwrap().message, "No room");
+                let (output, error) =
+                    run_file_with_console_depth(&path, QueueConsole::new(Vec::new()), 1_000);
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(output.trim(), "600");
+            }
+        })
+        .unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn print_spc() {
+    let output = sophie_basic::run_source(
+        "10 PRINT \"a\";SPC(3);\"b\";SPC(0);\"c\"\n20 N=2:PRINT SPC(N);\"x\"",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(output, "a   bc\n  x\n");
+}
