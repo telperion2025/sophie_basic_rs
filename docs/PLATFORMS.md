@@ -11,7 +11,8 @@ bare-metal builds leave it out.
 |---|---|---|
 | Linux x86_64 | `sophie-basic-VERSION-linux-x86_64.tar.gz` | Needs glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+ and similar |
 | Linux arm64 | `sophie-basic-VERSION-linux-arm64.tar.gz` | The same requirement. Also covers 64-bit Raspberry Pi OS (bookworm). |
-| macOS | `sophie-basic-VERSION-macos-universal.tar.gz` | One binary for Apple Silicon and Intel Macs |
+| macOS app | `sophie-basic-VERSION-macos.dmg` | **SOPHIE BASIC.app**, for Apple Silicon and Intel Macs, macOS 11 or later |
+| macOS command line | `sophie-basic-VERSION-macos-universal.tar.gz` | The same program as a terminal command |
 | Windows x86_64 | `sophie-basic-VERSION-windows-x86_64.zip` | Doesn't need the Visual C++ runtime installed. Windows on ARM can run it under emulation. |
 
 Every archive contains the `sophie` binary, `README.md`, `LICENSE`, the
@@ -55,6 +56,7 @@ Try `sophie examples/graphics.bas`.
 | Command | What happens |
 |---|---|
 | `sophie` / `sophie FILE.bas` from a terminal | The window opens. A file runs first, then the prompt appears in the window. |
+| **SOPHIE BASIC.app** on a Mac (Finder, Dock, Launchpad) | The window opens, starting in your Documents folder. |
 | `sophie --terminal ...` (or `--tty`) | Everything stays in the terminal, as before. |
 | Input or output piped (`... \| sophie`, scripts, CI) | Terminal, automatically, so scripts get plain text. |
 | No display (for example over SSH) | Terminal, automatically. `--window` turns this into an error instead. |
@@ -83,7 +85,41 @@ cd sophie-basic-VERSION-linux-x86_64
 To use `sophie` from anywhere, copy it to a folder on your `PATH`, for
 example `~/.local/bin`.
 
-### macOS
+### macOS: the app
+
+1. Open `sophie-basic-VERSION-macos.dmg` and drag **SOPHIE BASIC** onto the
+   **Applications** shortcut. The disk image also has an **Examples**
+   folder; copy it somewhere handy, such as your Documents folder.
+2. Open **SOPHIE BASIC** from Applications, Launchpad or the Dock. The
+   SOPHIE window opens with the prompt, and no terminal is needed.
+
+**The first time only**, macOS blocks the app, because it isn't notarised
+by Apple yet (that needs a paid Apple Developer account). On macOS 15
+(Sequoia) and later:
+
+1. Open the app and click **Done** in the warning.
+2. Open **System Settings → Privacy & Security**, scroll down to
+   **Security**, and click **Open Anyway** next to SOPHIE BASIC.
+3. Confirm with your password, then choose **Open Anyway** again.
+
+On macOS 14 and earlier, Control-click the app, choose **Open**, then
+**Open** again. Either way, macOS remembers the choice afterwards.
+
+The app starts in your **Documents** folder, and its first screen says so.
+At the prompt, `*CAT` lists the programs there, `*CHDIR "folder"` moves
+to another folder, and `LOAD "name"`, `RUN` and `CHAIN "name"` work as
+usual. To run the examples:
+
+```basic
+*CHDIR "Examples"
+CHAIN "graphics.bas"
+```
+
+The examples and the BASIC library are also inside the app, under
+`SOPHIE BASIC.app/Contents/Resources`. Double-clicking a `.bas` file
+doesn't open it in SOPHIE yet; load it from the prompt instead.
+
+### macOS: the command line
 
 ```sh
 tar -xzf sophie-basic-VERSION-macos-universal.tar.gz
@@ -92,11 +128,9 @@ xattr -d com.apple.quarantine sophie   # see below
 ./sophie examples/hello.bas
 ```
 
-The binary isn't signed with an Apple Developer ID yet. macOS therefore
-blocks it when it was downloaded with a browser, and the `xattr` command
-above removes that block. Archives downloaded with `curl` aren't affected.
-Signing and notarisation need a paid Apple Developer account; see "Future
-work" below.
+The binary isn't notarised. macOS therefore blocks it when it was
+downloaded with a browser, and the `xattr` command above removes that
+block. Archives downloaded with `curl` aren't affected.
 
 ### Windows
 
@@ -218,8 +252,10 @@ Plan:
 
 ## Future work: desktop
 
-- Code-sign and notarise the macOS binary, and code-sign the Windows
-  `.exe`, so there are no security warnings.
+- Notarise the macOS app and binary (a paid Apple Developer account), and
+  code-sign the Windows `.exe`, so there are no security warnings.
+- Open `.bas` files in the Mac app by double-clicking them or dropping them
+  on its icon.
 - Sound for `SOUND`/`ENVELOPE`.
 - Package-manager installs: Homebrew (macOS and Linux), winget or Scoop
   (Windows), and `.deb` packages.

@@ -26,8 +26,9 @@ What is not finished is listed under [Known gaps](#known-gaps).
 Ready-built versions for **Linux** (x86_64 and arm64), **macOS** (Apple
 Silicon and Intel) and **Windows** (x86_64) are on the
 [Releases](https://github.com/telperion2025/sophie_basic_rs/releases) page.
-Unpack the archive for your system and run `sophie` (`sophie.exe` on
-Windows) from a terminal. [docs/PLATFORMS.md](docs/PLATFORMS.md) has notes
+On a Mac, open the `.dmg` and drag **SOPHIE BASIC** to Applications: it is
+an ordinary app. Elsewhere, unpack the archive for your system and run
+`sophie` (`sophie.exe` on Windows) from a terminal. [docs/PLATFORMS.md](docs/PLATFORMS.md) has notes
 for each system, building from source, making a release, and the plan for
 BSD.
 
@@ -193,7 +194,8 @@ The `window` feature (on by default) adds the one outside library,
 1. Raspberry Pi 3A+: boot to a BASIC prompt over serial, then on HDMI using
    the shared screen renderer (issue #6).
 2. Sound.
-3. Code-signed macOS and Windows releases, and package-manager installs.
+3. Notarised macOS and code-signed Windows releases, opening `.bas` files
+   from Finder, and package-manager installs.
 4. BSD support ([plan](docs/PLATFORMS.md#future-work-bsd)).
 5. A more complete native ARM compiler.
 
