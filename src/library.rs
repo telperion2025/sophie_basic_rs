@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 

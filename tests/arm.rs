@@ -1,4 +1,5 @@
 #![cfg(feature = "std")]
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 
 use sophie_basic::arm::{backend_policy, compile_numeric, ArmMode};
 use sophie_basic::parser::parse_expression;

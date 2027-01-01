@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "none", no_std)]
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 #![cfg_attr(target_os = "none", no_main)]
 
 #[cfg(target_os = "none")]

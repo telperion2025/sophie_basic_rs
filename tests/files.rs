@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use std::collections::HashMap;
 #[cfg(feature = "std")]
 use std::fs;

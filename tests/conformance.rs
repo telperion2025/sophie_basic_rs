@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use sophie_basic::run_source;
 
 fn check(name: &str, source: &str, expected: &str) {

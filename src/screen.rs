@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! The machine screen: the text layer (a small VDU text driver) and the
 //! renderer that composes text and graphics into one RGB frame.
 //!

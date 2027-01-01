@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! Platform boundary for console and file I/O.
 //!
 //! The language core (lexer/parser/AST/values) is `no_std` + alloc only.

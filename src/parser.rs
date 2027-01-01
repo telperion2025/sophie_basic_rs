@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 

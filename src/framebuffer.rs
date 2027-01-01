@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! Baremetal framebuffer backend: a virtio-GPU (MMIO) display driver
 //! plus a text renderer, exposed as a [`ConsoleIO`] implementation.
 //!

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Run every complete program from the Python SOPHIE manuals through the
 Rust binary.
 
