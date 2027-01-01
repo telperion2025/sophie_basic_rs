@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! Runs the Python interpreter's golden corpus (copied into
 //! `tests/golden_py/`) through the Rust interpreter, comparing
 //! whitespace-normalised output the same way the Python harness

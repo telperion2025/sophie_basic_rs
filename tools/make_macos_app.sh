@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 # Builds "SOPHIE BASIC.app" and a .dmg around it, on macOS.
 #
 #   tools/make_macos_app.sh BINARY VERSION OUTDIR

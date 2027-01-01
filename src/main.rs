@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use std::collections::VecDeque;
 use std::env;
 use std::io::{self, IsTerminal, Write};

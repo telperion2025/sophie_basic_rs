@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! CPU emulation boundary for the non-native targets.
 //!
 //! The native compiler emits genuine ARM32/AArch64 machine code; the

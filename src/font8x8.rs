@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! 8x8 glyphs for ASCII 0..127, used by the screen renderer.
 //!
 //! Public-domain font8x8 by Daniel Hepper <daniel@hepper.net>, based on

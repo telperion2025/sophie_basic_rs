@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! CHAIN: from a program (as on the BBC Micro) and at the prompt (as in
 //! the Python reference's shell).
 #![cfg(feature = "std")]

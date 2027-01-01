@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "none", no_std)]
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 #![cfg_attr(target_os = "none", no_main)]
 
 //! Runs a small SOPHIE BASIC program whose console is the virtio-GPU

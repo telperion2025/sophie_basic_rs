@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! The display path (desktop window, future framebuffer) without a
 //! window: a test console that is a display, records frames and text,
 //! and feeds scripted keys.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 # Smoke-test a built `sophie` binary on a desktop OS (Linux, macOS,
 # Windows under Git Bash). Used by CI and by the release workflow on the
 # exact binary that gets packaged.

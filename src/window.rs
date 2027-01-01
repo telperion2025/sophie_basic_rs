@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! The desktop window: shows the machine screen and feeds the keyboard
 //! and mouse back to the interpreter (feature `window`, via `minifb`).
 //!

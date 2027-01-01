@@ -1,4 +1,5 @@
 #![cfg(feature = "std")]
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use core::cell::RefCell;
 
 #[cfg(not(feature = "std"))]

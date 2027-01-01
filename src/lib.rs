@@ -1,4 +1,5 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 
 extern crate alloc;
 

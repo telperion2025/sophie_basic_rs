@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 use sophie_basic::platform::ConsoleIO;
 use sophie_basic::runtime::{Runtime, Session};
 use sophie_basic::{parse_program, run_source};

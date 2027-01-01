@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 //! The bare-metal examples run the interpreter in a 256 KB arena with a
 //! bump allocator that never frees, so the TOTAL bytes allocated while
 //! running their program must stay well under 256 KB. This test runs
